@@ -1,0 +1,78 @@
+// R1 T5 (review §10.3): every file-write call site in backend/src and backend/platform is on a reviewed list.
+// A new write path (e.g. one that could touch FreeSWITCH dialplan files) makes this test fail until it is reviewed.
+import { describe, it, expect } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const BACKEND = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+// Checkpoint 2026-11-29 (P6): also rm/cp/truncate/link/utimes/writev and open() with a write flag.
+const WRITE_CALL = /\b(writeFile|writeFileSync|appendFile|appendFileSync|rename|renameSync|copyFile|copyFileSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|cp|cpSync|truncate|truncateSync|symlink|symlinkSync|link|linkSync|utimes|createWriteStream|chmod|chown|writev)\(|\bopen\([^)]*['"](w|a|r\+)/;
+// Shell commands (child_process). Regex .exec() calls are not shell commands and are excluded.
+const EXEC_CALL = /(?<!\.)\b(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\(/;
+// ESL commands that run programs or scripts on the FreeSWITCH host (they could write files there).
+// (a command string starting with one of these words; "system command" as plain UI text is not a command)
+const ESL_WRITE = /['"`](system|bg_system|luarun|lua|jsrun|perlrun|pyrun|expand system) (?!command)/;
+
+// Reviewed 2026-11-29: read-only status commands only.
+const REVIEWED_EXEC = {
+  'src/config/fsConfig.js': 1,              // fs_cli -x <status command>
+  'src/services/diagnosticsService.js': 3,  // curl --version; id -u / id -g freeswitch
+};
+
+// Reviewed 2026-11-28 (R1). Count = lines with a write call. What each writes:
+const REVIEWED = {
+  'platform/configuration/deploy/AtomicWriter.js': 5,     // guarded writer (managed dialplan files only; other config)
+  'platform/configuration/deploy/BackupManager.js': 1,     // backups in PLATFORM_DATA_DIR
+  'platform/health/PlatformHealthChecker.js': 1,           // backup-volume sentinel in PLATFORM_DATA_DIR
+  'src/controllers/deploymentController.js': 2,            // IVR audio copy into the sounds dir
+  'src/controllers/mediaLibraryController.js': 3,          // media library audio
+  'src/services/campaignEngine.js': 2,                     // TTS audio cache
+  'src/services/deploymentEngine.js': 7,                   // IVR pipeline: ivr_executor.lua + enrs_ivr.xml only (W5)
+  'src/services/diagnosticsService.js': 1,                 // disable-legacy-extension: guarded (W4)
+  'src/services/gatewayDeployment.js': 2,                  // sip_profiles/external/<gateway>.xml (W6)
+  'src/services/mediaDependencyService.js': 3,             // media quarantine moves
+  'src/services/piperClient.js': 1,                        // TTS audio
+};
+
+function walk(dir, out = []) {
+  for (const name of readdirSync(dir)) {
+    const p = path.join(dir, name);
+    if (name === 'node_modules' || name === '__tests__') continue;
+    if (statSync(p).isDirectory()) walk(p, out);
+    else if (name.endsWith('.js')) out.push(p);
+  }
+  return out;
+}
+
+describe('file-write call sites', () => {
+  it('match the reviewed list exactly', () => {
+    const found = {};
+    for (const root of ['src', 'platform']) {
+      for (const file of walk(path.join(BACKEND, root))) {
+        const n = readFileSync(file, 'utf8').split('\n').filter((l) => WRITE_CALL.test(l)).length;
+        if (n) found[path.relative(BACKEND, file).replace(/\\/g, '/')] = n;
+      }
+    }
+    expect(found).toEqual(REVIEWED);
+  });
+
+  const scan = (re) => {
+    const found = {};
+    for (const root of ['src', 'platform']) {
+      for (const file of walk(path.join(BACKEND, root))) {
+        const n = readFileSync(file, 'utf8').split('\n').filter((l) => re.test(l) && !/^\s*(\/\/|\*)/.test(l)).length;
+        if (n) found[path.relative(BACKEND, file).replace(/\\/g, '/')] = n;
+      }
+    }
+    return found;
+  };
+
+  it('shell commands match the reviewed list exactly', () => {
+    expect(scan(EXEC_CALL)).toEqual(REVIEWED_EXEC);
+  });
+
+  it('no ESL command runs a program or script on the FreeSWITCH host', () => {
+    expect(scan(ESL_WRITE)).toEqual({});
+  });
+});

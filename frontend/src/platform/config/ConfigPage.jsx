@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useCallback, useState } from 'react'; // useCallback kept for reload
-import { History, ShieldCheck, Loader2, AlertCircle, Settings2 } from 'lucide-react';
+import { History, ShieldCheck, Loader2, AlertCircle, Settings2, Lock } from 'lucide-react';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import { useConfigProvider }     from './hooks/useConfigProvider.js';
 import { useDeployment }         from './hooks/useDeployment.js';
@@ -11,6 +11,7 @@ import ChangesBar     from './ChangesBar.jsx';
 import FlatRenderer        from './renderers/FlatRenderer.jsx';
 import HierarchicalRenderer from './renderers/HierarchicalRenderer.jsx';
 import { describeChange }   from './utils/metadataUtils.js';
+import { viewOnlyOwner } from './inspectionView.js';
 import { describeOp }       from './renderers/applyHierarchicalOps.js';
 
 /**
@@ -26,7 +27,7 @@ import { describeOp }       from './renderers/applyHierarchicalOps.js';
  *   <ConfigPage providerId="dialplan:default" docType="hierarchical" title="default" />
  */
 export default function ConfigPage({ providerId, title, subtitle, docType = 'flat' }) {
-  const { entries, loading, error, load, filePath, parsedAt, checksum } = useConfigProvider(providerId);
+  const { entries, loading, error, load, filePath, parsedAt, checksum, ownership, readOnly } = useConfigProvider(providerId);
   const {
     preview, previewing, deploying, result, error: deployError, isDrift,
     fetchPreview, deploy, clearResult,
@@ -125,14 +126,14 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
   return (
     <div className="space-y-6">
 
-      {/* Sticky changes bar */}
-      <ChangesBar
+      {/* Sticky changes bar — not offered for view-only files (R1 T5) */}
+      {!readOnly && <ChangesBar
         count={changes.length}
         previewing={previewing}
         deploying={deploying}
         onDeploy={handlePreviewDeploy}
         onDiscard={() => clearProvider(providerId)}
-      />
+      />}
 
       <PageHeader title={title} description={subtitle ?? filePath} icon={Settings2}>
         <button
@@ -151,6 +152,18 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
         <p className="text-xs text-text-muted -mt-4">
           Read at {new Date(parsedAt).toLocaleTimeString()}
         </p>
+      )}
+
+      {readOnly && (
+        <div className="alert alert-warning" data-testid="view-only-banner">
+          <Lock size={16} className="shrink-0 mt-0.5" />
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-semibold">View only — {viewOnlyOwner(ownership)}</p>
+            <p className="text-xs mt-0.5 opacity-80">
+              FS-ENRS changes only dialplan files it manages; this file is shown for inspection and is never rewritten. {ownership?.reason ? `(${ownership.reason})` : ''}
+            </p>
+          </div>
+        </div>
       )}
 
       {/* Drift banner — file changed on disk since page load */}
@@ -200,8 +213,8 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
 
       {/* Renderer — dispatched by docType */}
       {docType === 'hierarchical'
-        ? <HierarchicalRenderer providerId={providerId} entries={entries} deploying={deploying} />
-        : <FlatRenderer         providerId={providerId} entries={entries} deploying={deploying} />
+        ? <HierarchicalRenderer providerId={providerId} entries={entries} deploying={deploying} readOnly={readOnly} />
+        : <FlatRenderer         providerId={providerId} entries={entries} deploying={deploying || readOnly} />
       }
 
       {/* Deploy modal */}

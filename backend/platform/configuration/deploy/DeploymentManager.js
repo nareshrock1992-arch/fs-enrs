@@ -4,6 +4,7 @@ import { atomicWriter } from './AtomicWriter.js';
 import { backupManager } from './BackupManager.js';
 import { versionManager } from '../history/VersionManager.js';
 import { auditLogger } from '../audit/AuditLogger.js';
+import { classifyFile, isDialplanPath, readOnlyError } from '../ownership/ownership.js';
 
 /**
  * DeploymentManager — executes the full 11-step deploy and rollback pipelines.
@@ -108,6 +109,12 @@ export class DeploymentManager {
       await recordStep('Read file', async () => {
         rawContent = await this.#readFile(filePath);
       });
+
+      // ── Step 1a: Ownership check (R1 T5, decision 1) ──────────────────────
+      // Dialplan files: only FS-ENRS-managed files (valid ownership marker) may be written. Customer, FreeSWITCH
+      // sample, legacy and FS-CC files are view-only. Classified from the file ON DISK, never from the client;
+      // stops before any backup or write. The refusal is audited by the catch block below.
+      await this.#assertWritable(provider, filePath, rawContent, recordStep);
 
       // ── Step 1b: Drift / concurrent-edit check ────────────────────────────
       // If the caller sent the checksum they read at page-load time, verify
@@ -379,6 +386,9 @@ export class DeploymentManager {
         rawCurrent = await this.#readFile(filePath);
       });
 
+      // R1 T5: the same ownership rule applies to rollback (file on disk, before backup/write).
+      await this.#assertWritable(provider, filePath, rawCurrent, recordStep);
+
       const checksumBefore = sha256(rawCurrent);
       const checksumAfter  = sha256(targetVersion.xml_content);
 
@@ -463,6 +473,20 @@ export class DeploymentManager {
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────────
+
+  /** R1 T5: refuse writes to dialplan files FS-ENRS does not manage. Non-dialplan providers are unchanged. */
+  async #assertWritable(provider, filePath, rawContent, recordStep) {
+    const isDialplan = String(provider?.id ?? '').startsWith('dialplan:') || isDialplanPath(filePath);
+    if (!isDialplan) return;
+    await recordStep('Ownership check', async () => {
+      let entries;
+      try {
+        entries = provider.parse(rawContent).nodes?.filter((n) => n.type === 'extension' && n.enabled !== false);
+      } catch { entries = undefined; }
+      const c = classifyFile(filePath, rawContent, { entries });
+      if (!c.writable) throw readOnlyError(filePath, c);
+    });
+  }
 
   async #readFile(filePath) {
     try {

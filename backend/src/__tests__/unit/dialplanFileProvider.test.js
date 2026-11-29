@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { DialplanFileProvider } from '../../../platform/configuration/providers/DialplanFileProvider.js';
 import { DeploymentStrategies } from '../../../platform/configuration/deploy/DeploymentStrategy.js';
+import { formatMarker } from '../../../platform/configuration/ownership/ownership.js';
+import { readFileSync } from 'fs';
 
 // ── Minimal mock driver ────────────────────────────────────────────────────────
 
@@ -335,10 +337,43 @@ describe('DialplanFileProvider — validate', () => {
     expect(result.errors).toHaveLength(0);
   });
 
-  it('returns valid=false and an error for duplicate extension names', () => {
+  // Owner decision 5 (R1 T4): FreeSWITCH matches by pattern and order, not by name.
+  it('duplicate names in a customer/sample file are an informational note, never an error', () => {
     const result = provider.validate(provider.parse(DUPLICATE_NAMES_XML));
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+    expect(result.notes).toEqual([expect.stringMatching(/^2 extensions are named 'echo_test' .* All of them are active/)]);
+  });
+
+  it('duplicate names in an FS-ENRS-managed file stay a blocking error', () => {
+    const body = DUPLICATE_NAMES_XML.replace(/^<\?xml[^>]*\?>\s*/, '');
+    const managedXml = `${formatMarker({ kind: 'internal', version: '1', generated: 't', body })}\n${body}`;
+    const doc = provider.parse(managedXml);
+    expect(doc.managed).toBe(true);
+    const result = provider.validate(doc);
     expect(result.valid).toBe(false);
-    expect(result.errors.some(e => e.includes('Duplicate extension name'))).toBe(true);
+    expect(result.errors).toEqual([expect.stringMatching(/^Duplicate extension name 'echo_test' \(2×\) in FS-ENRS-managed context/)]);
+  });
+
+  it('a hand-edited "managed" file (bad checksum) is not treated as managed', () => {
+    const body = DUPLICATE_NAMES_XML.replace(/^<\?xml[^>]*\?>\s*/, '');
+    const marker = formatMarker({ kind: 'internal', version: '1', generated: 't', body: '<include/>' });
+    expect(provider.parse(`${marker}\n${body}`).managed).toBe(false);
+  });
+
+  it('the stock FreeSWITCH default.xml validates with notes only (no false duplicate errors)', () => {
+    const stock = readFileSync(new URL('../fixtures/dialplan/stock-default.xml', import.meta.url), 'utf8');
+    const result = provider.validate(provider.parse(stock));
+    expect(result.valid).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(result.notes.length).toBeGreaterThanOrEqual(5);   // eavesdrop, park, valet_park, … (all active)
+    expect(result.notes.some((n) => n.includes("named 'eavesdrop'"))).toBe(true);
+  });
+
+  it('managed flag survives applyChanges', () => {
+    const body = DUPLICATE_NAMES_XML.replace(/^<\?xml[^>]*\?>\s*/, '');
+    const doc = provider.parse(`${formatMarker({ kind: 'internal', version: '1', generated: 't', body })}\n${body}`);
+    expect(provider.applyChanges(doc, []).managed).toBe(true);
   });
 
   it('returns valid=true with a warning for an empty dialplan — never an error', () => {

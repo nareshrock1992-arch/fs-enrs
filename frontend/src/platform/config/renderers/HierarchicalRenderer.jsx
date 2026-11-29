@@ -18,8 +18,10 @@ import ExtensionPanel from './ExtensionPanel.jsx';
  * Will be reused by Directory, IVR script contexts, and Call Center routing
  * tables without modification.
  */
-export default function HierarchicalRenderer({ providerId, entries, deploying }) {
+export default function HierarchicalRenderer({ providerId, entries, deploying, readOnly = false }) {
   const [selectedId, setSelectedId] = useState(null);
+  // R1 UAT N2: a view-only file (not managed by FS-ENRS) shows its entries but offers no editing at all.
+  const locked = deploying || readOnly;
 
   // Reactive selector — pointer change triggers re-render when ops change.
   const opPointer = useConfigChangesStore(s => s._ops?.get(providerId)?.pointer ?? -1);
@@ -63,6 +65,9 @@ export default function HierarchicalRenderer({ providerId, entries, deploying })
 
         {/* Toolbar */}
         <div className="flex items-center gap-1 px-3 py-2 border-b border-surface-border">
+          {readOnly ? (
+            <span className="text-[11px] text-text-muted" data-testid="tree-view-only">View only</span>
+          ) : (<>
           <button
             disabled={!canUndo(providerId) || deploying}
             onClick={() => undoLast(providerId)}
@@ -89,6 +94,7 @@ export default function HierarchicalRenderer({ providerId, entries, deploying })
                        transition-colors">
             <Plus size={11} /> Add
           </button>
+          </>)}
         </div>
 
         {/* Stats strip */}
@@ -133,7 +139,7 @@ export default function HierarchicalRenderer({ providerId, entries, deploying })
         <ExtensionPanel
           extension={selectedExtension}
           providerId={providerId}
-          deploying={deploying}
+          deploying={locked}
         />
       </div>
     </div>

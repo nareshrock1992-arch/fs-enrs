@@ -8,6 +8,7 @@ import { api } from '../../api/client.js';
 import { useConfigChangesStore } from './stores/configChangesStore.js';
 import StatusBadge from './StatusBadge.jsx';
 import PageHeader from '../../components/ui/PageHeader.jsx';
+import DialplanInspectionCard from './DialplanInspectionCard.jsx';
 
 // ── Utility ────────────────────────────────────────────────────────────────────
 
@@ -80,9 +81,22 @@ function PlatformHealthSection({ status }) {
         </span>
       </div>
 
-      {failedChecks.length > 0 && (
+      {/* R1 T6 (decision 7.5): file backups and DB version history are always shown, separately. */}
+      <div className="mb-3 space-y-1" data-testid="backup-health">
+        {status.checks?.filter(c => c.name === 'file_backups' || c.name === 'db_version_history').map(c => (
+          <div key={c.name} className="flex items-start gap-2 text-xs">
+            <CheckIcon status={c.status} />
+            <div>
+              <span className="font-semibold text-text-primary">{c.label ?? c.name}</span>
+              {c.detail && <span className="text-text-muted ml-1">{c.detail}</span>}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {failedChecks.filter(c => c.name !== 'file_backups' && c.name !== 'db_version_history').length > 0 && (
         <div className="mb-3">
-          {failedChecks.map(c => (
+          {failedChecks.filter(c => c.name !== 'file_backups' && c.name !== 'db_version_history').map(c => (
             <div key={c.name} className="flex items-start gap-2 text-xs mb-1.5">
               <CheckIcon status={c.status} />
               <div>
@@ -107,7 +121,7 @@ function PlatformHealthSection({ status }) {
           {status.checks.map(c => (
             <div key={c.name} className="flex items-center gap-2 text-xs">
               <CheckIcon status={c.status} />
-              <span className="font-mono text-text-primary">{c.name}</span>
+              <span className="font-mono text-text-primary">{c.label ?? c.name}</span>
               <span className="text-text-muted truncate ml-1">{c.detail}</span>
             </div>
           ))}
@@ -342,6 +356,7 @@ export default function ConfigDashboard() {
         <ValidationSection      validation={summary?.validation} />
         <ProviderOverviewSection summary={summary} />
         <PlatformInfoSection    summary={summary} status={status} />
+        <DialplanInspectionCard />
       </div>
     </div>
   );

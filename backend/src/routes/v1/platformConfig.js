@@ -19,6 +19,12 @@ import { ProviderRegistry }     from '../../../platform/configuration/ProviderRe
 import { ConfigurationManager } from '../../../platform/configuration/ConfigurationManager.js';
 import { registerAll }          from '../../../platform/configuration/providers/index.js';
 import { PlatformHealthChecker } from '../../../platform/health/PlatformHealthChecker.js';
+import { DialplanInspector }    from '../../../platform/configuration/inspector/DialplanInspector.js';
+import { classifyFile }         from '../../../platform/configuration/ownership/ownership.js';
+import { atomicWriter }         from '../../../platform/configuration/deploy/AtomicWriter.js';
+import { query }                from '../../db/pool.js';
+import { readFile }             from 'fs/promises';
+import { config }               from '../../config/index.js';
 
 // ── Lazy service imports (already singletons loaded at boot) ──────────────────
 // Use dynamic import to guarantee services are fully initialized before we
@@ -37,6 +43,8 @@ async function bootstrap() {
 
   _driver      = new FreeSwitchDriver(eslMod, pathMod.fsPathService);
   _pathService = pathMod.fsPathService;
+  // R1 T5: the writer refuses non-managed files in the dialplan directory, wherever it is configured.
+  atomicWriter.protectDirs([pathMod.fsPathService.getDialplanDir()]);
 
   const registry = new ProviderRegistry();
   await registerAll(registry, _driver);
@@ -51,7 +59,12 @@ async function getManager() {
 
 async function getHealthChecker() {
   await bootstrap();
-  return new PlatformHealthChecker(_driver, _pathService);
+  return new PlatformHealthChecker(_driver, _pathService, {
+    versionStats: async () => {
+      const { rows } = await query(`SELECT COUNT(*)::int AS count, MAX(deployed_at) AS latest FROM config_versions`);
+      return { count: rows[0]?.count ?? 0, latest: rows[0]?.latest ? new Date(rows[0].latest).toISOString() : null };
+    },
+  });
 }
 
 // ── Router ────────────────────────────────────────────────────────────────────
@@ -100,6 +113,41 @@ router.get('/summary', ...auth, asyncHandler(async (req, res) => {
   res.json({ ...summary, validation });
 }));
 
+// GET /platform/config/dialplan/inspection — READ-ONLY inspection of the live dialplan (R1 T3).
+// Who owns each entry, which entries run call-listening/takeover applications, and whether the inspection is
+// complete. Sends only allow-listed read commands to FreeSWITCH; never writes. Platform administrators only.
+// MUST be registered before router.param('providerId').
+router.get('/dialplan/inspection', ...auth, asyncHandler(async (req, res) => {
+  const [eslMod, pathMod] = await Promise.all([
+    import('../../services/eslService.js'),
+    import('../../services/freeSwitchPathService.js'),
+  ]);
+  const inspector = new DialplanInspector({
+    command: (cmd) => eslMod.eslCommand(cmd, 20_000),
+    readFile: (p) => readFile(p, 'utf8'),
+    scriptDir: pathMod.fsPathService.getScriptDir(),
+    loadGeneratedNames,
+    // A script missing here proves nothing when FreeSWITCH runs on another host (checkpoint I1).
+    scriptsLocal: isLocalHost(config.esl.host),
+  });
+  res.set('Cache-Control', 'no-store');
+  res.json(await inspector.inspect());
+}));
+
+/** True when the ESL host is this machine (loopback address). */
+export function isLocalHost(host) {
+  return /^(localhost|127\.\d+\.\d+\.\d+|::1|\[::1\])$/i.test(String(host ?? '').trim());
+}
+
+/** Names of the dialplan entries FS-ENRS really generated (enrs_ivr_<bound number>). */
+export async function loadGeneratedNames(q = query) {
+  const { rows } = await q(
+    `SELECT number FROM emergency_numbers
+      WHERE deleted_at IS NULL AND is_active = true AND ivr_flow_id IS NOT NULL`
+  );
+  return new Set(rows.map((r) => `enrs_ivr_${r.number}`));
+}
+
 // ── Provider-specific routes ──────────────────────────────────────────────────
 
 // Validate providerId before it reaches any handler.
@@ -120,6 +168,15 @@ router.get('/:providerId', ...auth, asyncHandler(async (req, res) => {
     req.params.providerId,
     { userId: req.user.id, tenantId: req.user.tenantId }
   );
+  // R1 T5: dialplan files report who owns them. Customer, sample, legacy and FS-CC files are view-only; the
+  // backend enforces this on every write path — this field only lets the UI explain it.
+  if (req.params.providerId.startsWith('dialplan:')) {
+    const raw = await readFile(result.filePath, 'utf8');
+    const entries = (result.entries || []).filter((n) => n.type === 'extension' && n.enabled !== false);
+    const c = classifyFile(result.filePath, raw, { entries });
+    result.ownership = { owner: c.owner, reason: c.reason, drift: Boolean(c.drift) };
+    result.readOnly = !c.writable;
+  }
   res.json(result);
 }));
 

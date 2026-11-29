@@ -1,5 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
+import { checkBackupPersistence } from './backupPersistence.js';
 
 /**
  * PlatformHealthChecker — gathers platform health without throwing.
@@ -16,10 +17,26 @@ export class PlatformHealthChecker {
 
   #driver;
   #pathService;
+  #versionStats;
+  #io;
 
-  constructor(driver, pathService) {
-    this.#driver      = driver;
-    this.#pathService = pathService;
+  /**
+   * @param {object} driver
+   * @param {object} pathService
+   * @param {object} [deps]
+   * @param {() => Promise<{ count: number, latest: string|null }>} [deps.versionStats]  DB version history
+   * @param {object} [deps.io]  file helpers for the persistence check (tests inject fakes)
+   */
+  constructor(driver, pathService, deps = {}) {
+    this.#driver       = driver;
+    this.#pathService  = pathService;
+    this.#versionStats = deps.versionStats ?? null;
+    this.#io = deps.io ?? {
+      readText:  (p) => fs.readFile(p, 'utf8'),
+      exists:    async (p) => { try { await fs.access(p); return true; } catch { return false; } },
+      writeText: (p, s) => fs.writeFile(p, s, 'utf8'),
+      env:       process.env,
+    };
   }
 
   /**
@@ -39,7 +56,8 @@ export class PlatformHealthChecker {
       this.#checkVarsXml(),
       this.#checkScriptDir(),
       this.#checkRecordingDir(),
-      this.#checkBackupDir(),
+      this.#checkFileBackups(),
+      this.#checkVersionHistory(),
     ]);
 
     const failed  = checks.filter(c => c.status === 'fail');
@@ -103,16 +121,38 @@ export class PlatformHealthChecker {
     );
   }
 
-  async #checkBackupDir() {
+  /**
+   * "Restorable file backups" (R1 T6, decision 7.3/7.5): exists + writable + REALLY persistent.
+   * Writable alone is never reported as persistent.
+   */
+  async #checkFileBackups() {
     const baseDir = process.env.PLATFORM_DATA_DIR
       ? path.join(process.env.PLATFORM_DATA_DIR, 'config-backups')
       : path.join(process.cwd(), 'data', 'config-backups');
+    const label = 'Restorable file backups';
     try {
       await fs.mkdir(baseDir, { recursive: true });
       await fs.access(baseDir, fs.constants.W_OK);
-      return { name: 'backup_dir', status: 'ok', detail: baseDir };
     } catch (err) {
-      return { name: 'backup_dir', status: 'warn', detail: `Backup dir not writable: ${baseDir}`, error: err.message };
+      return { name: 'file_backups', label, status: 'warn', detail: `Backup directory not writable: ${baseDir}`, error: err.message };
+    }
+    try {
+      const p = await checkBackupPersistence(baseDir, this.#io);
+      return { name: 'file_backups', label, status: p.status, kind: p.kind, detail: p.detail };
+    } catch (err) {
+      return { name: 'file_backups', label, status: 'warn', kind: 'unknown', detail: 'Backup persistence could not be verified.', error: err.message };
+    }
+  }
+
+  /** "Database version history" — shown separately from file backups (decision 7.5). */
+  async #checkVersionHistory() {
+    const label = 'Database version history';
+    if (!this.#versionStats) return { name: 'db_version_history', label, status: 'warn', detail: 'Not checked.' };
+    try {
+      const { count, latest } = await this.#versionStats();
+      return { name: 'db_version_history', label, status: 'ok', detail: `${count} version(s) stored${latest ? `, latest ${latest}` : ''}.` };
+    } catch (err) {
+      return { name: 'db_version_history', label, status: 'warn', detail: 'Version history could not be read.', error: err.message };
     }
   }
 

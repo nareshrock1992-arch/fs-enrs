@@ -19,6 +19,13 @@ import { execSync } from 'child_process';
 import { fsPathService } from './freeSwitchPathService.js';
 import { eslCommand, eslStatus } from './eslService.js';
 import { query } from '../db/pool.js';
+import { classifyFile, readOnlyError } from '../../platform/configuration/ownership/ownership.js';
+import { auditLogger } from '../../platform/configuration/audit/AuditLogger.js';
+
+// R1 A3 (KF-18): the Diagnostics "disable legacy extension" change is recorded in the same config_audit_log as
+// Config Center deploys. The table allows only read|preview|deploy|rollback (no migration in R1), so the attempt is
+// stored as action "deploy" with this provider id and the operation named in deploy_meta.
+export const DIAGNOSTICS_AUDIT_PROVIDER = 'diagnostics:disable-legacy-extension';
 
 // ── Status helpers ────────────────────────────────────────────────────────────
 
@@ -295,7 +302,8 @@ async function checkDialplanConflicts(targetDir) {
 // conflict from the Diagnostics UI without touching a shell. Reversible —
 // the block is wrapped, not removed.
 
-export async function disableLegacyExtension(targetDir, file, extensionName) {
+export async function disableLegacyExtension(targetDir, file, extensionName, actor = {}) {
+  const started = Date.now();
   const safeFile = path.basename(file); // never allow path traversal out of targetDir
   const filePath = path.posix.join(targetDir, safeFile);
 
@@ -311,6 +319,28 @@ export async function disableLegacyExtension(targetDir, file, extensionName) {
     throw Object.assign(new Error(`Extension "${extensionName}" in ${safeFile} is already disabled`), { status: 409 });
   }
 
+  // R1 T5 (W4): never edit a file FS-ENRS does not manage. This one-click fix commented out entries directly in
+  // customer files without backup or version; customer, sample and legacy files are now view-only. Controlled,
+  // reversible remediation is planned for R3.
+  const ownership = classifyFile(filePath, content);
+  const audit = (status, error = null) => auditLogger.log({
+    tenantId:   actor.tenantId ?? null,
+    userId:     actor.userId ?? null,
+    providerId: DIAGNOSTICS_AUDIT_PROVIDER,
+    action:     'deploy',
+    filePath,
+    status,
+    error,
+    durationMs: Date.now() - started,
+    newValue:   { extension_name: extensionName },
+    deployMeta: { operation: 'diagnostics.disable_legacy_extension', owner: ownership.owner, reason: ownership.reason },
+  });
+  if (!ownership.writable) {
+    const err = readOnlyError(filePath, ownership);
+    await audit('failed', err.message);
+    throw err;
+  }
+
   const disabled =
     `<!-- DISABLED by ENRS Diagnostics (${new Date().toISOString()}) — was shadowing an ENRS-bound number.\n` +
     `     Re-enable by removing this comment wrapper.\n` +
@@ -319,6 +349,7 @@ export async function disableLegacyExtension(targetDir, file, extensionName) {
 
   const updated = content.slice(0, match.index) + disabled + content.slice(match.index + match[0].length);
   await fs.writeFile(filePath, updated, 'utf8');
+  await audit('success');
 
   return { file: safeFile, extension_name: extensionName, disabled: true };
 }
