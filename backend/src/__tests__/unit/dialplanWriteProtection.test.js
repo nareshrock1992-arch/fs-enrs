@@ -164,6 +164,30 @@ describe('W4 — IVR Diagnostics "disable legacy extension"', () => {
     expect(err).toMatchObject({ status: 403, code: 'READ_ONLY_CUSTOMER_FILE', httpBody: expect.objectContaining({ code: 'READ_ONLY_CUSTOMER_FILE' }) });
     expect(readFileSync(path.join(dir, 'legacy.xml'), 'utf8')).toBe(content);
   });
+
+  it('A3 (KF-18): the refusal is audited — actor, operation, target file, reason; file byte-identical', async () => {
+    const dir = path.join(dialplan, 'default');
+    const content = '<include>\n  <extension name="old_ivr">\n    <condition field="destination_number" expression="^1234$"/>\n  </extension>\n</include>\n';
+    writeFileSync(path.join(dir, 'legacy.xml'), content);
+    await disableLegacyExtension(dir, 'legacy.xml', 'old_ivr', { userId: 42, tenantId: null }).catch(() => {});
+    expect(audit.log).toHaveBeenCalledTimes(1);
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 42, tenantId: null,
+      providerId: 'diagnostics:disable-legacy-extension', action: 'deploy',
+      filePath: path.posix.join(dir, 'legacy.xml'), status: 'failed',
+      error: expect.stringMatching(/view-only/),
+      newValue: { extension_name: 'old_ivr' },
+      deployMeta: expect.objectContaining({ operation: 'diagnostics.disable_legacy_extension', owner: 'customer' }),
+    }));
+    expect(readFileSync(path.join(dir, 'legacy.xml'), 'utf8')).toBe(content);
+  });
+
+  it('A3: not found / already disabled are not audited as refusals (nothing was attempted on the file)', async () => {
+    const dir = path.join(dialplan, 'default');
+    writeFileSync(path.join(dir, 'x.xml'), '<include/>\n');
+    await disableLegacyExtension(dir, 'x.xml', 'missing', { userId: 1 }).catch(() => {});
+    expect(audit.log).not.toHaveBeenCalled();
+  });
 });
 
 describe('A6 — a failed backup stops the deploy before any write', () => {

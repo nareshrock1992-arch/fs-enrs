@@ -473,7 +473,8 @@ export const disableLegacyExtensionRoute = asyncHandler(async (req, res) => {
     return res.status(400).json({ error: 'file and extension_name are required' });
   }
   const { dir } = await fsPathService.detectDialplanTargetDir();
-  const result = await disableLegacyExtension(dir, file, extension_name);
+  // R1 A3: the actor is recorded in the configuration audit log (refusals included).
+  const result = await disableLegacyExtension(dir, file, extension_name, { userId: req.user?.id ?? null, tenantId: req.user?.tenantId ?? null });
   res.json(result);
 });
 

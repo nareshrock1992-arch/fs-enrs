@@ -56,7 +56,9 @@ const { errorHandler } = await import('../../middleware/asyncHandler.js');
 const app = express();
 app.use(express.json());
 app.use('/api/v1/platform/config', configRouter);
-app.post('/api/v1/deployment/diagnostics/disable-legacy-extension', disableLegacyExtensionRoute);
+// Same as routes/v1/deployment.js: router.use(requireAuth) + superAdminOnly before the handler.
+const { requireAuth } = await import('../../middleware/auth.js');
+app.post('/api/v1/deployment/diagnostics/disable-legacy-extension', requireAuth, disableLegacyExtensionRoute);
 app.use(errorHandler);
 
 const CUSTOMER = '<include>\n  <context name="default">\n    <extension name="eavesdrop">\n      <condition field="destination_number" expression="^779$">\n        <action application="eavesdrop" data="all"/>\n      </condition>\n    </extension>\n  </context>\n</include>\n';
@@ -68,7 +70,7 @@ beforeEach(() => {
   mkdirSync(state.dir, { recursive: true });
   state.file = path.join(state.dir, 'default.xml');
   writeFileSync(state.file, CUSTOMER);
-  backups.backup.mockClear(); versions.createVersion.mockClear(); versions.getVersion.mockReset();
+  backups.backup.mockClear(); versions.createVersion.mockClear(); versions.getVersion.mockReset(); audit.log.mockClear();
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -87,6 +89,7 @@ describe('HTTP — refusals reach the admin as 403 with a plain reason; file byt
     expect(r.status).toBe(403);
     expect(r.body).toMatchObject(body403);
     expect(backups.backup).not.toHaveBeenCalled();
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ userId: 1, providerId: 'dialplan:default', action: 'deploy', status: 'failed' }));
     expect(readFileSync(state.file, 'utf8')).toBe(CUSTOMER);
   });
 
@@ -95,6 +98,7 @@ describe('HTTP — refusals reach the admin as 403 with a plain reason; file byt
     const r = await request(app).post('/api/v1/platform/config/dialplan:default/rollback/5').send({ reason: 't' });
     expect(r.status).toBe(403);
     expect(r.body).toMatchObject(body403);
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ userId: 1, providerId: 'dialplan:default', action: 'rollback', status: 'failed' }));
     expect(readFileSync(state.file, 'utf8')).toBe(CUSTOMER);
   });
 
@@ -103,6 +107,11 @@ describe('HTTP — refusals reach the admin as 403 with a plain reason; file byt
       .send({ file: 'default.xml', extension_name: 'eavesdrop' });
     expect(r.status).toBe(403);
     expect(r.body).toMatchObject(body403);
+    // A3 (KF-18): audited with the signed-in actor, like deploy and rollback
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 1, tenantId: null, providerId: 'diagnostics:disable-legacy-extension', action: 'deploy', status: 'failed',
+      filePath: expect.stringMatching(/default.xml$/), error: expect.stringMatching(/view-only/),
+    }));
     expect(readFileSync(state.file, 'utf8')).toBe(CUSTOMER);
   });
 });
