@@ -65,11 +65,13 @@ export function parseMarker(content) {
 /** Path normalised to forward slashes, relative part starting at a known FreeSWITCH config folder when present. */
 function relTail(filePath) {
   const p = String(filePath ?? '').replace(/\\/g, '/');
-  for (const anchor of ['dialplan/', 'autoload_configs/', 'sip_profiles/']) {
-    const i = p.lastIndexOf(anchor);
-    if (i >= 0) return p.slice(i);
+  // QA ARCH-3: only a WHOLE folder name counts ("mydialplan/" is not "dialplan/"), and the anchor nearest to the
+  // file wins (so /opt/dialplan/conf/autoload_configs/x.xml is an autoload_configs file, not a dialplan file).
+  let best = -1;
+  for (const m of p.matchAll(/(?:^|\/)(dialplan|autoload_configs|sip_profiles)\//g)) {
+    best = Math.max(best, m.index + (m[0].startsWith('/') ? 1 : 0));
   }
-  return p;
+  return best >= 0 ? p.slice(best) : p;
 }
 
 /** True for a path inside a FreeSWITCH dialplan directory. */

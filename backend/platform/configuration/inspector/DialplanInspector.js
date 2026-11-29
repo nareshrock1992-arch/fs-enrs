@@ -13,14 +13,19 @@
 import path from 'path';
 import { parse as parseDialplan } from '../parsers/DialplanParser.js';
 import { classifyEntry, OWNER } from '../ownership/ownership.js';
-import { securityClassOf, isScriptApplication } from '../catalogs/dialplanCatalog.js';
+import { securityClassOf, isScriptApplication, isExternalControlApplication } from '../catalogs/dialplanCatalog.js';
+
+// The words FreeSWITCH applications for call listening/takeover use; matched case-insensitively (QA INSP-2).
+const UNSAFE_WORD = /\b(eavesdrop|intercept|three_way)\b/gi;
+const unsafeWords = (text) => [...new Set([...String(text ?? '').matchAll(UNSAFE_WORD)].map((m) => m[1].toLowerCase()))];
 
 export const SAFE_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
 // Dynamic XML/dialplan bindings FS-ENRS does not own (checkpoint I8). mod_lua's xml-handler is read from lua.conf.
 export const BINDING_MODULES = ['mod_xml_curl', 'mod_xml_ldap', 'mod_xml_scgi', 'mod_xml_radius'];
 const LUA_CONF_CMD = 'xml_locate configuration configuration name lua.conf';
-const ALLOWED_EXACT = new Set(['xml_locate dialplan', 'xml_locate directory', 'sofia xmlstatus', LUA_CONF_CMD,
+const IVR_CONF_CMD = 'xml_locate configuration configuration name ivr.conf';
+const ALLOWED_EXACT = new Set(['xml_locate dialplan', 'xml_locate directory', 'sofia xmlstatus', LUA_CONF_CMD, IVR_CONF_CMD,
   ...BINDING_MODULES.map((m) => `module_exists ${m}`)]);
 const ALLOWED_PROFILE = /^sofia xmlstatus profile [A-Za-z0-9_.-]{1,64}$/;
 
@@ -42,20 +47,59 @@ export function splitContexts(sectionXml) {
   return out;
 }
 
-/** "dest [dialplan] [context]" → { dest, context|null, dynamicContext } (static parse; flags like -bleg skipped). */
+/**
+ * A dialplan type other than XML (e.g. "inline") runs applications named in the destination itself (QA INSP-4).
+ * "enum" is accepted: mod_enum only produces bridge routes (stock default.xml: `transfer $1 enum`).
+ */
+const nonXmlDialplan = (dp) => Boolean(dp) && !['XML', 'ENUM'].includes(String(dp).toUpperCase());
+
+/**
+ * "dest [dialplan] [context]" → { dest, context|null, dynamicContext, dialplan, nonXml }
+ * (static parse; flags like -bleg skipped).
+ */
 export function parseTransferTarget(data, currentContext) {
   const tokens = String(data ?? '').trim().split(/\s+/).filter((t) => t && !t.startsWith('-'));
   const context = tokens[2] ?? currentContext;
-  return { dest: tokens[0] ?? '', context, dynamicContext: /\$\{/.test(context ?? '') };
+  const dialplan = tokens[1] ?? null;
+  return { dest: tokens[0] ?? '', context, dynamicContext: /\$\{/.test(context ?? ''), dialplan, nonXml: nonXmlDialplan(dialplan) };
 }
 
 /** "loopback/<dest>[/<context>[/<dialplan>]]" legs of a bridge dial string → transfer-like targets (checkpoint I6). */
 export function loopbackTargets(data, currentContext) {
   const out = [];
   for (const m of String(data ?? '').matchAll(/loopback\/([^,|\s\]]+)/g)) {
-    const [dest = '', context] = m[1].split('/');
+    const [dest = '', context, dialplan] = m[1].split('/');
     const ctx = context || currentContext;
-    out.push({ dest, context: ctx, dynamicContext: /\$\{/.test(ctx ?? '') });
+    out.push({ dest, context: ctx, dynamicContext: /\$\{/.test(ctx ?? ''), dialplan: dialplan ?? null, nonXml: nonXmlDialplan(dialplan) });
+  }
+  return out;
+}
+
+/**
+ * Key bindings that jump into the dialplan: bind_meta_app / bind_digit_action data with
+ * "execute_extension::<dest> <dialplan> <context>" or "transfer::…" (QA INSP-7, the cheap part).
+ */
+export function bindingTargets(data, currentContext) {
+  const out = [];
+  for (const m of String(data ?? '').matchAll(/\b(?:execute_extension|transfer)::([^,]+)/gi)) {
+    out.push(parseTransferTarget(m[1], currentContext));
+  }
+  return out;
+}
+
+/**
+ * Raw <extension> blocks of one context with comments removed, in document order: { name, unsafe[] } where
+ * unsafe[] lists eavesdrop/intercept/three_way found in ANY application or data attribute — including nested
+ * conditions the parser does not keep, other applications' data (bind_meta_app, execute_on_*, set, dial strings)
+ * and inline dialplans (QA INSP-1/3/4/6). Extension names and conditions are not scanned.
+ */
+export function rawExtensionScan(contextXml) {
+  const xml = String(contextXml ?? '').replace(/<!--[\s\S]*?-->/g, '');
+  const out = [];
+  for (const m of xml.matchAll(/<extension\b([^>]*)>([\s\S]*?)<\/extension>/g)) {
+    const name = decode((/\bname="([^"]*)"/.exec(m[1]) || [])[1] ?? '');
+    const attrs = [...m[2].matchAll(/\b(?:application|data)="([^"]*)"/g)].map((a) => decode(a[1])).join('\n');
+    out.push({ name, unsafe: unsafeWords(attrs) });
   }
   return out;
 }
@@ -106,6 +150,7 @@ export class DialplanInspector {
   #loadGeneratedNames;
   #now;
   #scriptsLocal;
+  #ivrConf = undefined; // ivr.conf reply, read once per inspection when an IVR app is reachable
 
   /**
    * @param {object} deps
@@ -224,15 +269,28 @@ export class DialplanInspector {
           ownerReason: cls.reason,
           flags: [...cls.flags],
           unsafe: acts.map((a) => ({ application: a.application, ...securityClassOf(a.application) })).filter((x) => x.class),
-          scripts: acts.filter((a) => isScriptApplication(a.application)).map((a) => ({ application: a.application, data: a.data || '' })),
+          // Scripts, external control (socket, httapi, …), IVR menus and application names chosen at run time
+          // all hide what the call does; each is checked or reported as unverified (QA INSP-5/6).
+          scripts: acts.filter((a) => isScriptApplication(a.application) || isExternalControlApplication(a.application)
+              || String(a.application).toLowerCase() === 'ivr' || /\$/.test(String(a.application)))
+            .map((a) => ({ application: String(a.application), data: a.data || '' })),
           transfers: [
-            ...acts.filter((a) => a.application === 'transfer' || a.application === 'execute_extension')
+            ...acts.filter((a) => ['transfer', 'execute_extension'].includes(String(a.application).toLowerCase()))
               .map((a) => parseTransferTarget(a.data, b.name)),
-            ...acts.filter((a) => a.application === 'bridge').flatMap((a) => loopbackTargets(a.data, b.name)),
+            ...acts.filter((a) => String(a.application).toLowerCase() === 'bridge').flatMap((a) => loopbackTargets(a.data, b.name)),
+            ...acts.filter((a) => /^bind_(meta_app|digit_action)$/i.test(String(a.application))).flatMap((a) => bindingTargets(a.data, b.name)),
           ],
           _raw: e,
         };
       });
+      // QA INSP-1/3/4/6: match each parsed entry to its raw block (by name, in order) to see unsafe words the
+      // parsed model cannot place (nested conditions, data of other applications, inline dialplans).
+      const raw = rawExtensionScan(b.xml);
+      const used = new Set();
+      for (const e of entries) {
+        const i = raw.findIndex((r, k) => !used.has(k) && r.name === e.name);
+        if (i >= 0) { used.add(i); e.rawUnsafe = raw[i].unsafe; }
+      }
       contexts.push({ name: b.name, entries, reachable: false, referencedBy: referenced.get(b.name) || null });
     }
 
@@ -256,6 +314,7 @@ export class DialplanInspector {
       for (const e of ctx.entries) {
         for (const t of e.transfers) {
           if (t.dynamicContext) { add('dynamic_context', `Entry "${e.name}" in "${name}" transfers to a context chosen at runtime (${t.context}).`); continue; }
+          if (t.nonXml) { add('non_xml_transfer', `Entry "${e.name}" in "${name}" sends the call to a "${t.dialplan}" dialplan, which is not visible in the XML dialplan.`); continue; }
           if (!byName.has(t.context)) { add('context_missing', `Entry "${e.name}" in "${name}" transfers to context "${t.context}", which is not in the dialplan.`); continue; }
           if (!seen.has(t.context)) queue.push(t.context);
         }
@@ -274,7 +333,7 @@ export class DialplanInspector {
       for (const e of ctx.entries) {
         for (const t of e.transfers) {
           const target = byName.get(t.context);
-          if (!target || t.dynamicContext) continue;
+          if (!target || t.dynamicContext || t.nonXml) continue;
           // Unsafe entries themselves are always reported directly; what cannot be resolved here is only the
           // indirect link, so it is listed as "unverified" (checkpoint I4/I5) rather than hidden.
           if (!t.dest || isDynamicDest(t.dest)) {
@@ -291,9 +350,28 @@ export class DialplanInspector {
       }
     }
 
+    // 9. Unsafe words the parsed model did not explain (QA INSP-1/3/4/6): never let them read as "safe".
+    for (const ctx of contexts) {
+      for (const e of ctx.entries) {
+        const explained = new Set([
+          ...e.unsafe.map((u) => String(u.application).toLowerCase()),
+          ...(e.scriptFindings || []).flatMap((s) => s.applications || []),
+        ]);
+        const hidden = (e.rawUnsafe || []).filter((w) => !explained.has(w));
+        if (!hidden.length) continue;
+        (e.hiddenFindings ||= []).push({
+          severity: ctx.reachable ? 'unverified' : 'unreachable',
+          applications: hidden,
+          detail: `mentions ${hidden.join(', ')} in a form the inspector cannot evaluate (nested condition, inside another application's data, or an inline dialplan)`,
+        });
+        if (ctx.reachable) add('unsafe_text_unverified', `Entry "${e.name}" in "${ctx.name}" mentions ${hidden.join(', ')} in a form that cannot be evaluated.`);
+      }
+    }
+
     const findings = [];
     for (const ctx of contexts) {
       for (const e of ctx.entries) {
+        for (const h of e.hiddenFindings || []) findings.push({ context: ctx.name, index: e.index, name: e.name, owner: e.owner, ...h });
         if (e.unsafe.length) {
           findings.push({
             severity: ctx.reachable ? 'unsafe' : 'unreachable',
@@ -315,9 +393,22 @@ export class DialplanInspector {
 
   async #checkScript(ctx, e, s, add) {
     (e.scriptFindings ||= []);
-    if (s.application === 'system') {
-      add('script_unverified', `Entry "${e.name}" in "${ctx.name}" runs a system command, which cannot be verified.`);
-      e.scriptFindings.push({ severity: 'unverified', script: 'system command' });
+    const app = String(s.application).toLowerCase();
+    if (/\$/.test(app)) {
+      add('script_unverified', `Entry "${e.name}" in "${ctx.name}" runs an application chosen at runtime (${s.application}).`);
+      e.scriptFindings.push({ severity: 'unverified', script: `application ${s.application}` });
+      return;
+    }
+    if (isExternalControlApplication(app)) {
+      add('script_unverified', `Entry "${e.name}" in "${ctx.name}" hands the call to ${app === 'system' || app === 'bgsystem' ? 'a system command' : `external control (${app})`}, which cannot be verified.`);
+      e.scriptFindings.push({ severity: 'unverified', script: app === 'system' || app === 'bgsystem' ? 'system command' : app });
+      return;
+    }
+    if (app === 'ivr') return this.#checkIvr(ctx, e, s, add);
+    // Inline Lua ("~code"): the code is in the dialplan itself; scan it like a script file (QA INSP-6).
+    if (app === 'lua' && String(s.data).trim().startsWith('~')) {
+      const apps = unsafeWords(String(s.data).trim().slice(1));
+      if (apps.length) e.scriptFindings.push({ severity: ctx.reachable ? 'unsafe-script' : 'unreachable', script: 'inline Lua', applications: apps });
       return;
     }
     const file = String(s.data).trim().split(/\s+/)[0] || '';
@@ -336,7 +427,8 @@ export class DialplanInspector {
     try {
       text = await this.#readFile(full);
     } catch (err) {
-      if (err?.code === 'ENOENT' && this.#scriptsLocal) {
+      // python/perl take module names, not file paths: "not found here" proves nothing (QA INSP-6).
+      if (err?.code === 'ENOENT' && this.#scriptsLocal && (app === 'lua' || app === 'javascript')) {
         e.scriptFindings.push({ severity: 'info', script: file, detail: 'script file not found — the entry cannot run it' });
         return;
       }
@@ -349,10 +441,30 @@ export class DialplanInspector {
       e.scriptFindings.push({ severity: 'unverified', script: file });
       return;
     }
-    const apps = [...new Set([...String(text).matchAll(/\b(eavesdrop|intercept|three_way)\b/g)].map((m) => m[1]))];
+    const apps = unsafeWords(text);
     if (apps.length) {
       e.scriptFindings.push({ severity: ctx.reachable ? 'unsafe-script' : 'unreachable', script: file, applications: apps });
     }
+  }
+
+  /** IVR menus live in ivr.conf; read it once (read-only) and scan it like a script (QA INSP-5). */
+  async #checkIvr(ctx, e, s, add) {
+    if (this.#ivrConf === undefined) {
+      try {
+        const reply = await this.#run(IVR_CONF_CMD);
+        this.#ivrConf = /<configuration\b/.test(reply) ? reply : null;
+      } catch {
+        this.#ivrConf = null;
+      }
+    }
+    const menu = String(s.data).trim().split(/\s+/)[0] || '(none)';
+    if (this.#ivrConf === null) {
+      add('script_unverified', `Entry "${e.name}" in "${ctx.name}" runs IVR menu ${menu}, but the IVR menus (ivr.conf) could not be read.`);
+      e.scriptFindings.push({ severity: 'unverified', script: `IVR menu ${menu}` });
+      return;
+    }
+    const apps = unsafeWords([...this.#ivrConf.matchAll(/\b(?:param|digit|entry)\b[^>]*\bparam="([^"]*)"/g)].map((m) => decode(m[1])).join('\n'));
+    if (apps.length) e.scriptFindings.push({ severity: ctx.reachable ? 'unsafe-script' : 'unreachable', script: `IVR menus (ivr.conf)`, applications: apps });
   }
 
   #result({ reasons, contexts, findings }) {
@@ -375,7 +487,7 @@ export class DialplanInspector {
       findings,
       contexts: contexts.map((c) => ({
         name: c.name, reachable: c.reachable, referencedBy: c.referencedBy,
-        entries: c.entries.map(({ _raw, transfers, scriptFindings, routeFindings, ...rest }) => rest),
+        entries: c.entries.map(({ _raw, transfers, scriptFindings, routeFindings, hiddenFindings, rawUnsafe, ...rest }) => rest),
       })),
     };
   }

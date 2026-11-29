@@ -598,16 +598,31 @@ const SECURITY_APPLICATIONS = {
 const SCRIPT_APPLICATIONS = new Set(['lua', 'javascript', 'python', 'perl', 'system']);
 
 /**
+ * Applications that hand call control to code or menus the dialplan cannot show (QA INSP-5). The inspector cannot
+ * verify them, so they make an inspection incomplete. `ivr` is checked against ivr.conf instead (see inspector).
+ */
+const EXTERNAL_CONTROL_APPLICATIONS = new Set(['system', 'bgsystem', 'socket', 'httapi', 'java', 'managed', 'erlang']);
+
+// FreeSWITCH looks applications up without regard to case (QA INSP-2), so every lookup is lower-case.
+const norm = (name) => String(name ?? '').trim().toLowerCase();
+
+/**
  * @param {string} name application name
  * @returns {{ class: 'call_listening'|'call_takeover', label: string } | null}
  */
 export function securityClassOf(name) {
-  return SECURITY_APPLICATIONS[name] ? { ...SECURITY_APPLICATIONS[name] } : null;
+  const s = SECURITY_APPLICATIONS[norm(name)];
+  return s ? { ...s } : null;
 }
 
 /** True when the application runs a script whose actions are not visible in the dialplan. */
 export function isScriptApplication(name) {
-  return SCRIPT_APPLICATIONS.has(name);
+  return SCRIPT_APPLICATIONS.has(norm(name));
+}
+
+/** True when the application gives call control to external code or a remote server (never verifiable). */
+export function isExternalControlApplication(name) {
+  return EXTERNAL_CONTROL_APPLICATIONS.has(norm(name));
 }
 
 export function securityApplicationNames() {

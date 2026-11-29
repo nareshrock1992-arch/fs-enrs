@@ -27,6 +27,8 @@ function fakeFs({ dialplan = section({ default: STOCK_DEFAULT_INNER, public: ext
     'sofia xmlstatus profile external': external, 'xml_locate directory': directory, 'module_exists mod_xml_curl': xmlCurl,
     'module_exists mod_xml_ldap': 'false', 'module_exists mod_xml_scgi': 'false', 'module_exists mod_xml_radius': 'false',
     'xml_locate configuration configuration name lua.conf': luaConf,
+    // stock default.xml runs `ivr demo_ivr`; the inspector reads ivr.conf for it (QA INSP-5)
+    'xml_locate configuration configuration name ivr.conf': '<configuration name="ivr.conf"><menus><menu name="demo_ivr"><entry action="menu-exec-app" digits="1" param="transfer 9996 XML default"/></menu></menus></configuration>',
   };
   return vi.fn(async (cmd) => {
     if (fail[cmd]) throw new Error(fail[cmd]);
@@ -69,10 +71,20 @@ describe('read-only guarantee', () => {
   });
 });
 
+
+// The stock FreeSWITCH default.xml arms call takeover in "mad_boss_intercom" (0911/0912) through
+// execute_on_answer='bind_meta_app … transfer::intercept:${uuid} inline' — reported since QA INSP-3, so a stock
+// dialplan is honestly *incomplete* with exactly that reason.
+const STOCK_HIDDEN = (r) => r.incompleteReasons.filter((x) => x.code === 'unsafe_text_unverified' && /mad_boss_intercom/.test(x.detail));
+const nonStock = (r) => r.incompleteReasons.filter((x) => !STOCK_HIDDEN(r).includes(x));
 describe('stock dialplan', () => {
-  it('flags the verified eavesdrop and intercept entries as unsafe FreeSWITCH samples; complete', async () => {
+  it('flags the verified eavesdrop and intercept entries as unsafe FreeSWITCH samples; hidden mad_boss takeover reported', async () => {
     const r = await inspector(fakeFs()).inspect();
-    expect(r.complete).toBe(true);
+    expect(r.complete).toBe(false);
+    expect(nonStock(r)).toEqual([]);
+    expect(STOCK_HIDDEN(r)).toHaveLength(2);
+    expect(r.findings.filter((f) => f.name === 'mad_boss_intercom')).toEqual([
+      expect.objectContaining({ severity: 'unverified', applications: ['intercept'] }), expect.objectContaining({ severity: 'unverified', applications: ['intercept'] })]);
     const unsafe = r.findings.filter((f) => f.severity === 'unsafe');
     expect(unsafe.map((f) => [f.name, f.applications[0], f.owner])).toEqual([
       ['global-intercept', 'intercept', 'sample'], ['group-intercept', 'intercept', 'sample'],
@@ -247,18 +259,18 @@ describe('completeness — checkpoint 2026-11-29 fixes (I1–I6, I8, I10)', () =
   it('I8: other XML binding modules and a mod_lua dialplan handler make it incomplete', async () => {
     const cmd = fakeFs({ luaConf: '<configuration name="lua.conf"><settings><param name="xml-handler-script" value="dp.lua"/><param name="xml-handler-bindings" value="dialplan"/></settings></configuration>' });
     const r = await inspector(cmd).inspect();
-    expect(r.incompleteReasons).toEqual([expect.objectContaining({ code: 'xml_binding_active', detail: expect.stringContaining('mod_lua') })]);
+    expect(nonStock(r)).toEqual([expect.objectContaining({ code: 'xml_binding_active', detail: expect.stringContaining('mod_lua') })]);
     const all = cmd.mock.calls.map(([c]) => c);
     expect(all).toEqual(expect.arrayContaining(['module_exists mod_xml_ldap', 'module_exists mod_xml_scgi', 'module_exists mod_xml_radius']));
   });
 
   it('I10: FS-ENRS generated-name lookup failing is a reason, not silence', async () => {
     const r = await run({}, { loadGeneratedNames: async () => { throw new Error('db down'); } });
-    expect(codes(r)).toEqual(['generated_names_unavailable']);
+    expect(nonStock(r).map((x) => x.code)).toEqual(['generated_names_unavailable']);
   });
 
-  it('the stock dialplan on a local FreeSWITCH is still complete', async () => {
-    expect((await run({})).complete).toBe(true);
+  it('the stock dialplan on a local FreeSWITCH has no reason other than the hidden mad_boss takeover', async () => {
+    expect(nonStock(await run({}))).toEqual([]);
   });
 });
 
@@ -272,8 +284,9 @@ describe('helpers', () => {
   });
 
   it('parseTransferTarget handles flags, defaults and runtime contexts', () => {
-    expect(parseTransferTarget('-bleg ${digits} XML default', 'x')).toEqual({ dest: '${digits}', context: 'default', dynamicContext: false });
-    expect(parseTransferTarget('1000', 'public')).toEqual({ dest: '1000', context: 'public', dynamicContext: false });
+    expect(parseTransferTarget('-bleg ${digits} XML default', 'x')).toEqual({ dest: '${digits}', context: 'default', dynamicContext: false, dialplan: 'XML', nonXml: false });
+    expect(parseTransferTarget('1000', 'public')).toEqual({ dest: '1000', context: 'public', dynamicContext: false, dialplan: null, nonXml: false });
+    expect(parseTransferTarget('$1 enum', 'default')).toMatchObject({ dialplan: 'enum', nonXml: false });
     expect(parseTransferTarget('1 XML ${c}', 'p').dynamicContext).toBe(true);
   });
 
