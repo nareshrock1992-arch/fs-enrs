@@ -335,6 +335,25 @@ psql -U fs_enrs fs_enrs < backup_20250120.sql
 2. Restart the backend to re-establish DB pool connections.
 3. Confirm ESL connectivity and campaign engine status via diagnostic endpoints.
 
+### Configuration file backups (R1)
+
+Before FS-ENRS changes a FreeSWITCH file it manages, it saves a verified copy in
+`${PLATFORM_DATA_DIR}/config-backups/`. Platform → Configuration shows two separate health items:
+
+- **Restorable file backups** — must say *Persistent volume* (Docker) or *Host directory*. *NOT persistent*,
+  *unnamed Docker volume* or *unknown* means the copies may be lost when the container is replaced: use the fs-cp
+  compose file (named volume `enrs_platform_data`). Details: `docs/dialplan-management/08-backup-and-rollback-guide.md`.
+- **Database version history** — the Config Center History tab; included in the database backup above.
+
+### Dialplan files are view only (R1)
+
+FS-ENRS changes only dialplan files that carry its own ownership marker. Customer files, FreeSWITCH sample files,
+the legacy `enrs_ivr.xml` and FS-CC files open in the Config Center with a **View only** banner and no Deploy button;
+the API refuses changes with 403 `READ_ONLY_CUSTOMER_FILE`. IVR Diagnostics still lists conflicting legacy
+extensions but no longer edits them. **Platform → Configuration → Dialplan inspection** shows who owns each dialplan
+entry and which ones can start call listening or call takeover (read only; see
+`docs/dialplan-management/07-security-dialplan-management-guide.md` §7.6).
+
 ---
 
 ## Audit Logging

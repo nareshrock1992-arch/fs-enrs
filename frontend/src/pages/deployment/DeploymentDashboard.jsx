@@ -9,7 +9,6 @@ import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
 import { can } from '../../auth/permissions.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
-import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
 
 // ── Status Chips ──────────────────────────────────────────────────────────────
 
@@ -172,7 +171,6 @@ function DiagnosticsPanel() {
   const [result,     setResult]     = useState(null);
   const [loading,    setLoading]    = useState(false);
   const [paths,      setPaths]      = useState(null);
-  const [disabling,  setDisabling]  = useState(null);
 
   const run = async () => {
     setLoading(true);
@@ -198,24 +196,6 @@ function DiagnosticsPanel() {
       notify('reloadxml executed successfully', 'success');
     } catch (e) {
       notify('reloadxml failed: ' + e.message);
-    }
-  };
-
-  const disableConflict = async (conflict) => {
-    const ok = await confirmAction({ title: 'Disable legacy extension', confirmLabel: 'Disable', variant: 'warning', message:
-      `Disable legacy extension "${conflict.extension_name}" in ${conflict.file}?\n\n` +
-      `This comments out (does not delete) the block that matches number "${conflict.number}" ` +
-      `via expression "${conflict.expression}". It can be re-enabled by editing the file and ` +
-      `removing the comment wrapper.` });
-    if (!ok) return;
-    setDisabling(`${conflict.file}::${conflict.extension_name}`);
-    try {
-      await api.deployment.disableLegacyExtension(conflict.file, conflict.extension_name);
-      await run();
-    } catch (e) {
-      notify('Failed to disable extension: ' + e.message);
-    } finally {
-      setDisabling(null);
     }
   };
 
@@ -304,14 +284,13 @@ function DiagnosticsPanel() {
         </div>
       )}
 
-      {/* Conflicting legacy extensions — one-click disable */}
+      {/* Conflicting legacy extensions — R1: FS-ENRS no longer edits files it does not manage */}
       {result?.conflicts?.length > 0 && (
         <div className="card space-y-2">
           <p className="text-[10px] font-medium text-amber-500 uppercase tracking-wide mb-1 flex items-center gap-1.5">
             <AlertTriangle size={11} /> Conflicting Legacy Extensions
           </p>
           {result.conflicts.map((c, i) => {
-            const key = `${c.file}::${c.extension_name}`;
             return (
               <div key={i} className="flex items-start gap-3 px-3 py-2.5 rounded-lg border border-amber-500/20 bg-amber-500/5">
                 <div className="flex-1 min-w-0">
@@ -325,15 +304,10 @@ function DiagnosticsPanel() {
                   </p>
                   <p className="text-[10px] text-text-muted mt-0.5">{c.message}</p>
                 </div>
-                <button
-                  onClick={() => disableConflict(c)}
-                  disabled={!isPlatformAdmin || disabling === key}
-                  className="text-[10px] px-2.5 py-1.5 rounded-lg border border-amber-500/30
-                             text-amber-500 hover:bg-amber-500/10 transition-colors shrink-0
-                             disabled:opacity-50"
-                >
-                  {disabling === key ? 'Disabling…' : 'Disable'}
-                </button>
+                <p className="text-[10px] text-text-muted max-w-[16rem] shrink-0" data-testid="legacy-conflict-note">
+                  View only: FS-ENRS does not change customer dialplan files. Ask your FreeSWITCH administrator to remove or
+                  rename this extension. A controlled, reversible fix from FS-ENRS is planned for a later release (R3).
+                </p>
               </div>
             );
           })}

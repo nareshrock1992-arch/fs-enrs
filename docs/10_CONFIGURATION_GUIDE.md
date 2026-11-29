@@ -39,6 +39,15 @@ Controllers never read `process.env` directly — all values are centralised in 
 | `ESL_PORT` | `8021` | ESL TCP port |
 | `ESL_PASSWORD` | `ClueCon` | ESL auth password |
 
+When `ESL_HOST` is not a loopback address (FreeSWITCH on another host), the dialplan inspection cannot prove a
+referenced script is missing there, so it reports such scripts as *not verified* (R1).
+
+### Configuration backups
+
+| Variable | Default | Description |
+|---|---|---|
+| `PLATFORM_DATA_DIR` | `<backend dir>/data` | Restorable configuration backups go to `<dir>/config-backups`. In Docker it must be a named volume (fs-cp: `/var/lib/fs-enrs/data` on `enrs_platform_data`); Platform → Configuration health reports whether it is really persistent |
+
 ---
 
 ### Internal API Key

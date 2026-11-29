@@ -1,5 +1,8 @@
 import path from 'path';
+import crypto from 'crypto';
 import { promises as fs } from 'fs';
+
+const sha256 = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
 
 /**
  * BackupManager — creates timestamped backups of config files before any deploy.
@@ -56,8 +59,20 @@ export class BackupManager {
     }
 
     await fs.writeFile(backupPath, content, 'utf8');
+
+    // R1 T6 (decision 7.4): a backup only counts when it reads back identical. Otherwise the deploy stops.
+    const reread = await fs.readFile(backupPath, 'utf8');
+    if (sha256(reread) !== sha256(content)) {
+      throw Object.assign(
+        new Error(`Backup verification failed for ${name}: the backup copy does not match the original. Nothing was changed.`),
+        { code: 'BACKUP_VERIFY_FAILED' }
+      );
+    }
     return backupPath;
   }
+
+  /** Base directory of file backups (for health checks). */
+  get baseDir() { return this.#baseDir; }
 
   /**
    * Restore a previously backed-up file to targetPath.

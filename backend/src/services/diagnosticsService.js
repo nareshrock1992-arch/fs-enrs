@@ -19,6 +19,7 @@ import { execSync } from 'child_process';
 import { fsPathService } from './freeSwitchPathService.js';
 import { eslCommand, eslStatus } from './eslService.js';
 import { query } from '../db/pool.js';
+import { classifyFile, readOnlyError } from '../../platform/configuration/ownership/ownership.js';
 
 // ── Status helpers ────────────────────────────────────────────────────────────
 
@@ -310,6 +311,12 @@ export async function disableLegacyExtension(targetDir, file, extensionName) {
   if (match[0].trim().startsWith('<!--')) {
     throw Object.assign(new Error(`Extension "${extensionName}" in ${safeFile} is already disabled`), { status: 409 });
   }
+
+  // R1 T5 (W4): never edit a file FS-ENRS does not manage. This one-click fix commented out entries directly in
+  // customer files without backup or version; customer, sample and legacy files are now view-only. Controlled,
+  // reversible remediation is planned for R3.
+  const ownership = classifyFile(filePath, content);
+  if (!ownership.writable) throw readOnlyError(filePath, ownership);
 
   const disabled =
     `<!-- DISABLED by ENRS Diagnostics (${new Date().toISOString()}) — was shadowing an ENRS-bound number.\n` +

@@ -12,6 +12,7 @@ import {
   knownApplicationNames,
   knownFieldNames,
 } from '../catalogs/dialplanCatalog.js';
+import { parseMarker } from '../ownership/ownership.js';
 
 /**
  * DialplanFileProvider — manages one FreeSWITCH dialplan XML file.
@@ -43,8 +44,12 @@ import {
  *
  * BLOCKING ERRORS (valid = false, deployment prevented):
  *   - Parser failure (malformed XML that cannot be parsed)
- *   - Duplicate extension names within the context
+ *   - Duplicate extension names — ONLY in FS-ENRS-managed files (valid ownership marker; R1 T4)
  *   - Structurally invalid DialplanDoc (missing contextName)
+ *
+ * INFORMATIONAL NOTES (notes[], never block):
+ *   - Duplicate extension names in customer / FreeSWITCH sample files — all are active (FreeSWITCH matches by
+ *     pattern and order, not by name; owner decision 5)
  *
  * NON-BLOCKING WARNINGS (warnings[], valid remains true, deployment allowed):
  *   - Unknown applications  — unknown ≠ invalid; custom modules are common
@@ -141,7 +146,10 @@ export class DialplanFileProvider extends ConfigurationProvider {
   parse(rawContent) {
     const hints = { contextName: this.id.split(':')[1] ?? '' };
     const doc = dpParse(rawContent, hints);
-    return { ...doc, entries: doc.nodes };
+    // R1 T4: only a valid FS-ENRS ownership marker makes a file "FS-ENRS-managed" for validation purposes.
+    const marker = parseMarker(rawContent);
+    const managed = Boolean(marker && marker.owner === 'fs-enrs' && marker.checksumValid);
+    return { ...doc, entries: doc.nodes, managed };
   }
 
   // ── Serialize ─────────────────────────────────────────────────────────────────
@@ -162,7 +170,7 @@ export class DialplanFileProvider extends ConfigurationProvider {
    */
   applyChanges(doc, ops) {
     const newDoc = dpApplyChanges(doc, ops);
-    return { ...newDoc, entries: newDoc.nodes };
+    return { ...newDoc, entries: newDoc.nodes, managed: Boolean(doc?.managed) };
   }
 
   // ── Validate ──────────────────────────────────────────────────────────────────
@@ -179,6 +187,7 @@ export class DialplanFileProvider extends ConfigurationProvider {
   validate(doc) {
     const errors   = [];
     const warnings = [];
+    const notes    = [];   // R1 T4: informational, never blocking
 
     // ── Structural errors ─────────────────────────────────────────────────────
 
@@ -204,17 +213,29 @@ export class DialplanFileProvider extends ConfigurationProvider {
       );
     }
 
-    // Duplicate extension names — blocking error.
-    const namesSeen = new Set();
+    // Duplicate extension names (owner decision 5, R1 T4).
+    // FreeSWITCH evaluates extensions in order by their conditions (dial patterns); names need not be unique and
+    // every entry with a repeated name is still active. Customer and FreeSWITCH sample files: informational note.
+    // FS-ENRS-managed files (valid ownership marker): blocking error — FS-ENRS always generates unique names, so a
+    // duplicate there means a generator bug.
+    const nameCounts = new Map();
     for (const ext of extensions) {
       const eName = ext.name ?? '';
-      if (eName && namesSeen.has(eName)) {
+      if (eName) nameCounts.set(eName, (nameCounts.get(eName) || 0) + 1);
+    }
+    for (const [eName, count] of nameCounts) {
+      if (count < 2) continue;
+      if (doc.managed) {
         errors.push(
-          `Duplicate extension name '${eName}' in context '${doc.contextName}'. ` +
-          'FreeSWITCH matches the first extension with a given name — duplicates are unreachable.'
+          `Duplicate extension name '${eName}' (${count}×) in FS-ENRS-managed context '${doc.contextName}'. ` +
+          'FS-ENRS generates unique names; a duplicate indicates a generator error.'
+        );
+      } else {
+        notes.push(
+          `${count} extensions are named '${eName}' in context '${doc.contextName}'. All of them are active: ` +
+          'FreeSWITCH picks entries by their dial pattern and order, not by name.'
         );
       }
-      namesSeen.add(eName);
     }
 
     // Disabled extensions — informational warning.
@@ -282,7 +303,7 @@ export class DialplanFileProvider extends ConfigurationProvider {
       }
     }
 
-    return { valid: errors.length === 0, errors, warnings };
+    return { valid: errors.length === 0, errors, warnings, notes };
   }
 
   // ── Diff ──────────────────────────────────────────────────────────────────────

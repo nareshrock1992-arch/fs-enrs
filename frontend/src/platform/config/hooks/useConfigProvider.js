@@ -18,6 +18,9 @@ export function useConfigProvider(providerId) {
   const [parsedAt, setParsedAt] = useState(null);
   const [loading,  setLoading]  = useState(true);
   const [error,    setError]    = useState(null);
+  // R1 T5: dialplan files report ownership; non-managed files are view-only (the backend enforces it).
+  const [ownership, setOwnership] = useState(null);
+  const [readOnly,  setReadOnly]  = useState(false);
 
   // Stable ref so callers can read the latest value without stale closures.
   const entriesRef = useRef(entries);
@@ -34,6 +37,8 @@ export function useConfigProvider(providerId) {
       setChecksum(data.checksum ?? null);
       setFilePath(data.filePath ?? '');
       setParsedAt(data.parsedAt ?? null);
+      setOwnership(data.ownership ?? null);
+      setReadOnly(Boolean(data.readOnly));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -47,6 +52,8 @@ export function useConfigProvider(providerId) {
     checksum,
     filePath,
     parsedAt,
+    ownership,
+    readOnly,
     loading,
     error,
     load,

@@ -459,6 +459,7 @@ export const api = {
     providers:     ()                       => request('GET',  '/platform/config/providers'),
     summary:       ()                       => request('GET',  '/platform/config/summary'),
     platformStatus: ()                      => request('GET',  '/platform/config/status'),
+    inspectDialplan: ()                     => request('GET',  '/platform/config/dialplan/inspection'),
     read:          (id)                     => request('GET',  `/platform/config/${id}`),
     preview:       (id, changes, checksum)         => request('POST', `/platform/config/${id}/preview`, { changes, expectedChecksum: checksum ?? undefined }),
     deploy:        (id, changes, reason, checksum) => request('POST', `/platform/config/${id}/deploy`, { changes, reason, expectedChecksum: checksum ?? undefined }),

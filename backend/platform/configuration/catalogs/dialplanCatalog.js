@@ -580,3 +580,36 @@ export function knownApplicationNames() {
 export function knownFieldNames() {
   return Object.keys(FIELDS);
 }
+
+// ── Security classification (R1, decision 2 — detection only) ────────────────
+//
+// Applications that let one caller listen to, join or take over another caller's
+// call. An entry is unsafe because of the application it RUNS, never because of
+// its number (decision 2.1/2.2). Kept separate from APPLICATIONS on purpose: the
+// validator's "known application" behaviour is unchanged by R1.
+
+const SECURITY_APPLICATIONS = {
+  eavesdrop: { class: 'call_listening', label: 'Call listening (eavesdrop)' },
+  intercept: { class: 'call_takeover',  label: 'Call takeover (intercept)' },
+  three_way: { class: 'call_takeover',  label: 'Call takeover (three-way join)' },
+};
+
+/** Applications that run external script code the dialplan cannot show (inspection must verify them). */
+const SCRIPT_APPLICATIONS = new Set(['lua', 'javascript', 'python', 'perl', 'system']);
+
+/**
+ * @param {string} name application name
+ * @returns {{ class: 'call_listening'|'call_takeover', label: string } | null}
+ */
+export function securityClassOf(name) {
+  return SECURITY_APPLICATIONS[name] ? { ...SECURITY_APPLICATIONS[name] } : null;
+}
+
+/** True when the application runs a script whose actions are not visible in the dialplan. */
+export function isScriptApplication(name) {
+  return SCRIPT_APPLICATIONS.has(name);
+}
+
+export function securityApplicationNames() {
+  return Object.keys(SECURITY_APPLICATIONS);
+}
