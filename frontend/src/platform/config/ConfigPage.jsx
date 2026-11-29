@@ -213,8 +213,8 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
 
       {/* Renderer — dispatched by docType */}
       {docType === 'hierarchical'
-        ? <HierarchicalRenderer providerId={providerId} entries={entries} deploying={deploying} />
-        : <FlatRenderer         providerId={providerId} entries={entries} deploying={deploying} />
+        ? <HierarchicalRenderer providerId={providerId} entries={entries} deploying={deploying} readOnly={readOnly} />
+        : <FlatRenderer         providerId={providerId} entries={entries} deploying={deploying || readOnly} />
       }
 
       {/* Deploy modal */}

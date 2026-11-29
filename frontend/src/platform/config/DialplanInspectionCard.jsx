@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ShieldAlert, RefreshCw, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import { api } from '../../api/client.js';
-import { inspectionStatus, findingLabel, numberLabel, ownerCounts } from './inspectionView.js';
+import { inspectionStatus, findingLabel, numberLabel, ownerCounts, groupReasons, splitFindings } from './inspectionView.js';
 
 // R1 T3 — read-only dialplan inspection (super-admin). Runs only when asked; never changes anything.
 const TONE = {
@@ -51,7 +51,9 @@ export default function DialplanInspectionCard() {
         <>
           {!result.complete && (
             <ul className="text-[11px] text-red-600 dark:text-red-400 list-disc pl-5" data-testid="incomplete-reasons">
-              {result.incompleteReasons.map((r, i) => <li key={i}>{r.detail}</li>)}
+              {groupReasons(result.incompleteReasons).map((r, i) => (
+                <li key={i}>{r.detail}{r.count > 1 && <span className="text-text-muted"> (×{r.count})</span>}</li>
+              ))}
             </ul>
           )}
           <div className="flex flex-wrap gap-3 text-[11px] text-text-muted">
@@ -60,28 +62,48 @@ export default function DialplanInspectionCard() {
             {ownerCounts(result).map((o) => <span key={o.owner}>{o.owner} {o.count}</span>)}
             <span>Inspected {new Date(result.inspectedAt).toLocaleTimeString()}</span>
           </div>
-          {result.findings.length > 0 && (
-            <table className="w-full text-[11px]">
-              <thead>
-                <tr className="text-left text-text-muted">
-                  <th className="py-1 pr-2">Context · position</th><th className="py-1 pr-2">Entry</th>
-                  <th className="py-1 pr-2">Number</th><th className="py-1">Finding</th>
-                </tr>
-              </thead>
-              <tbody>
-                {result.findings.map((f, i) => (
-                  <tr key={i} className="border-t border-surface-border" data-testid="inspection-finding">
-                    <td className="py-1 pr-2 font-mono">{f.context} · {f.index}</td>
-                    <td className="py-1 pr-2">{f.name}</td>
-                    <td className="py-1 pr-2 font-mono">{numberLabel(f.numbers)}</td>
-                    <td className={`py-1 ${f.severity === 'info' ? 'text-text-muted' : 'text-red-600 dark:text-red-400'}`}>{findingLabel(f)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          {(() => {
+            const { attention, background } = splitFindings(result.findings);
+            return (
+              <>
+                {attention.length > 0 && <FindingsTable rows={attention} testid="inspection-finding" />}
+                {background.length > 0 && (
+                  <details className="text-[11px]" data-testid="inspection-background">
+                    <summary className="cursor-pointer text-text-muted">
+                      {background.length} more entr{background.length === 1 ? 'y' : 'ies'} could not be fully checked
+                      (routes known only during the call, scripts, information) — show
+                    </summary>
+                    <FindingsTable rows={background} muted testid="inspection-background-finding" />
+                  </details>
+                )}
+              </>
+            );
+          })()}
         </>
       )}
     </div>
+  );
+}
+
+function FindingsTable({ rows, muted = false, testid }) {
+  return (
+    <table className="w-full text-[11px]">
+      <thead>
+        <tr className="text-left text-text-muted">
+          <th className="py-1 pr-2">Context · position</th><th className="py-1 pr-2">Entry</th>
+          <th className="py-1 pr-2">Number</th><th className="py-1">Finding</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((f, i) => (
+          <tr key={i} className="border-t border-surface-border" data-testid={testid}>
+            <td className="py-1 pr-2 font-mono">{f.context} · {f.index}</td>
+            <td className="py-1 pr-2">{f.name}</td>
+            <td className="py-1 pr-2 font-mono">{numberLabel(f.numbers)}</td>
+            <td className={`py-1 ${muted || f.severity === 'info' ? 'text-text-muted' : 'text-red-600 dark:text-red-400'}`}>{findingLabel(f)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }

@@ -32,7 +32,8 @@ describe('dialplan inspection — plain words, never over-claiming', () => {
   });
 
   it('numbers and owner counts', () => {
-    expect(numberLabel(['^779$', '^88(\\d{4})$|^\\*0(.*)$'])).toBe('779 | 88(\\d{4})$|^\\*0(.*)');
+    // admin form since R1 lab UAT N5 (was the raw regex)
+    expect(numberLabel(['^779$', '^88(\\d{4})$|^\\*0(.*)$'])).toBe('779 · 88XXXX or *0<anything>');
     expect(numberLabel([])).toBe('—');
     expect(ownerCounts(complete(0))).toEqual([
       { owner: 'FreeSWITCH sample', count: 91 }, { owner: 'Customer', count: 12 }, { owner: 'FS-ENRS (legacy, unmarked)', count: 1 }]);

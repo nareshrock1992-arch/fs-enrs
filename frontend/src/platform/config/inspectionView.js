@@ -47,9 +47,75 @@ export function findingLabel(f) {
   return `${owner} · ${classes || 'unsafe'} (${apps})${where}`;
 }
 
-/** "^779$" → "779"; keeps complex patterns readable. */
+/** Split on "|" that is not inside parentheses. */
+function topLevelAlternatives(expr) {
+  const parts = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '\\') { cur += ch + (expr[i + 1] ?? ''); i++; continue; }
+    if (ch === '(') depth++;
+    if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === '|' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+/**
+ * One dial pattern in the words an admin dials (R1 UAT N5): "^\*\*(\d+)$" → "**<digits>", "^88(\d{4})$" → "88XXXX",
+ * "^(redial|870)$" → "redial or 870". Anything not recognised keeps its characters minus the regex escapes.
+ */
+export function dialPattern(expr) {
+  return topLevelAlternatives(String(expr ?? '').trim())
+    .map((p) => p
+      .replace(/^\^/, '').replace(/\$$/, '')
+      .replace(/\(?\\d\{(\d+)\}\)?/g, (_, n) => 'X'.repeat(Math.min(Number(n), 12)))
+      .replace(/\(?\\d\+\)?/g, '<digits>')
+      .replace(/\(?\\d\*\)?/g, '<digits>')
+      .replace(/\(?\.\*\)?/g, '<anything>')
+      .replace(/\(?\.\+\)?/g, '<anything>')
+      .replace(/\\d/g, 'X')
+      .replace(/\(([^()\\]+)\)/g, (_, inner) => inner.split('|').join(' or '))
+      .replace(/\\(.)/g, '$1'))
+    .join(' or ');
+}
+
+/** Numbers of an entry in admin form; "—" when the entry has no number condition. */
 export function numberLabel(numbers) {
-  return (numbers || []).map((n) => String(n).replace(/^\^/, '').replace(/\$$/, '')).join(' | ') || '—';
+  return (numbers || []).map(dialPattern).join(' · ') || '—';
+}
+
+/** Identical reasons (e.g. two entries with the same name) shown once with a count (R1 UAT N3). */
+export function groupReasons(reasons) {
+  const out = [];
+  for (const r of reasons || []) {
+    const hit = out.find((x) => x.detail === r.detail);
+    if (hit) hit.count += 1; else out.push({ detail: r.detail, code: r.code, count: 1 });
+  }
+  return out;
+}
+
+const ATTENTION_ORDER = { unsafe: 0, 'unsafe-script': 1, indirect: 2, unverified: 3, unreachable: 4 };
+
+/**
+ * Real findings first, background noise folded away (R1 UAT N4):
+ * - attention: unsafe, unsafe scripts, indirect routes, hidden unsafe text (unverified WITH applications), and
+ *   unsafe entries in contexts nothing reaches;
+ * - background: routes only known during the call, scripts that could not be checked, information.
+ */
+export function splitFindings(findings) {
+  const attention = [];
+  const background = [];
+  for (const f of findings || []) {
+    const hiddenUnsafe = f.severity === 'unverified' && (f.applications || []).length > 0;
+    if (f.severity in ATTENTION_ORDER && (f.severity !== 'unverified' || hiddenUnsafe)) attention.push(f);
+    else background.push(f);
+  }
+  attention.sort((a, b) => ATTENTION_ORDER[a.severity] - ATTENTION_ORDER[b.severity]);
+  return { attention, background };
 }
 
 export function ownerCounts(r) {
