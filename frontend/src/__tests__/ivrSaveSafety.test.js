@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { reducer, buildSavePayload } from '../hooks/useIvrGraph.js';
 import {
-  createAutosaveController, describePublishFailure, PUBLISH_CONFLICT_MESSAGE,
+  createAutosaveController, describePublishFailure, PUBLISH_CONFLICT_MESSAGE, PUBLISH_FAILED_MESSAGE,
   publishBlockedReason, canonicalJson,
 } from '../hooks/autosave.js';
 
@@ -35,7 +35,7 @@ function harness({ recover = false, renderLag = false } = {}) {
   let rendered = state;
   const server = { hash: H0, n: 0, writes: 0, gets: 0, graph: JSON.stringify(FLOW.graph), afterGet: null };
   const timers = []; const sent = []; const held = []; let ctl;
-  let mode = 'ok';          // 'ok' | 'hold' | 'commit-then-network-error' | 'network-error'
+  let mode = 'ok';          // 'ok' | 'hold' | 'hold-commit-lost' | 'commit-then-network-error' | 'network-error'
   const dispatch = (a) => {
     state = reducer(state, a);
     if (renderLag) setTimeout(() => { rendered = state; ctl?.schedule(); }, 0);
@@ -54,6 +54,8 @@ function harness({ recover = false, renderLag = false } = {}) {
     save: (_u, s) => {
       const body = buildSavePayload(s); sent.push(body);
       if (mode === 'network-error') return Promise.reject(new TypeError('Failed to fetch'));
+      if (mode === 'hold-commit-lost') return new Promise((_resolve, reject) => held.push(() => {
+        commit(body); reject(new TypeError('Failed to fetch')); }));
       if (mode === 'hold') return new Promise((resolve, reject) => held.push(() => {
         const r = commit(body); return r.err ? reject(r.err) : resolve(r.ok); }));
       const r = commit(body);
@@ -238,6 +240,37 @@ describe('QA F1 lost reply, then more edits before the retry', () => {
     expect(h.timers).toHaveLength(0);
   });
 
+  it('QA-3 strict rule: reload between a lost save and the 409 -> no GET, no adoption, the conflict banner shows', async () => {
+    const h = harness({ recover: true });
+    h.setMode('hold-commit-lost');
+    h.edit(); await h.fireOne();                       // save in flight
+    h.dispatch({ type: 'SEED', flow: FLOW });          // reload answered before the save committed (still H0)
+    await h.release();                                 // now stored on the server, reply lost
+    expect(h.server.writes).toBe(1);
+    expect(h.state.flowMeta.draft_hash).toBe(H0);
+    h.setMode('ok');
+    h.edit(); await h.fireOne(); await h.tick(); await h.tick();
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0]);
+    expect(h.server.gets).toBe(0);                     // the pre-reload save is not a candidate
+    expect(h.state.saveConflict).not.toBe(null);       // safe: the admin reloads
+    expect(h.state.flowMeta.draft_hash).toBe(H0);      // nothing adopted
+    expect(h.server.writes).toBe(1);                   // nothing overwritten
+  });
+
+  it('QA-3 strict rule: a version restore (no reload) between a lost save and the 409 still recovers', async () => {
+    const h = harness({ recover: true });
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.fireOne();                       // stored on the server, reply lost
+    h.restore();                                       // same load: loadEpoch unchanged
+    h.setMode('ok');
+    await h.fireOne(); await h.tick(); await h.tick();
+    expect(h.server.gets).toBe(1);
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0, hashN(1)]);
+    expect(h.state.saveConflict).toBe(null);
+    expect(JSON.parse(h.server.graph).nodes.n1.text).toBe('Old v1');
+    expect(h.state.dirty).toBe(false);
+  });
+
   it('a conflict with no earlier failed save does not GET at all', async () => {
     const h = harness({ recover: true });
     h.server.hash = '9'.repeat(32); h.server.graph = '"changed elsewhere"';
@@ -361,6 +394,36 @@ describe('KF-31 / KF-32 F10 publish conflict', () => {
       .toBe('Could not save before publishing: HTTP 500');
     expect(describePublishFailure(Object.assign(new Error('INVALID'), { status: 400, data: { errors: ['a', 'b'] } }), 'publish').message)
       .toBe('a · b');
+  });
+
+  // Built exactly as api/client.js does: err.message = the reply's `error` code.
+  const apiError = (status, data) => Object.assign(new Error(data.error || `HTTP ${status}`), { data, status });
+
+  it('QA-3 F1: a publish failure shows the server\'s sentence, never the raw code', () => {
+    const cases = [
+      [503, { error: 'DB_RETRY', message: 'The server was busy. Please try again.' }],
+      [503, { error: 'MEDIA_BUSY', message: 'A referenced media file is being changed right now. Nothing was saved — try again shortly.' }],
+      [503, { error: 'MEDIA_CHANGED', message: 'The item changed while it was being saved. Nothing was saved — try again.' }],
+    ];
+    for (const [status, data] of cases) {
+      const { conflict, message } = describePublishFailure(apiError(status, data), 'publish');
+      expect(conflict).toBe(null);
+      expect(message).toBe(data.message);
+    }
+  });
+
+  it('QA-3 F1: a publish failure without a message still reads as plain words', () => {
+    const msg = (status, data) => describePublishFailure(apiError(status, data), 'publish').message;
+    for (const code of ['DB_RETRY', 'MEDIA_BUSY', 'MEDIA_CHANGED', 'SOME_NEW_CODE']) {
+      const m = msg(503, { error: code });
+      expect(m).not.toMatch(/[A-Z]+_[A-Z]+/);
+      expect(m.length).toBeGreaterThan(10);
+    }
+    expect(msg(503, { error: 'SOME_NEW_CODE' })).toBe(PUBLISH_FAILED_MESSAGE);
+    expect(msg(502, {})).toBe(PUBLISH_FAILED_MESSAGE);                 // "HTTP 502" is not shown
+    expect(msg(404, { error: 'Flow not found' })).toBe('Flow not found'); // already words: kept
+    expect(describePublishFailure(new TypeError('Failed to fetch'), 'publish').message).toBe('Failed to fetch');
+    expect(describePublishFailure(undefined, 'publish').message).toBe(PUBLISH_FAILED_MESSAGE);
   });
 });
 

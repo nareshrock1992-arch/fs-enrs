@@ -18,6 +18,9 @@
 //     a draft conflict, the stored draft is fetched once; if it is exactly a graph
 //     this tab sent (key-order independent, as jsonb stores it), its fingerprint
 //     is adopted and the current edits are sent once more. Otherwise: real conflict.
+//     Only graphs sent since the current load count (same loadEpoch): after a
+//     reload no lost save is adopted, the banner shows instead (safe). A version
+//     restore does not change loadEpoch, so the recovery still works after one.
 //   - While a draft conflict is shown (saveConflict) nothing is sent — not by
 //     autosave, Ctrl+S or the Save button — until the admin reloads (KF-32 F7).
 //   - A save only clears `dirty` if no edit happened while it was in flight
@@ -109,6 +112,16 @@ export function publishBlockedReason({ dirty, layoutDirty, saving } = {}) {
 }
 
 export const PUBLISH_CONFLICT_MESSAGE = 'Not published: this draft was changed somewhere else. Reload the latest draft first.';
+export const PUBLISH_FAILED_MESSAGE   = 'Not published. Please try again.';
+
+// Plain words for server codes, used only when the reply carries no message.
+const PLAIN_ERROR_WORDS = Object.freeze({
+  DB_RETRY:      'The server was busy. Please try again.',
+  MEDIA_BUSY:    'A media file used by this flow is being changed right now. Please try again shortly.',
+  MEDIA_CHANGED: 'A media file used by this flow changed while publishing. Please try again.',
+});
+// A bare code ("MEDIA_BUSY") or the client's "HTTP 503" fallback — never shown to the admin.
+const looksLikeCode = (m) => /^[A-Z][A-Z0-9_]*$/.test(m) || /^HTTP \d+$/.test(m);
 
 /**
  * Publish dialog error (KF-31 / KF-32 F10). `stage` = 'save' (the save before
@@ -121,7 +134,13 @@ export function describePublishFailure(err, stage = 'publish') {
   if (stage === 'save') {
     return { conflict: null, message: 'Could not save before publishing: ' + (err?.data?.message || err?.message || 'Save failed') };
   }
-  return { conflict: null, message: err?.data?.errors?.join(' · ') || err?.message || 'Publish failed' };
+  // api/client.js sets err.message to the reply's `error` code, so prefer the
+  // reply's own sentence and never show a bare code (QA-3 F1).
+  const joined = Array.isArray(err?.data?.errors) ? err.data.errors.join(' · ') : '';
+  const raw = typeof err?.message === 'string' ? err.message : '';
+  const message = joined || err?.data?.message || PLAIN_ERROR_WORDS[err?.data?.error] ||
+    (raw && !looksLikeCode(raw) ? raw : '') || PUBLISH_FAILED_MESSAGE;
+  return { conflict: null, message };
 }
 
 /**
@@ -159,7 +178,7 @@ export function createAutosaveController({
   // Graphs whose save failed transiently (maybe stored, reply lost), with the
   // flow and fingerprint they were sent with. Cleared by any successful save.
   const MAX_UNCONFIRMED = 10;
-  let unconfirmed = [];      // [{ flowUuid, expected, canon }]
+  let unconfirmed = [];      // [{ flowUuid, loadEpoch, expected, canon }]
 
   const cancel = () => { if (timer) { clearTimer(timer); timer = null; } };
 
@@ -202,7 +221,7 @@ export function createAutosaveController({
     if (!active || now?.flowMeta?.flow_uuid !== flowUuid) return;   // unmounted / another flow: ignore
     if (!error) unconfirmed = [];                                    // the server answered: nothing unconfirmed
     else if (sentCanon && classifySaveError(error) === 'transient') {
-      unconfirmed = [...unconfirmed.filter((u) => u.canon !== sentCanon), { flowUuid, expected, canon: sentCanon }]
+      unconfirmed = [...unconfirmed.filter((u) => u.canon !== sentCanon), { flowUuid, loadEpoch, expected, canon: sentCanon }]
         .slice(-MAX_UNCONFIRMED);
     }
     if (now?.seedEpoch !== epoch) {
@@ -248,16 +267,20 @@ export function createAutosaveController({
   /**
    * After a 409: is the stored draft exactly a graph this tab sent with the same
    * fingerprint, whose reply was lost? Then adopt the stored fingerprint and
-   * return it. Any doubt (GET fails, the tab moved on, other content) → false.
+   * return it. Only saves sent since the current load count: a candidate from
+   * before a reload is never adopted (strict rule, see header). Any doubt (GET
+   * fails, the tab moved on, other content) → false.
    */
   async function adoptLostSave(flowUuid, expected, epoch) {
-    const candidates = unconfirmed.filter((u) => u.flowUuid === flowUuid && u.expected === expected);
+    const loadEpoch = getState()?.loadEpoch;
+    const candidates = unconfirmed.filter((u) => u.flowUuid === flowUuid && u.expected === expected &&
+                                                 u.loadEpoch === loadEpoch);
     if (!candidates.length) return false;
     let stored;
     try { stored = (await fetchDraft(flowUuid))?.flow; } catch { return false; }
     const now = getState();
     if (!active || !stored?.draft_hash || now?.flowMeta?.flow_uuid !== flowUuid || now?.seedEpoch !== epoch ||
-        now?.flowMeta?.draft_hash !== expected || now?.saveConflict) return false;
+        now?.loadEpoch !== loadEpoch || now?.flowMeta?.draft_hash !== expected || now?.saveConflict) return false;
     let storedCanon;
     try { storedCanon = canonicalJson(stored.graph); } catch { return false; }
     if (!candidates.some((u) => u.canon === storedCanon)) return false;
