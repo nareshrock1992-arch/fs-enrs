@@ -131,6 +131,7 @@ const INIT = {
   saveError:    null,
   rev:          0,      // bumped on every graph edit (see reducer wrapper)
   seedEpoch:    0,      // bumped on every SEED / RESTORE_VERSION — a save in flight then never marks the new canvas saved
+  loadEpoch:    0,      // bumped on every SEED only — a late save reply never moves the fingerprint of a freshly loaded draft
   saveStatus:   INITIAL_SAVE_STATUS,
   saveConflict: null,   // { updatedAt, updatedBy } when the server refused a save: draft changed elsewhere
   errors:       {},
@@ -164,7 +165,8 @@ function baseReducer(state, action) {
 
     case 'SEED': {
       const { nodes, entryNodeId, viewport } = deserialiseGraph(action.flow.graph);
-      return { ...INIT, nodes, entryNodeId, viewport, flowMeta: action.flow, seedEpoch: (state.seedEpoch || 0) + 1 };
+      return { ...INIT, nodes, entryNodeId, viewport, flowMeta: action.flow,
+               seedEpoch: (state.seedEpoch || 0) + 1, loadEpoch: (state.loadEpoch || 0) + 1 };
     }
 
     // KF-30: "Restore version" puts an old published graph on the canvas AS THE
@@ -191,8 +193,9 @@ function baseReducer(state, action) {
     }
 
     // A save reply that arrived after a reload / restore of the same flow (KF-29):
-    // the request is over and, if it succeeded, the stored draft now has the
-    // returned fingerprint. Nothing is marked saved; a conflict is not cleared.
+    // the request is over. The controller passes the returned fingerprint only
+    // after a restore (not after a reload, ARCH F2). Nothing is marked saved; a
+    // conflict is not cleared.
     case 'STALE_SAVE_REPLY':
       return {
         ...state,
@@ -200,6 +203,13 @@ function baseReducer(state, action) {
         flowMeta: action.draftHash && state.flowMeta
           ? { ...state.flowMeta, draft_hash: action.draftHash } : state.flowMeta,
       };
+
+    // QA F1: the stored draft is exactly this tab's earlier save whose reply was
+    // lost — take its fingerprint so the current edits can be sent on top of it.
+    // Nothing is marked saved here.
+    case 'ADOPT_DRAFT_HASH':
+      return state.flowMeta && action.draftHash
+        ? { ...state, flowMeta: { ...state.flowMeta, draft_hash: action.draftHash } } : state;
 
     // Publish refused with 409 DRAFT_CONFLICT (KF-31): same banner as a save conflict.
     case 'SET_DRAFT_CONFLICT':
@@ -349,7 +359,8 @@ function baseReducer(state, action) {
     case 'MARK_SAVING':      return { ...state, saving: true,  saveError: null };
     // Only clean if nothing was edited while the save was in flight (action.rev = saved revision).
     // Draft conflict check: the draft fingerprint (flowMeta.draft_hash) moves only on
-    // this tab's own successful graph save (or a fresh load / SEED) — never from a
+    // this tab's own successful graph save (or a fresh load / SEED, or ADOPT_DRAFT_HASH
+    // when the stored draft is this tab's own lost-reply save) — never from a
     // rename / test-flag response, which could hide another window's change.
     case 'MARK_SAVED':       return { ...state, saving: false, dirty: action.rev === undefined ? false : state.rev !== action.rev,
                                       saveError: null, saveStatus: INITIAL_SAVE_STATUS, saveConflict: null,
@@ -417,6 +428,8 @@ export function useIvrGraph(flowUuid) {
       getState: () => stateRef.current,
       dispatch,
       save: (flowUuid, s) => api.ivr.update(flowUuid, buildSavePayload(s)),
+      graphOf: (s) => buildSavePayload(s).graph,
+      fetchDraft: (flowUuid) => api.ivr.get(flowUuid),
     });
   }
 

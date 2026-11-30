@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { CheckCircle2, Upload, History, Phone, AlertTriangle, Loader2, Save, FlaskConical, Pencil, ListChecks, ArrowLeft } from 'lucide-react';
 import Modal from '../../ui/Modal.jsx';
 import { api } from '../../../api/client.js';
-import { describePublishFailure } from '../../../hooks/autosave.js';
+import { describePublishFailure, publishBlockedReason } from '../../../hooks/autosave.js';
 
 function humaniseError(err) {
   return err.replace(/^node [^\s:]+[.:]?\s*/, '').trim() || err;
@@ -90,7 +90,12 @@ export default function BuilderToolbar({
     setValidating(false);
   }
 
+  // The server publishes the STORED draft: never publish while what this window
+  // shows is not saved yet (saving, unsaved edits or node moves, failed save).
+  const publishWait = publishBlockedReason({ dirty, layoutDirty, saving });
+
   async function handlePublish() {
+    if (publishWait) { setPubError(publishWait); return; }
     setPubError('');
     setPublishing(true);
     try {
@@ -401,13 +406,22 @@ export default function BuilderToolbar({
               </p>
             )}
 
+            {/* Why Publish is greyed out while the draft is not saved (one line, no duplicate of pubError) */}
+            {!pubError && !draftConflict && !validating && lastValidation?.valid && publishWait && (
+              <p className="text-xs text-text-muted flex items-center gap-1.5">
+                {saving && <Loader2 size={11} className="animate-spin" />}
+                {publishWait}
+              </p>
+            )}
+
             <div className="flex gap-2 justify-end">
               <button onClick={() => setShowPublish(false)} className="btn-ghost text-sm px-4 py-2">
                 Cancel
               </button>
               <button
                 onClick={handlePublish}
-                disabled={draftConflict || publishing || validating || (lastValidation && !lastValidation.valid)}
+                disabled={draftConflict || publishing || validating || !!publishWait || (lastValidation && !lastValidation.valid)}
+                title={publishWait || undefined}
                 className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg
                            bg-brand text-white hover:bg-brand/90 font-medium transition-colors
                            disabled:opacity-50 disabled:cursor-not-allowed"

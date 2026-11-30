@@ -7,6 +7,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { reducer, buildSavePayload } from '../hooks/useIvrGraph.js';
 import {
   createAutosaveController, describePublishFailure, PUBLISH_CONFLICT_MESSAGE,
+  publishBlockedReason, canonicalJson,
 } from '../hooks/autosave.js';
 
 const H0 = '0'.repeat(32);
@@ -24,12 +25,22 @@ const conflict409 = () => Object.assign(new Error('DRAFT_CONFLICT'), {
           updated_at: '2026-11-30T07:06:26.377Z', updated_by_email: 'other@test.local' },
 });
 
-function harness() {
+// jsonb does not keep key order: the stored draft comes back with keys reordered.
+const reverseKeys = (v) => (v && typeof v === 'object' && !Array.isArray(v))
+  ? Object.fromEntries(Object.keys(v).reverse().map((k) => [k, reverseKeys(v[k])])) : v;
+
+// renderLag: like React, getState() (stateRef) only sees a dispatch after the next render.
+function harness({ recover = false, renderLag = false } = {}) {
   let state = reducer({}, { type: 'SEED', flow: FLOW });
-  const server = { hash: H0, n: 0, writes: 0, graph: JSON.stringify(FLOW.graph) };
+  let rendered = state;
+  const server = { hash: H0, n: 0, writes: 0, gets: 0, graph: JSON.stringify(FLOW.graph), afterGet: null };
   const timers = []; const sent = []; const held = []; let ctl;
   let mode = 'ok';          // 'ok' | 'hold' | 'commit-then-network-error' | 'network-error'
-  const dispatch = (a) => { state = reducer(state, a); ctl?.schedule(); };
+  const dispatch = (a) => {
+    state = reducer(state, a);
+    if (renderLag) setTimeout(() => { rendered = state; ctl?.schedule(); }, 0);
+    else ctl?.schedule();
+  };
   const commit = (body) => {
     const g = JSON.stringify(body.graph);
     if (body.expected_draft_hash && body.expected_draft_hash !== server.hash && g !== server.graph) {
@@ -39,7 +50,7 @@ function harness() {
     return { ok: { flow: { ...FLOW, draft_hash: server.hash } } };
   };
   ctl = createAutosaveController({
-    getState: () => state, dispatch,
+    getState: () => (renderLag ? rendered : state), dispatch,
     save: (_u, s) => {
       const body = buildSavePayload(s); sent.push(body);
       if (mode === 'network-error') return Promise.reject(new TypeError('Failed to fetch'));
@@ -49,6 +60,15 @@ function harness() {
       if (mode === 'commit-then-network-error') return Promise.reject(new TypeError('Failed to fetch'));
       return r.err ? Promise.reject(r.err) : Promise.resolve(r.ok);
     },
+    ...(recover ? {
+      graphOf: (s) => buildSavePayload(s).graph,
+      fetchDraft: async () => {
+        server.gets++;
+        const flow = { ...FLOW, graph: reverseKeys(JSON.parse(server.graph)), draft_hash: server.hash };
+        server.afterGet?.();
+        return { flow };
+      },
+    } : {}),
     setTimer: (fn, delay) => { const t = { fn, delay }; timers.push(t); return t; },
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     log: null,
@@ -95,19 +115,32 @@ describe('KF-29 lost / late save replies', () => {
     expect(h.state.dirty).toBe(false);
   });
 
-  it('reload while a save is in flight: the late reply records its fingerprint but does not mark anything saved', async () => {
+  it('ARCH F2: reload while a save is in flight: the late reply does NOT move the loaded fingerprint (worst case a safe conflict)', async () => {
     const h = harness();
     h.setMode('hold');
     h.edit(); await h.fireOne();
     h.dispatch({ type: 'SEED', flow: FLOW });          // reload answered before the save committed
     await h.release();
-    expect(h.state.flowMeta.draft_hash).toBe(hashN(1));
+    expect(h.server.writes).toBe(1);
+    expect(h.state.flowMeta.draft_hash).toBe(H0);      // the loaded draft's fingerprint is kept
     expect(h.state.saveError).toBe(null);
     expect(h.state.saving).toBe(false);
+    expect(h.state.dirty).toBe(false);
     h.setMode('ok');
     h.edit(); await h.fireOne();
-    expect(h.sent[1].expected_draft_hash).toBe(hashN(1));
-    expect(h.state.saveConflict).toBe(null);
+    expect(h.sent[1].expected_draft_hash).toBe(H0);
+    expect(h.state.saveConflict).not.toBe(null);       // refused, never silently overwritten
+    expect(h.server.writes).toBe(1);
+  });
+
+  it('ARCH F2: restore then reload while a save is in flight: the reload still wins', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit(); await h.fireOne();
+    h.restore();
+    h.dispatch({ type: 'SEED', flow: FLOW });
+    await h.release();
+    expect(h.state.flowMeta.draft_hash).toBe(H0);
   });
 
   it('restore while a save is in flight: the restored graph is then autosaved by itself', async () => {
@@ -131,6 +164,126 @@ describe('KF-29 lost / late save replies', () => {
     h.dispatch({ type: 'SEED', flow: { ...FLOW, flow_uuid: 'f-other', draft_hash: 'f'.repeat(32) } });
     await h.release();
     expect(h.state.flowMeta.draft_hash).toBe('f'.repeat(32));
+  });
+});
+
+describe('QA F1 lost reply, then more edits before the retry', () => {
+  it('P1b: the stored draft is this tab\'s own lost save: one GET, fingerprint adopted, current edits saved, no banner', async () => {
+    const h = harness({ recover: true });
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.fireOne();                       // stored on the server, reply lost
+    expect(h.server.writes).toBe(1);
+    h.setMode('ok');
+    h.edit();                                          // admin keeps typing before the retry
+    await h.fireOne();
+    expect(h.state.saveConflict).toBe(null);
+    expect(h.server.gets).toBe(1);
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0, hashN(1)]);
+    expect(h.server.writes).toBe(2);
+    expect(JSON.parse(h.server.graph).nodes.n1.text).toBe('Hi 2');   // the latest edits are stored
+    expect(h.state.dirty).toBe(false);
+    expect(h.state.saveError).toBe(null);
+    expect(h.state.flowMeta.draft_hash).toBe(hashN(2));
+  });
+
+  it('P1b with React\'s render delay: the resend carries the adopted fingerprint, not the stale one', async () => {
+    const h = harness({ recover: true, renderLag: true });
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.tick(); await h.fireOne(); await h.tick();
+    h.setMode('ok');
+    h.edit(); await h.tick();
+    await h.fireOne(); await h.tick(); await h.tick();
+    expect(h.server.gets).toBe(1);
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0, hashN(1)]);
+    expect(h.state.saveConflict).toBe(null);
+    expect(h.state.dirty).toBe(false);
+  });
+
+  it('P1b via Save click: same recovery for a manual save', async () => {
+    const h = harness({ recover: true });
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.fireOne();
+    h.setMode('ok');
+    h.edit();
+    await h.saveNow();
+    expect(h.state.saveConflict).toBe(null);
+    expect(h.state.dirty).toBe(false);
+    expect(h.server.gets).toBe(1);
+  });
+
+  it('a real change elsewhere after a lost reply is still a conflict (one GET, banner, nothing overwritten)', async () => {
+    const h = harness({ recover: true });
+    h.setMode('network-error');                        // never reached the server
+    h.edit(); await h.fireOne();
+    h.server.hash = '9'.repeat(32); h.server.graph = JSON.stringify({ entry_node_id: 'x', nodes: {} });
+    h.setMode('ok');
+    h.edit(); await h.fireOne();
+    expect(h.server.gets).toBe(1);
+    expect(h.state.saveConflict).not.toBe(null);
+    expect(h.state.flowMeta.draft_hash).toBe(H0);
+    expect(h.sent).toHaveLength(2);
+    expect(h.server.writes).toBe(0);
+  });
+
+  it('if the resend is refused too (changed elsewhere meanwhile) the banner shows: no second GET, no loop', async () => {
+    const h = harness({ recover: true });
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.fireOne();
+    h.setMode('ok');
+    h.server.afterGet = () => { h.server.hash = '9'.repeat(32); h.server.graph = '"changed elsewhere"'; h.server.afterGet = null; };
+    h.edit(); await h.fireOne(); await h.tick(); await h.tick();
+    expect(h.server.gets).toBe(1);
+    expect(h.sent).toHaveLength(3);
+    expect(h.state.saveConflict).not.toBe(null);
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('a conflict with no earlier failed save does not GET at all', async () => {
+    const h = harness({ recover: true });
+    h.server.hash = '9'.repeat(32); h.server.graph = '"changed elsewhere"';
+    h.edit(); await h.fireOne();
+    expect(h.server.gets).toBe(0);
+    expect(h.state.saveConflict).not.toBe(null);
+  });
+
+  it('canonicalJson ignores key order (as jsonb stores it) but not values', () => {
+    expect(canonicalJson({ b: 1, a: { d: [1, { y: 2, x: 1 }], c: 'z' } }))
+      .toBe(canonicalJson({ a: { c: 'z', d: [1, { x: 1, y: 2 }] }, b: 1 }));
+    expect(canonicalJson({ a: 1, u: undefined })).toBe(canonicalJson({ a: 1 }));
+    expect(canonicalJson({ a: 1 })).not.toBe(canonicalJson({ a: 2 }));
+  });
+});
+
+describe('ARCH F1 / QA F2 Publish waits until the draft is saved', () => {
+  it('blocked while saving, with unsaved edits or unsaved node moves; allowed when saved', () => {
+    expect(publishBlockedReason({ saving: true })).toMatch(/Saving your changes/);
+    expect(publishBlockedReason({ dirty: true })).toBe('Save your changes before publishing.');
+    expect(publishBlockedReason({ layoutDirty: true })).toBe('Save your changes before publishing.');
+    expect(publishBlockedReason({ dirty: false, layoutDirty: false, saving: false })).toBe(null);
+  });
+
+  it('a failed pre-publish save leaves Publish blocked; a later successful save unblocks it', async () => {
+    const h = harness();
+    h.edit();
+    h.setMode('network-error');
+    await h.saveNow().catch(() => {});                 // the save Publish runs first
+    expect(h.state.saveError).not.toBe(null);
+    expect(publishBlockedReason(h.state)).toBe('Save your changes before publishing.');
+    h.setMode('ok');
+    await h.saveNow();
+    expect(publishBlockedReason(h.state)).toBe(null);
+  });
+
+  it('blocked while the pre-publish save is still running', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit();
+    const p = h.saveNow();
+    await h.tick();
+    expect(h.state.saving).toBe(true);
+    expect(publishBlockedReason(h.state)).not.toBe(null);
+    await h.release(); await p;
+    expect(publishBlockedReason(h.state)).toBe(null);
   });
 });
 

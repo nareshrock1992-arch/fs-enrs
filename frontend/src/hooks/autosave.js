@@ -8,9 +8,16 @@
 //   - Never more than one save request in flight; a manual save waits for it.
 //   - A response after unmount or for another flow is ignored. A response for the
 //     SAME flow after a reload / version restore (seedEpoch changed) never marks
-//     the new canvas saved, but a success still records the returned draft
-//     fingerprint: the server now holds this tab's write, so the next save must
-//     carry that hash (KF-29 — otherwise it is refused as a false conflict).
+//     the new canvas saved. After a version restore only (loadEpoch unchanged) a
+//     success still records the returned draft fingerprint: the server now holds
+//     this tab's write, so the next save must carry that hash (KF-29). After a
+//     reload (SEED) the loaded fingerprint wins — worst case a safe false
+//     conflict, never a newer hash adopted for a draft this tab did not load (ARCH F2).
+//   - Lost reply, then more edits (QA F1): a save that failed transiently may
+//     have been stored anyway. If a later save of a DIFFERENT graph is refused as
+//     a draft conflict, the stored draft is fetched once; if it is exactly a graph
+//     this tab sent (key-order independent, as jsonb stores it), its fingerprint
+//     is adopted and the current edits are sent once more. Otherwise: real conflict.
 //   - While a draft conflict is shown (saveConflict) nothing is sent — not by
 //     autosave, Ctrl+S or the Save button — until the admin reloads (KF-32 F7).
 //   - A save only clears `dirty` if no edit happened while it was in flight
@@ -74,6 +81,33 @@ export function draftConflictOf(err) {
   return { updatedAt: err.data.updated_at || null, updatedBy: err.data.updated_by_email || null };
 }
 
+/**
+ * Stable JSON text of a value: object keys sorted at every level (key order
+ * independent, like PostgreSQL jsonb); undefined members dropped as
+ * JSON.stringify drops them before the request is sent.
+ */
+export function canonicalJson(value) {
+  const norm = (v) => {
+    if (Array.isArray(v)) return '[' + v.map(norm).join(',') + ']';
+    if (v && typeof v === 'object') {
+      return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + norm(v[k])).join(',') + '}';
+    }
+    return JSON.stringify(v);
+  };
+  return norm(JSON.parse(JSON.stringify(value ?? null)));
+}
+
+/**
+ * Why Publish must wait (ARCH F1): the server publishes the STORED draft, so
+ * what the canvas shows must be saved first. A plain sentence, or null when
+ * publishing is allowed.
+ */
+export function publishBlockedReason({ dirty, layoutDirty, saving } = {}) {
+  if (saving) return 'Saving your changes… Publish when saving is done.';
+  if (dirty || layoutDirty) return 'Save your changes before publishing.';
+  return null;
+}
+
 export const PUBLISH_CONFLICT_MESSAGE = 'Not published: this draft was changed somewhere else. Reload the latest draft first.';
 
 /**
@@ -111,14 +145,21 @@ export function describeSaveFailure(err, status, { willRetry = true } = {}) {
  * @param getState  () => current reducer state ({ dirty, saving, rev, seedEpoch, saveStatus, flowMeta, … })
  * @param dispatch  reducer dispatch
  * @param save      (flowUuid, stateSnapshot) => Promise — performs the API call
+ * @param graphOf   optional (stateSnapshot) => the graph object save() sends
+ * @param fetchDraft optional (flowUuid) => Promise<{ flow: { graph, draft_hash } }>;
+ *                  with graphOf it enables the lost-reply recovery (QA F1)
  */
 export function createAutosaveController({
-  getState, dispatch, save,
+  getState, dispatch, save, graphOf = null, fetchDraft = null,
   setTimer = setTimeout, clearTimer = clearTimeout, log = console,
 }) {
   let timer = null;
   let inFlight = null;
   let active = true;
+  // Graphs whose save failed transiently (maybe stored, reply lost), with the
+  // flow and fingerprint they were sent with. Cleared by any successful save.
+  const MAX_UNCONFIRMED = 10;
+  let unconfirmed = [];      // [{ flowUuid, expected, canon }]
 
   const cancel = () => { if (timer) { clearTimer(timer); timer = null; } };
 
@@ -137,10 +178,19 @@ export function createAutosaveController({
     if (s.saveConflict) return;              // KF-32 F7: never send while the conflict banner is up
     if (!manual && autosaveDelayMs(s) === null) return;   // paused (or saving): idle until a change / manual save
 
+    return attempt(s, { manual, mayRecover: true });
+  }
+
+  /** Send one save request for state snapshot `s` and apply its outcome. */
+  async function attempt(s, { manual, mayRecover }) {
     const flowUuid = s.flowMeta.flow_uuid;
     const rev = s.rev;
     const layoutRev = s.layoutRev;
     const epoch = s.seedEpoch;
+    const loadEpoch = s.loadEpoch;
+    const expected = s.flowMeta.draft_hash;
+    let sentCanon = null;
+    if (graphOf) { try { sentCanon = canonicalJson(graphOf(s)); } catch { sentCanon = null; } }
     let error = null;
     let result = null;
     dispatch({ type: 'MARK_SAVING' });
@@ -150,24 +200,70 @@ export function createAutosaveController({
 
     const now = getState();
     if (!active || now?.flowMeta?.flow_uuid !== flowUuid) return;   // unmounted / another flow: ignore
+    if (!error) unconfirmed = [];                                    // the server answered: nothing unconfirmed
+    else if (sentCanon && classifySaveError(error) === 'transient') {
+      unconfirmed = [...unconfirmed.filter((u) => u.canon !== sentCanon), { flowUuid, expected, canon: sentCanon }]
+        .slice(-MAX_UNCONFIRMED);
+    }
     if (now?.seedEpoch !== epoch) {
       // Same flow, but reloaded or a version was restored while this save was in
       // flight: the canvas is not what was saved, so nothing is marked saved and
-      // no error is shown — but a success did change the stored draft, so adopt
-      // its fingerprint (KF-29). Then re-arm autosave for a (dirty) restored graph.
-      dispatch({ type: 'STALE_SAVE_REPLY', draftHash: error ? undefined : result?.flow?.draft_hash });
+      // no error is shown. After a restore only, a success changed the stored
+      // draft this tab is based on, so adopt its fingerprint (KF-29); after a
+      // reload keep the loaded one (ARCH F2). Then re-arm autosave.
+      const adoptHash = !error && now?.loadEpoch === loadEpoch;
+      dispatch({ type: 'STALE_SAVE_REPLY', draftHash: adoptHash ? result?.flow?.draft_hash : undefined });
       schedule();
       return;
     }
     if (!error) { dispatch({ type: 'MARK_SAVED', rev, layoutRev, draftHash: result?.flow?.draft_hash }); return; }
 
+    // QA F1: refused as a conflict, but the stored draft may be this tab's own
+    // earlier save whose reply was lost. One GET, one resend — never a loop.
+    if (mayRecover && draftConflictOf(error) && fetchDraft && sentCanon) {
+      const recovery = adoptLostSave(flowUuid, expected, epoch);
+      inFlight = recovery.then(() => {}, () => {});    // a manual Save waits for the check too
+      const adopted = await recovery.catch(() => null);      // the stored fingerprint, or null
+      if (adopted && active) {
+        // Pass the adopted fingerprint explicitly: React state (getState) may not have re-rendered yet.
+        const latest = getState();
+        return attempt({ ...latest, flowMeta: { ...latest.flowMeta, draft_hash: adopted } }, { manual, mayRecover: false });   // sets inFlight again
+      }
+      inFlight = null;
+      const after = getState();
+      if (!active || after?.flowMeta?.flow_uuid !== flowUuid) return;
+      if (after?.seedEpoch !== epoch) { dispatch({ type: 'STALE_SAVE_REPLY' }); schedule(); return; }
+    }
+
     log?.error?.('[ivr] save failed', error);
-    const status = nextSaveStatus(now.saveStatus, error, rev);
+    const cur = getState();                    // fresh: a recovery check may have run meanwhile
+    const status = nextSaveStatus(cur.saveStatus, error, rev);
     const conflict = draftConflictOf(error);
     // Will autosave really retry? Not for layout-only changes (not dirty) — KF-32 F6.
-    const willRetry = autosaveDelayMs({ ...now, saving: false, saveStatus: status, saveConflict: conflict || now.saveConflict }) !== null;
+    const willRetry = autosaveDelayMs({ ...cur, saving: false, saveStatus: status, saveConflict: conflict || cur.saveConflict }) !== null;
     dispatch({ type: 'MARK_SAVE_ERROR', message: describeSaveFailure(error, status, { willRetry }), status, conflict });
     if (manual) throw error;
+  }
+
+  /**
+   * After a 409: is the stored draft exactly a graph this tab sent with the same
+   * fingerprint, whose reply was lost? Then adopt the stored fingerprint and
+   * return it. Any doubt (GET fails, the tab moved on, other content) → false.
+   */
+  async function adoptLostSave(flowUuid, expected, epoch) {
+    const candidates = unconfirmed.filter((u) => u.flowUuid === flowUuid && u.expected === expected);
+    if (!candidates.length) return false;
+    let stored;
+    try { stored = (await fetchDraft(flowUuid))?.flow; } catch { return false; }
+    const now = getState();
+    if (!active || !stored?.draft_hash || now?.flowMeta?.flow_uuid !== flowUuid || now?.seedEpoch !== epoch ||
+        now?.flowMeta?.draft_hash !== expected || now?.saveConflict) return false;
+    let storedCanon;
+    try { storedCanon = canonicalJson(stored.graph); } catch { return false; }
+    if (!candidates.some((u) => u.canon === storedCanon)) return false;
+    unconfirmed = [];
+    dispatch({ type: 'ADOPT_DRAFT_HASH', draftHash: stored.draft_hash });
+    return stored.draft_hash;
   }
 
   /** (Re)arm the debounce/backoff timer from the current state. */
