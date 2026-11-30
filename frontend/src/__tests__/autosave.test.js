@@ -26,7 +26,8 @@ function harness(saveImpl) {
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     log: null,
   });
-  const edit = (x) => dispatch({ type: 'MOVE_VIEWPORT', viewport: { x, y: 0, zoom: 1 } });
+  let moves = 0; // every edit moves the node to a new spot (a same-spot move is not an edit)
+  const edit = (x) => dispatch({ type: 'MOVE_NODE', id: 'h', x: x * 1000 + (++moves), y: 0 });
   const fireTimer = async () => {
     const t = timers.shift(); if (!t) return null;
     t.fn(); await flush(); return t.delay;
