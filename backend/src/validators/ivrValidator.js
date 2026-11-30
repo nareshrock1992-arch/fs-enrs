@@ -646,6 +646,10 @@ export const UpdateFlowSchema = z.object({
 
 export const PublishFlowSchema = z.object({
   change_notes: z.string().max(500).optional(),
+  // KF-31: fingerprint of the draft the publishing tab shows. When sent, publish is
+  // refused with 409 DRAFT_CONFLICT if the stored draft differs. Optional: clients
+  // that do not send it keep the previous behaviour.
+  expected_draft_hash: z.string().regex(/^[0-9a-f]{32}$/, 'expected_draft_hash must be an md5 hex string').optional(),
 });
 
 export const BindFlowSchema = z.object({

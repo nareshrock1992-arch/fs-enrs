@@ -119,6 +119,38 @@ describe('IVR draft conflict check', () => {
     expect(await storedText()).toBe(winner);
   });
 
+  // KF-29: the save committed but its reply was lost; the client retries the SAME
+  // graph with the fingerprint it had before. Nothing would be overwritten → 200.
+  it('a replay of the identical graph with the previous fingerprint succeeds (200), not a conflict', async () => {
+    const h0 = (await get()).body.flow.draft_hash;
+    const first = await put({ graph: withText('replayed save'), expected_draft_hash: h0 });
+    expect(first.status).toBe(200);
+    const h1 = first.body.flow.draft_hash;
+    expect(h1).not.toBe(h0);
+    const replay = await put({ graph: withText('replayed save'), expected_draft_hash: h0 });   // reply of `first` "lost"
+    expect(replay.status).toBe(200);
+    expect(replay.body.flow.draft_hash).toBe(h1);
+    expect(await storedText()).toBe('replayed save');
+  });
+
+  it('the replay check uses the stored (canonical jsonb) form: different key order still counts as the same graph', async () => {
+    const h0 = (await get()).body.flow.draft_hash;
+    const g = withText('key order');
+    expect((await put({ graph: g, expected_draft_hash: h0 })).status).toBe(200);
+    const reordered = { _layout: g._layout, nodes: { n2: g.nodes.n2, n1: { next: 'n2', text: 'key order', type: 'say' } }, entry_node_id: 'n1' };
+    const replay = await put({ graph: reordered, expected_draft_hash: h0 });
+    expect(replay.status).toBe(200);
+  });
+
+  it('a different graph with the previous fingerprint is still a conflict (409), nothing saved', async () => {
+    const h0 = (await get()).body.flow.draft_hash;
+    expect((await put({ graph: withText('committed'), expected_draft_hash: h0 })).status).toBe(200);
+    const stale = await put({ graph: withText('something else'), expected_draft_hash: h0 });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error).toBe('DRAFT_CONFLICT');
+    expect(await storedText()).toBe('committed');
+  });
+
   it('a malformed fingerprint is rejected by validation (400), nothing saved', async () => {
     const before = await storedText();
     const res = await put({ graph: withText('bad hash'), expected_draft_hash: 'not-a-hash' });
