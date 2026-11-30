@@ -2,6 +2,7 @@ import { useReducer, useCallback, useEffect, useRef } from 'react';
 import { api } from '../api/client.js';
 import { createAutosaveController, INITIAL_SAVE_STATUS } from './autosave.js';
 import { defaultNodeName, copyNodeName } from '../components/ivr/canvas/nodeIdentity.js';
+import { sameViewport } from '../components/ivr/canvas/viewportSync.js';
 
 // ── ID generation ─────────────────────────────────────────────────────────────
 
@@ -114,7 +115,7 @@ const INIT = {
   dirty:        false,
   saving:       false,
   saveError:    null,
-  rev:          0,      // bumped on every graph/viewport edit (see reducer wrapper)
+  rev:          0,      // bumped on every graph edit (see reducer wrapper)
   seedEpoch:    0,      // bumped on every SEED — stale save responses are ignored
   saveStatus:   INITIAL_SAVE_STATUS,
   errors:       {},
@@ -124,13 +125,13 @@ const INIT = {
   viewport:     null, // null = new flow (default transform); object = restore saved pan+zoom
 };
 
-// Wrapper: any edit that changes the graph or viewport and leaves it dirty gets
+// Wrapper: any edit that changes the graph and leaves it dirty gets
 // a new revision, so a save that was in flight during the edit cannot mark the
 // newer state as saved.
 export function reducer(state, action) {
   const next = baseReducer(state, action);
   if (next !== state && next.dirty && action.type !== 'SEED' &&
-      (next.nodes !== state.nodes || next.entryNodeId !== state.entryNodeId || next.viewport !== state.viewport)) {
+      (next.nodes !== state.nodes || next.entryNodeId !== state.entryNodeId)) {
     return { ...next, rev: state.rev + 1 };
   }
   return next;
@@ -144,8 +145,13 @@ function baseReducer(state, action) {
       return { ...INIT, nodes, entryNodeId, viewport, flowMeta: action.flow, seedEpoch: (state.seedEpoch || 0) + 1 };
     }
 
+    // KF-26: pan/zoom is viewing, not editing. It never marks the draft changed
+    // (so it never triggers an autosave on its own); the latest viewport is kept
+    // in memory and rides along with the next real edit's save. An identical
+    // viewport is a no-op.
     case 'MOVE_VIEWPORT':
-      return { ...state, viewport: action.viewport, dirty: true };
+      if (sameViewport(state.viewport, action.viewport)) return state;
+      return { ...state, viewport: action.viewport };
 
     case 'RESTORE_SNAPSHOT':
       return {
@@ -206,6 +212,7 @@ function baseReducer(state, action) {
     case 'MOVE_NODE': {
       const node = state.nodes[action.id];
       if (!node) return state;
+      if (node.x === action.x && node.y === action.y) return state; // click without moving is not an edit
       return {
         ...state,
         nodes: { ...state.nodes, [action.id]: { ...node, x: action.x, y: action.y } },

@@ -9,6 +9,7 @@ import { nodeDisplayNames } from './nodeIdentity.js';
 import FlowNode, { NODE_WIDTH, NODE_HEIGHT } from './FlowNode.jsx';
 import { PORT_INSET, portCenterY, nodeHeight } from './nodeGeometry.js';
 import FlowEdge, { DraftEdge } from './FlowEdge.jsx';
+import { shouldReportViewport } from './viewportSync.js';
 
 // Human-readable Condition operators for the canvas summary (display only —
 // the stored operator token is unchanged).
@@ -197,18 +198,25 @@ export default function FlowCanvas({
 
   // ── Viewport persistence ──────────────────────────────────────────────────
   // Restore the saved pan+zoom once when the flow first loads (savedViewport
-  // transitions from null to an object).  After that, notify the parent of
-  // any user-initiated transform changes so the position can be auto-saved.
+  // transitions from null to an object).  After that, notify the parent only
+  // when the user really pans or zooms.
+  //
+  // KF-26: the old one-shot "skip next notify" flag was consumed in the same
+  // commit as the restore, so the restored viewport was reported as a user pan
+  // and the draft was autosaved on every open/reload. Now we remember the
+  // viewport the parent already knows (initial, restored or last reported) and
+  // compare at the moment the debounce fires.
 
   const viewportRestoredRef = useRef(false);
-  const skipNextVpNotifyRef = useRef(false);
+  const knownViewportRef    = useRef({ ...transform }); // initial transform = baseline
 
   // One-time restore: apply savedViewport the first time it becomes available.
   useEffect(() => {
     if (savedViewport && !viewportRestoredRef.current) {
       viewportRestoredRef.current = true;
-      skipNextVpNotifyRef.current = true; // suppress the echo notification
-      setTransform({ x: savedViewport.x, y: savedViewport.y, scale: savedViewport.scale });
+      const vp = { x: savedViewport.x, y: savedViewport.y, scale: savedViewport.scale };
+      knownViewportRef.current = vp; // the parent already has this one
+      setTransform(vp);
     }
   }, [savedViewport, setTransform]);
 
@@ -216,13 +224,14 @@ export default function FlowCanvas({
   const vpNotifyTimerRef = useRef(null);
   useEffect(() => {
     if (!onViewportChange) return;
-    if (skipNextVpNotifyRef.current) {
-      skipNextVpNotifyRef.current = false;
-      return;
-    }
+    if (!shouldReportViewport(knownViewportRef.current, transform)) return;
     clearTimeout(vpNotifyTimerRef.current);
     vpNotifyTimerRef.current = setTimeout(() => {
-      onViewportChange({ x: transform.x, y: transform.y, scale: transform.scale });
+      const cur = transformRef.current;
+      if (!shouldReportViewport(knownViewportRef.current, cur)) return;
+      const vp = { x: cur.x, y: cur.y, scale: cur.scale };
+      knownViewportRef.current = vp;
+      onViewportChange(vp);
     }, 400);
     return () => clearTimeout(vpNotifyTimerRef.current);
   // eslint-disable-next-line react-hooks/exhaustive-deps
