@@ -6,7 +6,13 @@
 //
 // Rules:
 //   - Never more than one save request in flight; a manual save waits for it.
-//   - A response for a flow that is no longer loaded (unmount / re-seed) is ignored.
+//   - A response after unmount or for another flow is ignored. A response for the
+//     SAME flow after a reload / version restore (seedEpoch changed) never marks
+//     the new canvas saved, but a success still records the returned draft
+//     fingerprint: the server now holds this tab's write, so the next save must
+//     carry that hash (KF-29 — otherwise it is refused as a false conflict).
+//   - While a draft conflict is shown (saveConflict) nothing is sent — not by
+//     autosave, Ctrl+S or the Save button — until the admin reloads (KF-32 F7).
 //   - A save only clears `dirty` if no edit happened while it was in flight
 //     (revision check in the reducer's MARK_SAVED).
 //   - Permanent errors (4xx — e.g. 409 MEDIA_DELETED, 400 validation) are not
@@ -43,6 +49,7 @@ export function retryDelayMs(failures) {
  */
 export function autosaveDelayMs(state) {
   if (!state?.dirty || state.saving || !state.flowMeta?.flow_uuid) return null;
+  if (state.saveConflict) return null;                               // draft changed elsewhere: reload first
   const st = state.saveStatus || INITIAL_SAVE_STATUS;
   if (st.blockedRev !== null && st.blockedRev === state.rev) return null;
   if (st.kind === 'transient' && st.failures > 0) return Math.max(AUTOSAVE_DEBOUNCE_MS, retryDelayMs(st.failures));
@@ -67,8 +74,28 @@ export function draftConflictOf(err) {
   return { updatedAt: err.data.updated_at || null, updatedBy: err.data.updated_by_email || null };
 }
 
-/** Human message for the toolbar ("Save failed" tooltip). */
-export function describeSaveFailure(err, status) {
+export const PUBLISH_CONFLICT_MESSAGE = 'Not published: this draft was changed somewhere else. Reload the latest draft first.';
+
+/**
+ * Publish dialog error (KF-31 / KF-32 F10). `stage` = 'save' (the save before
+ * publishing failed) or 'publish'. A draft conflict is returned as `conflict`
+ * (the caller shows the conflict banner) with plain words, never the raw code.
+ */
+export function describePublishFailure(err, stage = 'publish') {
+  const conflict = draftConflictOf(err);
+  if (conflict) return { conflict, message: PUBLISH_CONFLICT_MESSAGE };
+  if (stage === 'save') {
+    return { conflict: null, message: 'Could not save before publishing: ' + (err?.data?.message || err?.message || 'Save failed') };
+  }
+  return { conflict: null, message: err?.data?.errors?.join(' · ') || err?.message || 'Publish failed' };
+}
+
+/**
+ * Human message for the toolbar ("Save failed" tooltip). `willRetry` is false when
+ * no automatic retry will run (e.g. a manual Save of node positions only, which
+ * never autosave) — then the message must not promise one (KF-32 F6).
+ */
+export function describeSaveFailure(err, status, { willRetry = true } = {}) {
   const base = err?.data?.errors?.[0] || err?.data?.message || err?.message || 'Save failed';
   if (status.kind === 'permanent') {
     return `${base} — changes are NOT saved. Autosave is paused until you edit the flow or click Save.`;
@@ -76,6 +103,7 @@ export function describeSaveFailure(err, status) {
   if (status.blockedRev !== null) {
     return `${base} — changes are NOT saved. Autosave paused after ${status.failures} failed attempts; click Save to retry.`;
   }
+  if (!willRetry) return `${base} — changes are NOT saved. Click Save to retry.`;
   return `${base} — changes are NOT saved yet; retrying in ${Math.round(retryDelayMs(status.failures) / 1000)}s.`;
 }
 
@@ -106,6 +134,7 @@ export function createAutosaveController({
     // are saved by the admin's Save click, or ride along with the next real edit.
     const hasWork = s?.dirty || (manual && s?.layoutDirty);
     if (!active || !hasWork || !s.flowMeta?.flow_uuid) return;
+    if (s.saveConflict) return;              // KF-32 F7: never send while the conflict banner is up
     if (!manual && autosaveDelayMs(s) === null) return;   // paused (or saving): idle until a change / manual save
 
     const flowUuid = s.flowMeta.flow_uuid;
@@ -120,12 +149,24 @@ export function createAutosaveController({
     inFlight = null;
 
     const now = getState();
-    if (!active || now?.flowMeta?.flow_uuid !== flowUuid || now?.seedEpoch !== epoch) return;   // stale response
+    if (!active || now?.flowMeta?.flow_uuid !== flowUuid) return;   // unmounted / another flow: ignore
+    if (now?.seedEpoch !== epoch) {
+      // Same flow, but reloaded or a version was restored while this save was in
+      // flight: the canvas is not what was saved, so nothing is marked saved and
+      // no error is shown — but a success did change the stored draft, so adopt
+      // its fingerprint (KF-29). Then re-arm autosave for a (dirty) restored graph.
+      dispatch({ type: 'STALE_SAVE_REPLY', draftHash: error ? undefined : result?.flow?.draft_hash });
+      schedule();
+      return;
+    }
     if (!error) { dispatch({ type: 'MARK_SAVED', rev, layoutRev, draftHash: result?.flow?.draft_hash }); return; }
 
     log?.error?.('[ivr] save failed', error);
     const status = nextSaveStatus(now.saveStatus, error, rev);
-    dispatch({ type: 'MARK_SAVE_ERROR', message: describeSaveFailure(error, status), status, conflict: draftConflictOf(error) });
+    const conflict = draftConflictOf(error);
+    // Will autosave really retry? Not for layout-only changes (not dirty) — KF-32 F6.
+    const willRetry = autosaveDelayMs({ ...now, saving: false, saveStatus: status, saveConflict: conflict || now.saveConflict }) !== null;
+    dispatch({ type: 'MARK_SAVE_ERROR', message: describeSaveFailure(error, status, { willRetry }), status, conflict });
     if (manual) throw error;
   }
 

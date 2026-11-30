@@ -344,7 +344,10 @@ export const api = {
     update:   (uuid, d)     => request('PUT',    `/ivr/flows/${uuid}`, d),
     delete:   (uuid)        => request('DELETE', `/ivr/flows/${uuid}`),
     validate: (uuid, graph) => request('POST',   `/ivr/flows/${uuid}/validate`, graph ? { graph } : {}),
-    publish:  (uuid, notes) => request('POST',   `/ivr/flows/${uuid}/publish`, { change_notes: notes || undefined }),
+    // expectedDraftHash: the draft fingerprint this tab last loaded/saved; the server
+    // refuses (409 DRAFT_CONFLICT) if the stored draft changed elsewhere (KF-31).
+    publish:  (uuid, notes, expectedDraftHash) => request('POST', `/ivr/flows/${uuid}/publish`,
+      { change_notes: notes || undefined, expected_draft_hash: expectedDraftHash || undefined }),
     versions: (uuid)        => request('GET',    `/ivr/flows/${uuid}/versions`),
     getVersion: (uuid, v)   => request('GET',    `/ivr/flows/${uuid}/versions/${v}`),
     bind:             (uuid, numId) => request('PATCH',  `/ivr/flows/${uuid}/bind`, { emergency_number_id: numId }),

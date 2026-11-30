@@ -218,6 +218,7 @@ export default function IvrBuilder() {
         onShowBind={() => setShowBind(true)}
         onFlowChange={flow => graph.dispatch({ type: 'UPDATE_META', patch: flow })}
         onSaveNow={graph.saveNow}
+        onDraftConflict={graph.markDraftConflict}
         onToggleErrors={() => setShowErrorPanel(v => !v)}
         showErrors={showErrorPanel}
         onBack={handleBack}
@@ -384,7 +385,8 @@ export default function IvrBuilder() {
             setRestoreLoading(true);
             try {
               const { version: full } = await api.ivr.getVersion(uuid, v.version_number);
-              graph.dispatch({ type: 'SEED', flow: { ...graph.flowMeta, graph: full.graph } });
+              // KF-30: the restored graph becomes the draft and is saved (not a clean load).
+              graph.restoreVersion(full.graph);
               setShowHistory(false);
             } catch (e) {
               notify('Failed to load version ' + v.version_number + ': ' + (e.message || 'Unknown error'));

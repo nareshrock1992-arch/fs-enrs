@@ -130,7 +130,7 @@ const INIT = {
   saving:       false,
   saveError:    null,
   rev:          0,      // bumped on every graph edit (see reducer wrapper)
-  seedEpoch:    0,      // bumped on every SEED — stale save responses are ignored
+  seedEpoch:    0,      // bumped on every SEED / RESTORE_VERSION — a save in flight then never marks the new canvas saved
   saveStatus:   INITIAL_SAVE_STATUS,
   saveConflict: null,   // { updatedAt, updatedBy } when the server refused a save: draft changed elsewhere
   errors:       {},
@@ -150,7 +150,9 @@ const INIT = {
 export function reducer(state, action) {
   const next = baseReducer(state, action);
   // MOVE_NODE is layout (tracked by layoutRev), so it never forces a new save revision.
+  // RESTORE_VERSION sets its own revision.
   if (next !== state && next.dirty && action.type !== 'SEED' && action.type !== 'MOVE_NODE' &&
+      action.type !== 'RESTORE_VERSION' &&
       (next.nodes !== state.nodes || next.entryNodeId !== state.entryNodeId)) {
     return { ...next, rev: state.rev + 1 };
   }
@@ -164,6 +166,44 @@ function baseReducer(state, action) {
       const { nodes, entryNodeId, viewport } = deserialiseGraph(action.flow.graph);
       return { ...INIT, nodes, entryNodeId, viewport, flowMeta: action.flow, seedEpoch: (state.seedEpoch || 0) + 1 };
     }
+
+    // KF-30: "Restore version" puts an old published graph on the canvas AS THE
+    // DRAFT. Unlike SEED (a load, which is clean) it is a change that must be
+    // saved: dirty with a new revision, so autosave saves it and Publish saves it
+    // first. The stored draft is unchanged until that save, so the fingerprint
+    // (flowMeta.draft_hash) stays; an existing draft conflict stays too (reload
+    // is the only way out). seedEpoch moves so a save that was in flight for the
+    // previous canvas can never mark the restored graph as saved.
+    case 'RESTORE_VERSION': {
+      const { nodes, entryNodeId, viewport } = deserialiseGraph(action.graph);
+      return {
+        ...state,
+        nodes, entryNodeId,
+        viewport:     viewport || state.viewport,
+        selected:     null,
+        dirty:        true,
+        rev:          (state.rev || 0) + 1,
+        layoutDirty:  false,                  // the restored positions ride along with the save
+        layoutRev:    (state.layoutRev || 0) + 1,
+        seedEpoch:    (state.seedEpoch || 0) + 1,
+        errors: {}, nodeWarnings: {}, warnings: [],
+      };
+    }
+
+    // A save reply that arrived after a reload / restore of the same flow (KF-29):
+    // the request is over and, if it succeeded, the stored draft now has the
+    // returned fingerprint. Nothing is marked saved; a conflict is not cleared.
+    case 'STALE_SAVE_REPLY':
+      return {
+        ...state,
+        saving: false,
+        flowMeta: action.draftHash && state.flowMeta
+          ? { ...state.flowMeta, draft_hash: action.draftHash } : state.flowMeta,
+      };
+
+    // Publish refused with 409 DRAFT_CONFLICT (KF-31): same banner as a save conflict.
+    case 'SET_DRAFT_CONFLICT':
+      return { ...state, saveConflict: action.conflict || { updatedAt: null, updatedBy: null } };
 
     // KF-26: pan/zoom is viewing, not editing. It never marks the draft changed
     // (so it never triggers an autosave on its own); the latest viewport is kept
@@ -400,6 +440,17 @@ export function useIvrGraph(flowUuid) {
     dispatch({ type: 'SEED', flow });
   }), [flowUuid]);
 
+  // Restore an old version as the draft (KF-30). Undo history starts fresh, as
+  // after a reload; the restored graph is then saved by autosave.
+  const restoreVersion = useCallback((graph) => {
+    undoStack.current = [];
+    redoStack.current = [];
+    dispatch({ type: 'RESTORE_VERSION', graph });
+  }, []);
+
+  // Publish refused because the stored draft changed elsewhere (KF-31).
+  const markDraftConflict = useCallback((conflict) => dispatch({ type: 'SET_DRAFT_CONFLICT', conflict }), []);
+
   // ── Public actions (undoable mutations push snapshot first) ──────────────
 
   const addNode = useCallback((nodeType, x, y) => {
@@ -503,7 +554,7 @@ export function useIvrGraph(flowUuid) {
     addNode, duplicateNode, updateNode, moveNode, deleteNode,
     connect, disconnect,
     setSelected, setEntry, updateMeta, moveViewport,
-    validate, saveNow, reloadDraft,
+    validate, saveNow, reloadDraft, restoreVersion, markDraftConflict,
     undo, redo,
     canUndo: undoStack.current.length > 0,
     canRedo: redoStack.current.length > 0,

@@ -1,0 +1,257 @@
+// IVR builder save / restore / publish safety (KF-29 .. KF-32, PR #5 review).
+// Real reducer + real autosave controller + real save payload. The "server" is a
+// fake that applies the backend rule: the expected draft hash must equal the
+// stored hash, EXCEPT a replay of the identical graph (a retry after a lost
+// reply), which is accepted (backend part of KF-29).
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { reducer, buildSavePayload } from '../hooks/useIvrGraph.js';
+import {
+  createAutosaveController, describePublishFailure, PUBLISH_CONFLICT_MESSAGE,
+} from '../hooks/autosave.js';
+
+const H0 = '0'.repeat(32);
+const hashN = (n) => String(n).padStart(32, '0');
+const FLOW = {
+  flow_uuid: 'f-safe', name: 'ZZ TEST save safety', draft_hash: H0,
+  graph: { entry_node_id: 'n1', nodes: { n1: { type: 'say', text: 'Hi', next: 'n2' }, n2: { type: 'hangup' } },
+           _layout: { n1: { x: 100, y: 100 }, n2: { x: 400, y: 100 } } },
+};
+const V1_GRAPH = { entry_node_id: 'n1', nodes: { n1: { type: 'say', text: 'Old v1', next: 'n2' }, n2: { type: 'hangup' } },
+                   _layout: { n1: { x: 10, y: 10 }, n2: { x: 20, y: 20 } } };
+const conflict409 = () => Object.assign(new Error('DRAFT_CONFLICT'), {
+  status: 409,
+  data: { error: 'DRAFT_CONFLICT', message: 'This draft was changed in another window or by another user since you opened it.',
+          updated_at: '2026-11-30T07:06:26.377Z', updated_by_email: 'other@test.local' },
+});
+
+function harness() {
+  let state = reducer({}, { type: 'SEED', flow: FLOW });
+  const server = { hash: H0, n: 0, writes: 0, graph: JSON.stringify(FLOW.graph) };
+  const timers = []; const sent = []; const held = []; let ctl;
+  let mode = 'ok';          // 'ok' | 'hold' | 'commit-then-network-error' | 'network-error'
+  const dispatch = (a) => { state = reducer(state, a); ctl?.schedule(); };
+  const commit = (body) => {
+    const g = JSON.stringify(body.graph);
+    if (body.expected_draft_hash && body.expected_draft_hash !== server.hash && g !== server.graph) {
+      return { err: conflict409() };
+    }
+    if (g !== server.graph) { server.writes++; server.graph = g; server.hash = hashN(++server.n); }
+    return { ok: { flow: { ...FLOW, draft_hash: server.hash } } };
+  };
+  ctl = createAutosaveController({
+    getState: () => state, dispatch,
+    save: (_u, s) => {
+      const body = buildSavePayload(s); sent.push(body);
+      if (mode === 'network-error') return Promise.reject(new TypeError('Failed to fetch'));
+      if (mode === 'hold') return new Promise((resolve, reject) => held.push(() => {
+        const r = commit(body); return r.err ? reject(r.err) : resolve(r.ok); }));
+      const r = commit(body);
+      if (mode === 'commit-then-network-error') return Promise.reject(new TypeError('Failed to fetch'));
+      return r.err ? Promise.reject(r.err) : Promise.resolve(r.ok);
+    },
+    setTimer: (fn, delay) => { const t = { fn, delay }; timers.push(t); return t; },
+    clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
+    log: null,
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  let k = 0;
+  const edit = () => dispatch({ type: 'UPDATE_NODE', id: 'n1', patch: { text: `Hi ${++k}` } });
+  const fireOne = async () => { const t = timers.shift(); if (t) { t.fn(); await tick(); await tick(); } return t; };
+  const release = async () => { held.shift()(); await tick(); await tick(); };
+  const restore = (graph = V1_GRAPH) => dispatch({ type: 'RESTORE_VERSION', graph });
+  return { get state() { return state; }, server, sent, timers, held, dispatch, edit, fireOne, release, tick, restore,
+           setMode: (m) => { mode = m; }, saveNow: () => ctl.run({ manual: true }), ctl };
+}
+
+describe('KF-29 lost / late save replies', () => {
+  it('a retry after a lost reply that the server accepts (200) clears "unsaved" and adopts the new fingerprint', async () => {
+    const h = harness();
+    h.setMode('commit-then-network-error');
+    h.edit(); await h.fireOne();                       // committed on the server, reply lost
+    expect(h.server.writes).toBe(1);
+    expect(h.state.dirty).toBe(true);
+    h.setMode('ok');
+    await h.fireOne();                                 // automatic retry, same (old) fingerprint
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0]);
+    expect(h.state.saveConflict).toBe(null);
+    expect(h.state.dirty).toBe(false);
+    expect(h.state.flowMeta.draft_hash).toBe(hashN(1));
+  });
+
+  it('restore while a save is in flight: the late reply still records its fingerprint, so the next save is not a false conflict', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit(); await h.fireOne();                       // autosave in flight
+    h.restore();
+    await h.release();                                 // in-flight save commits (hash 1)
+    expect(h.server.writes).toBe(1);
+    expect(h.state.flowMeta.draft_hash).toBe(hashN(1));
+    expect(h.state.dirty).toBe(true);                  // the restored graph is NOT marked saved
+    expect(h.state.saving).toBe(false);
+    h.setMode('ok');
+    h.edit(); await h.fireOne();
+    expect(h.sent[1].expected_draft_hash).toBe(hashN(1));
+    expect(h.state.saveConflict).toBe(null);
+    expect(h.state.dirty).toBe(false);
+  });
+
+  it('reload while a save is in flight: the late reply records its fingerprint but does not mark anything saved', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit(); await h.fireOne();
+    h.dispatch({ type: 'SEED', flow: FLOW });          // reload answered before the save committed
+    await h.release();
+    expect(h.state.flowMeta.draft_hash).toBe(hashN(1));
+    expect(h.state.saveError).toBe(null);
+    expect(h.state.saving).toBe(false);
+    h.setMode('ok');
+    h.edit(); await h.fireOne();
+    expect(h.sent[1].expected_draft_hash).toBe(hashN(1));
+    expect(h.state.saveConflict).toBe(null);
+  });
+
+  it('restore while a save is in flight: the restored graph is then autosaved by itself', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit(); await h.fireOne();
+    h.restore();
+    h.setMode('ok');
+    await h.release();                                 // late reply re-arms autosave
+    expect(h.timers).toHaveLength(1);
+    await h.fireOne();
+    expect(h.sent[1].graph.nodes.n1.text).toBe('Old v1');
+    expect(h.sent[1].expected_draft_hash).toBe(hashN(1));
+    expect(h.state.dirty).toBe(false);
+  });
+
+  it('a late reply for another flow is still ignored', async () => {
+    const h = harness();
+    h.setMode('hold');
+    h.edit(); await h.fireOne();
+    h.dispatch({ type: 'SEED', flow: { ...FLOW, flow_uuid: 'f-other', draft_hash: 'f'.repeat(32) } });
+    await h.release();
+    expect(h.state.flowMeta.draft_hash).toBe('f'.repeat(32));
+  });
+});
+
+describe('KF-30 Restore version makes the restored graph the draft', () => {
+  it('restore marks the draft changed with a new revision (so autosave / Publish save it)', () => {
+    const h = harness();
+    const rev = h.state.rev;
+    h.restore();
+    expect(h.state.nodes.n1.text).toBe('Old v1');
+    expect(h.state.dirty).toBe(true);
+    expect(h.state.rev).toBe(rev + 1);
+    expect(h.timers).toHaveLength(1);                  // autosave armed
+  });
+
+  it('autosave saves the restored graph (with its positions) against the unchanged fingerprint', async () => {
+    const h = harness();
+    h.restore();
+    expect(h.state.flowMeta.draft_hash).toBe(H0);
+    await h.fireOne();
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0].graph.nodes.n1.text).toBe('Old v1');
+    expect(h.sent[0].graph._layout.n1).toEqual({ x: 10, y: 10 });
+    expect(h.sent[0].expected_draft_hash).toBe(H0);
+    expect(h.state.dirty).toBe(false);
+    expect(h.state.layoutDirty).toBe(false);
+  });
+
+  it('restore during a draft conflict keeps the conflict and the stale fingerprint, and saves nothing', async () => {
+    const h = harness();
+    h.server.hash = '9'.repeat(32); h.server.graph = 'changed elsewhere';
+    h.edit(); await h.fireOne();                       // 409
+    expect(h.state.saveConflict).not.toBe(null);
+    h.restore();
+    expect(h.state.flowMeta.draft_hash).toBe(H0);
+    expect(h.state.saveConflict).not.toBe(null);
+    expect(h.timers).toHaveLength(0);
+    await h.saveNow();
+    expect(h.sent).toHaveLength(1);
+  });
+});
+
+describe('KF-31 / KF-32 F10 publish conflict', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('publish sends the tab\'s draft fingerprint (and none when there is none)', async () => {
+    const mem = new Map();
+    vi.stubGlobal('localStorage', { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) });
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ version: { version_number: 2 } }) }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.resetModules();
+    const { api } = await import('../api/client.js');
+    await api.ivr.publish('f-safe', 'notes', H0);
+    await api.ivr.publish('f-safe', '', undefined);
+    const bodies = fetchMock.mock.calls.map(([, o]) => JSON.parse(o.body));
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/ivr\/flows\/f-safe\/publish$/);
+    expect(bodies[0]).toEqual({ change_notes: 'notes', expected_draft_hash: H0 });
+    expect(bodies[1]).toEqual({});
+  });
+
+  it('a 409 DRAFT_CONFLICT from publish sets the same conflict banner as a save conflict', () => {
+    const h = harness();
+    const { conflict } = describePublishFailure(conflict409(), 'publish');
+    h.dispatch({ type: 'SET_DRAFT_CONFLICT', conflict });
+    expect(h.state.saveConflict).toEqual({ updatedAt: '2026-11-30T07:06:26.377Z', updatedBy: 'other@test.local' });
+  });
+
+  it('publish / pre-publish save conflicts are described in plain words, never the raw code', () => {
+    for (const stage of ['publish', 'save']) {
+      const { conflict, message } = describePublishFailure(conflict409(), stage);
+      expect(conflict).not.toBe(null);
+      expect(message).toBe(PUBLISH_CONFLICT_MESSAGE);
+      expect(message).not.toMatch(/DRAFT_CONFLICT/);
+    }
+    expect(describePublishFailure(Object.assign(new Error('HTTP 500'), { status: 500, data: {} }), 'save').message)
+      .toBe('Could not save before publishing: HTTP 500');
+    expect(describePublishFailure(Object.assign(new Error('INVALID'), { status: 400, data: { errors: ['a', 'b'] } }), 'publish').message)
+      .toBe('a · b');
+  });
+});
+
+describe('KF-32 F6 / F7', () => {
+  it('F6: a failed manual Save of moved nodes says "click Save to retry", and no retry is armed', async () => {
+    const h = harness();
+    h.dispatch({ type: 'MOVE_NODE', id: 'n2', x: 450, y: 160 });
+    h.setMode('network-error');
+    await h.saveNow().catch(() => {});
+    expect(h.sent).toHaveLength(1);
+    expect(h.timers).toHaveLength(0);
+    expect(h.state.saveError).not.toMatch(/retrying in/);
+    expect(h.state.saveError).toMatch(/Click Save to retry/);
+  });
+
+  it('F6: a failed autosave of a real edit still says "retrying" and does retry', async () => {
+    const h = harness();
+    h.setMode('network-error');
+    h.edit(); await h.fireOne();
+    expect(h.state.saveError).toMatch(/retrying in/);
+    expect(h.timers).toHaveLength(1);
+  });
+
+  it('F7: during a draft conflict, Save / Ctrl+S (manual run) sends nothing', async () => {
+    const h = harness();
+    h.server.hash = '9'.repeat(32); h.server.graph = 'changed elsewhere';
+    h.edit(); await h.fireOne();                       // 409 -> conflict
+    expect(h.state.saveConflict).not.toBe(null);
+    await h.saveNow();
+    h.dispatch({ type: 'MOVE_NODE', id: 'n2', x: 1, y: 1 });
+    await h.saveNow();
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('F7: during a draft conflict, further edits do not autosave; a reload starts saving again', async () => {
+    const h = harness();
+    h.server.hash = '9'.repeat(32); h.server.graph = 'changed elsewhere';
+    h.edit(); await h.fireOne();
+    h.edit();
+    expect(h.timers).toHaveLength(0);
+    expect(h.sent).toHaveLength(1);
+    h.dispatch({ type: 'SEED', flow: { ...FLOW, draft_hash: '9'.repeat(32) } });   // Reload latest draft
+    h.edit(); await h.fireOne();
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1].expected_draft_hash).toBe('9'.repeat(32));
+  });
+});
