@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { CheckCircle2, Upload, History, Phone, AlertTriangle, Loader2, Save, FlaskConical, Pencil, ListChecks, ArrowLeft } from 'lucide-react';
 import Modal from '../../ui/Modal.jsx';
 import { api } from '../../../api/client.js';
+import { describePublishFailure, publishBlockedReason } from '../../../hooks/autosave.js';
 
 function humaniseError(err) {
   return err.replace(/^node [^\s:]+[.:]?\s*/, '').trim() || err;
@@ -23,6 +24,7 @@ export default function BuilderToolbar({
   onShowBind,
   onFlowChange,
   onSaveNow,
+  onDraftConflict,         // (conflict) => void — publish refused: the stored draft changed elsewhere
   onToggleErrors,
   showErrors,
   onBack,
@@ -88,17 +90,28 @@ export default function BuilderToolbar({
     setValidating(false);
   }
 
+  // The server publishes the STORED draft: never publish while what this window
+  // shows is not saved yet (saving, unsaved edits or node moves, failed save).
+  const publishWait = publishBlockedReason({ dirty, layoutDirty, saving });
+
   async function handlePublish() {
+    if (publishWait) { setPubError(publishWait); return; }
     setPubError('');
     setPublishing(true);
     try {
-      const r = await api.ivr.publish(flow.flow_uuid, changeNotes);
+      // Send the fingerprint of the draft this window shows, so the server refuses
+      // to publish a newer draft saved elsewhere (KF-31).
+      const r = await api.ivr.publish(flow.flow_uuid, changeNotes, flow.draft_hash);
       onPublished?.(r.version);
       setShowPublish(false);
       setChangeNotes('');
       setLastValidation(null);
     } catch (e) {
-      setPubError(e.data?.errors?.join(' · ') || e.message || 'Publish failed');
+      const { conflict, message } = describePublishFailure(e, 'publish');
+      // A conflict raises the same banner as a save conflict; the dialog then shows
+      // "Publishing is blocked", so no second message (plain words if no banner).
+      if (conflict && onDraftConflict) { onDraftConflict(conflict); setPubError(''); }
+      else setPubError(message);
     } finally {
       setPublishing(false);
     }
@@ -127,7 +140,10 @@ export default function BuilderToolbar({
       try {
         await onSaveNow();
       } catch (e) {
-        setPubError('Could not save before publishing: ' + (e.message || 'Save failed'));
+        // A draft conflict is already shown by the banner (set by the failed save)
+        // and the "Publishing is blocked" note — never the raw code (KF-32 F10).
+        const { conflict, message } = describePublishFailure(e, 'save');
+        setPubError(conflict && onDraftConflict ? '' : message);
       }
     }
   }
@@ -390,13 +406,22 @@ export default function BuilderToolbar({
               </p>
             )}
 
+            {/* Why Publish is greyed out while the draft is not saved (one line, no duplicate of pubError) */}
+            {!pubError && !draftConflict && !validating && lastValidation?.valid && publishWait && (
+              <p className="text-xs text-text-muted flex items-center gap-1.5">
+                {saving && <Loader2 size={11} className="animate-spin" />}
+                {publishWait}
+              </p>
+            )}
+
             <div className="flex gap-2 justify-end">
               <button onClick={() => setShowPublish(false)} className="btn-ghost text-sm px-4 py-2">
                 Cancel
               </button>
               <button
                 onClick={handlePublish}
-                disabled={draftConflict || publishing || validating || (lastValidation && !lastValidation.valid)}
+                disabled={draftConflict || publishing || validating || !!publishWait || (lastValidation && !lastValidation.valid)}
+                title={publishWait || undefined}
                 className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg
                            bg-brand text-white hover:bg-brand/90 font-medium transition-colors
                            disabled:opacity-50 disabled:cursor-not-allowed"

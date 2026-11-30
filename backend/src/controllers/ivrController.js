@@ -160,26 +160,55 @@ export const getFlowById = asyncHandler(async (req, res) => {
 // The fingerprint is md5 of the stored jsonb (canonical text), not updated_at,
 // because publish/deploy also touch updated_at without changing the draft.
 // Locks the row so a concurrent save cannot slip in between check and update.
-async function assertDraftUnchanged(tq, flowId, expectedHash) {
+// Lock order (KF-28): callers take the media filename locks BEFORE this row lock
+// (global order, mediaDependencyService.js) — never the other way round.
+//
+// Replay (KF-29): if the stored draft is exactly the graph being saved now (md5
+// of `incomingGraphJson` cast to jsonb — the same way the UPDATE stores it), the
+// client's previous save committed but its reply was lost. Not a conflict:
+// nothing would be overwritten.
+function draftConflictError(cur) {
+  const err = new Error('DRAFT_CONFLICT');
+  err.draftConflict = {
+    error: 'DRAFT_CONFLICT',
+    message: 'This draft was changed in another window or by another user since you opened it. '
+           + 'Your latest changes here are NOT saved. Reload the latest draft to continue.',
+    updated_at: cur.updated_at,
+    updated_by_email: cur.updated_by_email || null,
+  };
+  return err;
+}
+
+function flowGoneError() {
+  const err = new Error('FLOW_NOT_FOUND');
+  err.flowGone = true;
+  return err;
+}
+
+async function assertDraftUnchanged(tq, flowId, expectedHash, incomingGraphJson = null) {
   const { rows: [cur] } = await tq(
-    `SELECT md5(f.graph::text) AS draft_hash, f.updated_at, u.email AS updated_by_email
+    `SELECT md5(f.graph::text) AS draft_hash,
+            md5($2::jsonb::text) AS incoming_hash,
+            f.updated_at, u.email AS updated_by_email
        FROM ivr_flows f
        LEFT JOIN users u ON u.id = f.updated_by
-      WHERE f.id = $1
+      WHERE f.id = $1 AND f.deleted_at IS NULL
       FOR UPDATE OF f`,
-    [flowId]
+    [flowId, incomingGraphJson]
   );
-  if (cur && cur.draft_hash !== expectedHash) {
-    const err = new Error('DRAFT_CONFLICT');
-    err.draftConflict = {
-      error: 'DRAFT_CONFLICT',
-      message: 'This draft was changed in another window or by another user since you opened it. '
-             + 'Your latest changes here are NOT saved. Reload the latest draft to continue.',
-      updated_at: cur.updated_at,
-      updated_by_email: cur.updated_by_email || null,
-    };
-    throw err;
-  }
+  if (!cur) throw flowGoneError();                                          // soft-deleted meanwhile
+  if (cur.draft_hash === expectedHash) return;
+  if (cur.incoming_hash && cur.draft_hash === cur.incoming_hash) return;   // replay, not a conflict
+  throw draftConflictError(cur);
+}
+
+// Deadlock / serialization failure: transient, the transaction was rolled back
+// and nothing was written — the client may retry. Never echo the SQL error text.
+const DB_RETRY_CODES = new Set(['40P01', '40001']);
+function dbRetryResponse(err) {
+  return DB_RETRY_CODES.has(err?.code)
+    ? { status: 503, body: { error: 'DB_RETRY', message: 'The server was busy. Please try again.' } }
+    : null;
 }
 
 export const updateFlow = asyncHandler(async (req, res) => {
@@ -227,34 +256,38 @@ export const updateFlow = asyncHandler(async (req, res) => {
   if (name !== undefined)         { params.push(name);                          sets.push(`name = $${params.length}`); }
   if (description !== undefined)  { params.push(description);                   sets.push(`description = $${params.length}`); }
   if (is_test_flow !== undefined) { params.push(is_test_flow);                  sets.push(`is_test_flow = $${params.length}`); }
+  // Persist the graph as-is — _layout (node positions) and _viewport (pan/zoom)
+  // are canvas state needed to restore the designer view on re-open. The same
+  // JSON text feeds the replay check, so both hash exactly what gets stored.
+  const graphJson = graph !== undefined ? JSON.stringify(graph) : null;
   if (graph !== undefined) {
-    // Persist the graph as-is — _layout (node positions) and _viewport (pan/zoom)
-    // are canvas state needed to restore the designer view on re-open.
-    params.push(JSON.stringify(graph));
+    params.push(graphJson);
     sets.push(`graph = $${params.length}`);
   }
 
   params.push(flow.id);
-  const updateSql = `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length}
+  const updateSql = `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length} AND deleted_at IS NULL
                      RETURNING *, md5(graph::text) AS draft_hash`;
   let updated;
   try {
-    // A graph save takes the shared media filename locks and rejects references
-    // to deleted library media (409) — atomically with the UPDATE. The draft
-    // conflict check locks the row first, in the same transaction.
+    // One transaction, global lock order (KF-28): shared media filename locks
+    // first (409 on deleted library media), THEN the flow row lock of the draft
+    // conflict check, THEN the UPDATE — check and write stay atomic.
     ({ rows: [updated] } = (graph !== undefined || expected_draft_hash !== undefined)
       ? await withTransaction(async (tq) => {
-          if (expected_draft_hash !== undefined) await assertDraftUnchanged(tq, flow.id, expected_draft_hash);
           if (graph !== undefined) await guardMediaReferences(tq, graph);
+          if (expected_draft_hash !== undefined) await assertDraftUnchanged(tq, flow.id, expected_draft_hash, graphJson);
           return tq(updateSql, params);
         })
       : await query(updateSql, params));
   } catch (err) {
     if (err?.draftConflict) return res.status(409).json(err.draftConflict);
-    const mapped = mediaGuardErrorResponse(err);
+    if (err?.flowGone) return res.status(404).json({ error: 'Flow not found' });
+    const mapped = mediaGuardErrorResponse(err) || dbRetryResponse(err);
     if (mapped) return res.status(mapped.status).json(mapped.body);
     throw err;
   }
+  if (!updated) return res.status(404).json({ error: 'Flow not found' });   // soft-deleted meanwhile
 
   res.json({ flow: updated });
 });
@@ -303,6 +336,14 @@ export const publishFlow = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
+  // KF-31: a tab that sends its draft fingerprint publishes only the draft it
+  // shows. Early answer here (a stale tab gets 409, not the validation errors of
+  // someone else's draft); the authoritative check runs under the row lock below.
+  const expectedHash = parsed.data.expected_draft_hash;
+  if (expectedHash !== undefined && flow.draft_hash !== expectedHash) {
+    return res.status(409).json(draftConflictError(flow).draftConflict);
+  }
+
   // Full validation (all DB checks) must pass before publish
   const result = await validateGraph(flow.graph, flowTenantId(flow, req));
   if (!result.valid) {
@@ -319,7 +360,16 @@ export const publishFlow = asyncHandler(async (req, res) => {
     // Shared media locks FIRST (global order), then the flow row. The graph we
     // validated must be the graph we publish: if it changed meanwhile, retry.
     await guardMediaReferences(tq, flow.graph);
-    const { rows: [locked] } = await tq('SELECT graph FROM ivr_flows WHERE id = $1 FOR UPDATE', [flow.id]);
+    const { rows: [locked] } = await tq(
+      `SELECT f.graph, md5(f.graph::text) AS draft_hash, f.updated_at, u.email AS updated_by_email
+         FROM ivr_flows f
+         LEFT JOIN users u ON u.id = f.updated_by
+        WHERE f.id = $1 AND f.deleted_at IS NULL
+        FOR UPDATE OF f`,
+      [flow.id]
+    );
+    if (!locked) throw flowGoneError();                                       // soft-deleted meanwhile
+    if (expectedHash !== undefined && locked && locked.draft_hash !== expectedHash) throw draftConflictError(locked);
     if (JSON.stringify(locked?.graph) !== JSON.stringify(flow.graph)) throw new MediaLockError('MEDIA_CHANGED', null);
     const { rows: [{ next_ver }] } = await tq(
       `SELECT COALESCE(MAX(version_number), 0) + 1 AS next_ver
@@ -336,7 +386,9 @@ export const publishFlow = asyncHandler(async (req, res) => {
     );
   }));
   } catch (err) {
-    const mapped = mediaGuardErrorResponse(err);
+    if (err?.draftConflict) return res.status(409).json(err.draftConflict);
+    if (err?.flowGone) return res.status(404).json({ error: 'Flow not found' });
+    const mapped = mediaGuardErrorResponse(err) || dbRetryResponse(err);
     if (mapped) return res.status(mapped.status).json(mapped.body);
     throw err;
   }

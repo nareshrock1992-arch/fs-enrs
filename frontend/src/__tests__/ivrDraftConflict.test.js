@@ -69,20 +69,21 @@ describe('draft conflict — builder flow', () => {
     expect(h.state.flowMeta.draft_hash).toBe(H0);
   });
 
-  it('after a conflict, further edits are still refused, never forced through', async () => {
+  it('after a conflict, further edits are never forced through (nothing is sent until reload — KF-32 F7)', async () => {
     const h = harness([conflict409(), conflict409()]);
     h.edit(); await h.runTimers();
     h.edit(); await h.runTimers();
-    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0, H0]);
+    expect(h.sent.map((b) => b.expected_draft_hash)).toEqual([H0]);
     expect(h.state.saveConflict).not.toBe(null);
+    expect(h.state.dirty).toBe(true);
   });
 
-  it('the conflict warning stays up through a later network error', async () => {
+  it('the conflict warning stays up after a conflict save error (no later save replaces it)', async () => {
     const h = harness([conflict409(), new TypeError('Failed to fetch')]);
     h.edit(); await h.fireOne();                       // save 1 → 409 conflict
-    h.edit(); await h.fireOne();                       // save 2 → network error (retry timer armed, not fired)
-    expect(h.sent).toHaveLength(2);
-    expect(h.state.saveError).toMatch(/retrying/);
+    h.edit(); await h.fireOne();                       // no save while the conflict is shown
+    expect(h.sent).toHaveLength(1);
+    expect(h.timers).toHaveLength(0);
     expect(h.state.saveConflict).toEqual({ updatedAt: '2026-11-30T07:06:26.377Z', updatedBy: 'other@test.local' });
   });
 
