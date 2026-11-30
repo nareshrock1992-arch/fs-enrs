@@ -13,6 +13,7 @@ export default function BuilderToolbar({
   dirty,
   saving,
   saveError,
+  draftConflict = false,   // draft changed elsewhere: publishing now would publish THAT draft
   errors,
   warnings,
   onValidate,
@@ -361,6 +362,12 @@ export default function BuilderToolbar({
               />
             </div>
 
+            {draftConflict && (
+              <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
+                Publishing is blocked: this draft was changed somewhere else. Reload the latest draft first.
+              </p>
+            )}
+
             {pubError && (
               <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
                 {pubError}
@@ -373,7 +380,7 @@ export default function BuilderToolbar({
               </button>
               <button
                 onClick={handlePublish}
-                disabled={publishing || validating || (lastValidation && !lastValidation.valid)}
+                disabled={draftConflict || publishing || validating || (lastValidation && !lastValidation.valid)}
                 className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg
                            bg-brand text-white hover:bg-brand/90 font-medium transition-colors
                            disabled:opacity-50 disabled:cursor-not-allowed"

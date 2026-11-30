@@ -637,6 +637,11 @@ export const UpdateFlowSchema = z.object({
   description:  z.string().max(1000).optional(),
   graph:        DraftGraphSchema.optional(),
   is_test_flow: z.boolean().optional(),
+  // Draft conflict check (KF-26 follow-up): fingerprint of the draft the client last
+  // loaded or saved (`draft_hash`). When sent, the save is refused with 409
+  // DRAFT_CONFLICT if the stored draft has changed since. Optional: clients that do
+  // not send it keep the previous behaviour.
+  expected_draft_hash: z.string().regex(/^[0-9a-f]{32}$/, 'expected_draft_hash must be an md5 hex string').optional(),
 });
 
 export const PublishFlowSchema = z.object({

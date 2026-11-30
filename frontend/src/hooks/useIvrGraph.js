@@ -106,6 +106,20 @@ export function deserialiseGraph(apiGraph) {
   return { nodes, entryNodeId: apiGraph.entry_node_id || '', viewport };
 }
 
+// ── Save payload ──────────────────────────────────────────────────────────────
+// The whole draft (graph + canvas layout + viewport), plus the fingerprint of the
+// draft this tab last loaded/saved so the server refuses (409 DRAFT_CONFLICT)
+// instead of overwriting a newer draft saved elsewhere.
+export function buildSavePayload(s) {
+  const graph = serialiseGraph(s.nodes, s.entryNodeId);
+  const layout = {};
+  for (const [id, node] of Object.entries(s.nodes)) layout[id] = { x: node.x, y: node.y };
+  graph._layout = layout;
+  if (s.viewport) graph._viewport = s.viewport;
+  const expected = s.flowMeta?.draft_hash;
+  return expected ? { graph, expected_draft_hash: expected } : { graph };
+}
+
 // ── Reducer ───────────────────────────────────────────────────────────────────
 
 const INIT = {
@@ -118,6 +132,7 @@ const INIT = {
   rev:          0,      // bumped on every graph edit (see reducer wrapper)
   seedEpoch:    0,      // bumped on every SEED — stale save responses are ignored
   saveStatus:   INITIAL_SAVE_STATUS,
+  saveConflict: null,   // { updatedAt, updatedBy } when the server refused a save: draft changed elsewhere
   errors:       {},
   nodeWarnings: {},
   warnings:     [],
@@ -285,11 +300,22 @@ function baseReducer(state, action) {
 
     case 'MARK_SAVING':      return { ...state, saving: true,  saveError: null };
     // Only clean if nothing was edited while the save was in flight (action.rev = saved revision).
+    // Draft conflict check: the draft fingerprint (flowMeta.draft_hash) moves only on
+    // this tab's own successful graph save (or a fresh load / SEED) — never from a
+    // rename / test-flag response, which could hide another window's change.
     case 'MARK_SAVED':       return { ...state, saving: false, dirty: action.rev === undefined ? false : state.rev !== action.rev,
-                                      saveError: null, saveStatus: INITIAL_SAVE_STATUS };
+                                      saveError: null, saveStatus: INITIAL_SAVE_STATUS, saveConflict: null,
+                                      flowMeta: action.draftHash && state.flowMeta
+                                        ? { ...state.flowMeta, draft_hash: action.draftHash } : state.flowMeta };
     case 'MARK_SAVE_ERROR':  return { ...state, saving: false, saveError: action.message || 'Autosave failed',
-                                      saveStatus: action.status || state.saveStatus };
-    case 'UPDATE_META':      return { ...state, flowMeta: { ...state.flowMeta, ...action.patch } };
+                                      saveStatus: action.status || state.saveStatus,
+                                      // a conflict stays until a reload (SEED) or a successful save
+                                      saveConflict: action.conflict || state.saveConflict || null };
+    case 'UPDATE_META': {
+      // eslint-disable-next-line no-unused-vars
+      const { draft_hash, graph, ...patch } = action.patch || {};
+      return { ...state, flowMeta: { ...state.flowMeta, ...patch } };
+    }
 
     default: return state;
   }
@@ -340,14 +366,7 @@ export function useIvrGraph(flowUuid) {
     autosave.current = createAutosaveController({
       getState: () => stateRef.current,
       dispatch,
-      save: (flowUuid, s) => {
-        const graph = serialiseGraph(s.nodes, s.entryNodeId);
-        const layout = {};
-        for (const [id, node] of Object.entries(s.nodes)) layout[id] = { x: node.x, y: node.y };
-        graph._layout = layout;
-        if (s.viewport) graph._viewport = s.viewport;
-        return api.ivr.update(flowUuid, { graph });
-      },
+      save: (flowUuid, s) => api.ivr.update(flowUuid, buildSavePayload(s)),
     });
   }
 
@@ -362,6 +381,14 @@ export function useIvrGraph(flowUuid) {
 
   // Explicit user action: saves even when autosave is paused; rejects on failure.
   const saveNow = useCallback(() => autosave.current.run({ manual: true }), []);
+
+  // After a draft conflict: load the latest stored draft (drops this tab's unsaved
+  // changes, which the banner says) and start a fresh undo history.
+  const reloadDraft = useCallback(() => api.ivr.get(flowUuid).then(({ flow }) => {
+    undoStack.current = [];
+    redoStack.current = [];
+    dispatch({ type: 'SEED', flow });
+  }), [flowUuid]);
 
   // ── Public actions (undoable mutations push snapshot first) ──────────────
 
@@ -466,7 +493,7 @@ export function useIvrGraph(flowUuid) {
     addNode, duplicateNode, updateNode, moveNode, deleteNode,
     connect, disconnect,
     setSelected, setEntry, updateMeta, moveViewport,
-    validate, saveNow,
+    validate, saveNow, reloadDraft,
     undo, redo,
     canUndo: undoStack.current.length > 0,
     canRedo: redoStack.current.length > 0,

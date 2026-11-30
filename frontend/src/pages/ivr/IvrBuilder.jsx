@@ -179,6 +179,7 @@ export default function IvrBuilder() {
         dirty={graph.dirty}
         saving={graph.saving}
         saveError={graph.saveError}
+        draftConflict={!!graph.saveConflict}
         errors={graph.errors}
         warnings={graph.warnings}
         onValidate={handleValidateAndShow}
@@ -191,6 +192,27 @@ export default function IvrBuilder() {
         showErrors={showErrorPanel}
         onBack={() => navigate('/ivr')}
       />
+
+      {/* Draft conflict — the server refused a save because the stored draft changed
+          elsewhere (another window or admin). Nothing was overwritten. */}
+      {graph.saveConflict && (
+        <div role="alert" className="px-4 py-2.5 bg-red-500/10 border-b border-red-500/20 flex items-center gap-2 shrink-0">
+          <AlertTriangle size={12} className="text-red-400 shrink-0" />
+          <p className="text-[11px] text-red-400 flex-1">
+            <strong>This draft was changed somewhere else</strong>
+            {graph.saveConflict.updatedBy && <> by {graph.saveConflict.updatedBy}</>}
+            {graph.saveConflict.updatedAt && <> at {new Date(graph.saveConflict.updatedAt).toLocaleString()}</>}.{' '}
+            Your latest changes in this window are not saved. Reload the latest draft to continue.
+          </p>
+          <button
+            type="button"
+            className="btn-ghost text-[11px] px-2 py-1 text-red-400 border border-red-500/30 rounded"
+            onClick={() => graph.reloadDraft().catch((e) => notify('Could not reload the draft: ' + (e.message || 'unknown error')))}
+          >
+            Reload latest draft
+          </button>
+        </div>
+      )}
 
       {/* Entry loss warning — persistent until a new Start node is assigned */}
       {entryLost && (
