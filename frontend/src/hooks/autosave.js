@@ -58,6 +58,15 @@ export function nextSaveStatus(status, err, rev) {
   return { failures, kind, blockedRev: paused ? rev : null };
 }
 
+/**
+ * 409 DRAFT_CONFLICT: the stored draft changed since this tab loaded or saved it
+ * (another window / another admin). Returns { updatedAt, updatedBy } or null.
+ */
+export function draftConflictOf(err) {
+  if (err?.status !== 409 || err?.data?.error !== 'DRAFT_CONFLICT') return null;
+  return { updatedAt: err.data.updated_at || null, updatedBy: err.data.updated_by_email || null };
+}
+
 /** Human message for the toolbar ("Save failed" tooltip). */
 export function describeSaveFailure(err, status) {
   const base = err?.data?.errors?.[0] || err?.data?.message || err?.message || 'Save failed';
@@ -93,25 +102,30 @@ export function createAutosaveController({
     }
     cancel();                                // a timer armed by the previous save's result is superseded
     const s = getState();
-    if (!active || !s?.dirty || !s.flowMeta?.flow_uuid) return;
+    // Autosave runs only for real edits (dirty). Layout-only changes (node moves)
+    // are saved by the admin's Save click, or ride along with the next real edit.
+    const hasWork = s?.dirty || (manual && s?.layoutDirty);
+    if (!active || !hasWork || !s.flowMeta?.flow_uuid) return;
     if (!manual && autosaveDelayMs(s) === null) return;   // paused (or saving): idle until a change / manual save
 
     const flowUuid = s.flowMeta.flow_uuid;
     const rev = s.rev;
+    const layoutRev = s.layoutRev;
     const epoch = s.seedEpoch;
     let error = null;
+    let result = null;
     dispatch({ type: 'MARK_SAVING' });
-    inFlight = Promise.resolve().then(() => save(flowUuid, s)).then(() => {}, (e) => { error = e; });
+    inFlight = Promise.resolve().then(() => save(flowUuid, s)).then((r) => { result = r; }, (e) => { error = e; });
     await inFlight;
     inFlight = null;
 
     const now = getState();
     if (!active || now?.flowMeta?.flow_uuid !== flowUuid || now?.seedEpoch !== epoch) return;   // stale response
-    if (!error) { dispatch({ type: 'MARK_SAVED', rev }); return; }
+    if (!error) { dispatch({ type: 'MARK_SAVED', rev, layoutRev, draftHash: result?.flow?.draft_hash }); return; }
 
     log?.error?.('[ivr] save failed', error);
     const status = nextSaveStatus(now.saveStatus, error, rev);
-    dispatch({ type: 'MARK_SAVE_ERROR', message: describeSaveFailure(error, status), status });
+    dispatch({ type: 'MARK_SAVE_ERROR', message: describeSaveFailure(error, status), status, conflict: draftConflictOf(error) });
     if (manual) throw error;
   }
 

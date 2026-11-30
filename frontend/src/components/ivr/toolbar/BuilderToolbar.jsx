@@ -13,6 +13,8 @@ export default function BuilderToolbar({
   dirty,
   saving,
   saveError,
+  layoutDirty = false,     // only node positions changed — saved on Save click or with the next real edit
+  draftConflict = false,   // draft changed elsewhere: publishing now would publish THAT draft
   errors,
   warnings,
   onValidate,
@@ -121,7 +123,7 @@ export default function BuilderToolbar({
 
     // Graph is valid — flush pending autosave so the DB has the latest graph
     // before we snapshot it as a published version.
-    if ((dirty || saving) && onSaveNow) {
+    if ((dirty || layoutDirty || saving) && onSaveNow) {
       try {
         await onSaveNow();
       } catch (e) {
@@ -171,7 +173,22 @@ export default function BuilderToolbar({
           {saving && <><Loader2 size={11} className="animate-spin text-text-muted" /><span className="text-text-muted">Saving…</span></>}
           {!saving && saveError && <><AlertTriangle size={11} className="text-red-400" /><span className="text-red-400" title={saveError}>Save failed</span></>}
           {!saving && !saveError && dirty && <><Save size={11} className="text-yellow-500" /><span className="text-yellow-500">Unsaved</span></>}
-          {!saving && !saveError && !dirty && <span className="text-text-muted">Saved</span>}
+          {!saving && !saveError && !dirty && layoutDirty && (
+            <><Save size={11} className="text-yellow-500" /><span className="text-yellow-500" title="Node positions are saved when you click Save or with your next change to the flow.">Layout not saved</span></>
+          )}
+          {!saving && !saveError && !dirty && !layoutDirty && <span className="text-text-muted">Saved</span>}
+          {onSaveNow && (
+            <button
+              type="button"
+              onClick={() => onSaveNow().catch(() => {})}
+              disabled={saving || draftConflict || !(dirty || layoutDirty || saveError)}
+              title="Save the draft now (Ctrl+S). Changes to the flow also save automatically; node positions only when you click Save."
+              className="ml-1 btn-ghost text-[11px] px-2 py-0.5 rounded border border-surface-border
+                         disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Save
+            </button>
+          )}
         </div>
 
         {/* Published version pill */}
@@ -361,6 +378,12 @@ export default function BuilderToolbar({
               />
             </div>
 
+            {draftConflict && (
+              <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
+                Publishing is blocked: this draft was changed somewhere else. Reload the latest draft first.
+              </p>
+            )}
+
             {pubError && (
               <p className="text-xs text-red-400 bg-red-500/10 px-3 py-2 rounded-lg border border-red-500/20">
                 {pubError}
@@ -373,7 +396,7 @@ export default function BuilderToolbar({
               </button>
               <button
                 onClick={handlePublish}
-                disabled={publishing || validating || (lastValidation && !lastValidation.valid)}
+                disabled={draftConflict || publishing || validating || (lastValidation && !lastValidation.valid)}
                 className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg
                            bg-brand text-white hover:bg-brand/90 font-medium transition-colors
                            disabled:opacity-50 disabled:cursor-not-allowed"

@@ -26,8 +26,8 @@ function harness(saveImpl) {
     clearTimer: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     log: null,
   });
-  let moves = 0; // every edit moves the node to a new spot (a same-spot move is not an edit)
-  const edit = (x) => dispatch({ type: 'MOVE_NODE', id: 'h', x: x * 1000 + (++moves), y: 0 });
+  let moves = 0; // every edit changes a node setting (a real edit; node moves alone no longer autosave)
+  const edit = (x) => dispatch({ type: 'UPDATE_NODE', id: 'h', patch: { nickname: `edit ${x}-${++moves}` } });
   const fireTimer = async () => {
     const t = timers.shift(); if (!t) return null;
     t.fn(); await flush(); return t.delay;

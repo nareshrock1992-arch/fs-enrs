@@ -31,6 +31,7 @@ export const flowTenantId = (flow, req) => flow.tenant_id ?? effectiveTenantId(r
 async function fetchFlow(flowUuid, tenantId) {
   const { rows } = await query(
     `SELECT f.*,
+       md5(f.graph::text) AS draft_hash,
        u1.email AS created_by_email,
        u2.email AS updated_by_email
      FROM ivr_flows f
@@ -154,6 +155,33 @@ export const getFlowById = asyncHandler(async (req, res) => {
 
 // ── PUT /ivr/flows/:uuid ──────────────────────────────────────────────────────
 
+// Draft conflict check (KF-26 follow-up). A builder tab saves its whole in-memory
+// draft; without this, a tab left open could silently overwrite a newer draft.
+// The fingerprint is md5 of the stored jsonb (canonical text), not updated_at,
+// because publish/deploy also touch updated_at without changing the draft.
+// Locks the row so a concurrent save cannot slip in between check and update.
+async function assertDraftUnchanged(tq, flowId, expectedHash) {
+  const { rows: [cur] } = await tq(
+    `SELECT md5(f.graph::text) AS draft_hash, f.updated_at, u.email AS updated_by_email
+       FROM ivr_flows f
+       LEFT JOIN users u ON u.id = f.updated_by
+      WHERE f.id = $1
+      FOR UPDATE OF f`,
+    [flowId]
+  );
+  if (cur && cur.draft_hash !== expectedHash) {
+    const err = new Error('DRAFT_CONFLICT');
+    err.draftConflict = {
+      error: 'DRAFT_CONFLICT',
+      message: 'This draft was changed in another window or by another user since you opened it. '
+             + 'Your latest changes here are NOT saved. Reload the latest draft to continue.',
+      updated_at: cur.updated_at,
+      updated_by_email: cur.updated_by_email || null,
+    };
+    throw err;
+  }
+}
+
 export const updateFlow = asyncHandler(async (req, res) => {
   const parsed = UpdateFlowSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -163,7 +191,7 @@ export const updateFlow = asyncHandler(async (req, res) => {
   const flow = await fetchFlow(req.params.uuid, effectiveTenantId(req));
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
-  const { name, description, graph, is_test_flow } = parsed.data;
+  const { name, description, graph, is_test_flow, expected_draft_hash } = parsed.data;
 
   // Structural-only validation on save (skip on empty canvas; DB ID checks run only on publish)
   if (graph && Object.keys(graph.nodes || {}).length > 0) {
@@ -207,15 +235,22 @@ export const updateFlow = asyncHandler(async (req, res) => {
   }
 
   params.push(flow.id);
-  const updateSql = `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`;
+  const updateSql = `UPDATE ivr_flows SET ${sets.join(', ')} WHERE id = $${params.length}
+                     RETURNING *, md5(graph::text) AS draft_hash`;
   let updated;
   try {
     // A graph save takes the shared media filename locks and rejects references
-    // to deleted library media (409) — atomically with the UPDATE.
-    ({ rows: [updated] } = graph !== undefined
-      ? await withTransaction(async (tq) => { await guardMediaReferences(tq, graph); return tq(updateSql, params); })
+    // to deleted library media (409) — atomically with the UPDATE. The draft
+    // conflict check locks the row first, in the same transaction.
+    ({ rows: [updated] } = (graph !== undefined || expected_draft_hash !== undefined)
+      ? await withTransaction(async (tq) => {
+          if (expected_draft_hash !== undefined) await assertDraftUnchanged(tq, flow.id, expected_draft_hash);
+          if (graph !== undefined) await guardMediaReferences(tq, graph);
+          return tq(updateSql, params);
+        })
       : await query(updateSql, params));
   } catch (err) {
+    if (err?.draftConflict) return res.status(409).json(err.draftConflict);
     const mapped = mediaGuardErrorResponse(err);
     if (mapped) return res.status(mapped.status).json(mapped.body);
     throw err;

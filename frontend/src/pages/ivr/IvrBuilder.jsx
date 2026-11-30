@@ -34,13 +34,42 @@ export default function IvrBuilder() {
   // Warn on browser tab close / reload while there are unsaved changes.
   useEffect(() => {
     const handler = (e) => {
-      if (!graph.dirty) return;
+      if (!graph.dirty && !graph.layoutDirty) return;   // layoutDirty: moved nodes not saved yet
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [graph.dirty]);
+  }, [graph.dirty, graph.layoutDirty]);
+
+  // Ctrl+S / Cmd+S = Save now (also saves node positions, which never autosave).
+  const saveNowRef = useRef(graph.saveNow);
+  saveNowRef.current = graph.saveNow;
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault();
+        saveNowRef.current().catch(() => {});
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Back to the list: node positions are only saved on Save, so ask before
+  // dropping them (in-app navigation does not trigger the browser's warning).
+  const handleBack = useCallback(async () => {
+    if (graph.layoutDirty && !graph.dirty) {
+      const leave = await confirmAction({
+        title: 'Node positions not saved',
+        message: 'You moved nodes but did not click Save. Leave without saving the new positions? The call flow itself is not affected.',
+        confirmLabel: 'Leave without saving',
+        variant: 'warning',
+      });
+      if (!leave) return;
+    }
+    navigate('/ivr');
+  }, [graph.layoutDirty, graph.dirty, navigate]);
 
   // Resizable property-panel width (persisted per-viewer; safe defaults).
   const [propWidth, setPropWidth] = useState(() => {
@@ -179,6 +208,8 @@ export default function IvrBuilder() {
         dirty={graph.dirty}
         saving={graph.saving}
         saveError={graph.saveError}
+        layoutDirty={graph.layoutDirty}
+        draftConflict={!!graph.saveConflict}
         errors={graph.errors}
         warnings={graph.warnings}
         onValidate={handleValidateAndShow}
@@ -189,8 +220,29 @@ export default function IvrBuilder() {
         onSaveNow={graph.saveNow}
         onToggleErrors={() => setShowErrorPanel(v => !v)}
         showErrors={showErrorPanel}
-        onBack={() => navigate('/ivr')}
+        onBack={handleBack}
       />
+
+      {/* Draft conflict — the server refused a save because the stored draft changed
+          elsewhere (another window or admin). Nothing was overwritten. */}
+      {graph.saveConflict && (
+        <div role="alert" className="px-4 py-2.5 bg-red-500/10 border-b border-red-500/20 flex items-center gap-2 shrink-0">
+          <AlertTriangle size={12} className="text-red-400 shrink-0" />
+          <p className="text-[11px] text-red-400 flex-1">
+            <strong>This draft was changed somewhere else</strong>
+            {graph.saveConflict.updatedBy && <> by {graph.saveConflict.updatedBy}</>}
+            {graph.saveConflict.updatedAt && <> at {new Date(graph.saveConflict.updatedAt).toLocaleString()}</>}.{' '}
+            Your latest changes in this window are not saved. Reload the latest draft to continue.
+          </p>
+          <button
+            type="button"
+            className="btn-ghost text-[11px] px-2 py-1 text-red-400 border border-red-500/30 rounded"
+            onClick={() => graph.reloadDraft().catch((e) => notify('Could not reload the draft: ' + (e.message || 'unknown error')))}
+          >
+            Reload latest draft
+          </button>
+        </div>
+      )}
 
       {/* Entry loss warning — persistent until a new Start node is assigned */}
       {entryLost && (
