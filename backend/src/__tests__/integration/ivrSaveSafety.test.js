@@ -171,3 +171,78 @@ describe('KF-28 — lock order of a save with a draft fingerprint', () => {
     }
   });
 });
+
+// Wait until a backend matching `sqlLike` is blocked on a lock (max ~5 s).
+async function waitForLockWait(sqlLike) {
+  for (let i = 0; i < 100; i++) {
+    const { rows } = await query(
+      `SELECT 1 FROM pg_stat_activity
+        WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid()`, [sqlLike]);
+    if (rows.length > 0) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+async function waitForMediaLockWait() {
+  for (let i = 0; i < 100; i++) {
+    const { rows } = await query(
+      `SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = $1::oid AND objsubid = 2`,
+      [MEDIA_LOCK_NS]);
+    if (rows.length > 0) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+describe('publish error mapping (review fix round 1)', () => {
+  // SEC N2 / ARCH F4: a deadlock in publish is a transient DB_RETRY (503), like save.
+  // Forced deadlock: session X holds the flow row lock; publish takes the media lock
+  // and waits for the row; X then asks for the media lock. Publish waited first, so
+  // its deadlock check fires first and Postgres aborts publish with 40P01.
+  it('a deadlocked publish answers 503 DB_RETRY, nothing published', async () => {
+    const x = await pool.connect();
+    let pub;
+    let res;
+    let xMedia;
+    const before = await versionCount();
+    try {
+      await x.query('BEGIN');
+      await x.query('SELECT id FROM ivr_flows WHERE id = $1 FOR UPDATE', [flowId]);
+      pub = publish({ change_notes: 'deadlock' }).then((r) => r);
+      expect(await waitForLockWait('%FOR UPDATE OF f%')).toBe(true);        // publish holds media, waits on row
+      xMedia = x.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [MEDIA_LOCK_NS, LEAF.toLowerCase()]);
+      res = await pub;
+      await xMedia;                                                          // granted once publish is aborted
+    } finally {
+      await x.query('ROLLBACK').catch(() => {});
+      x.release();
+      if (pub && !res) res = await pub;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(res.body).toEqual({ error: 'DB_RETRY', message: 'The server was busy. Please try again.' });
+    expect(await versionCount()).toBe(before);
+  });
+
+  // SEC P1 / ARCH F3: a flow soft-deleted between the first read and the row lock
+  // must not get a new version. Runs LAST: it soft-deletes the shared test flow.
+  it('a flow soft-deleted while publish waits for its media lock answers 404, nothing published', async () => {
+    const holder = await pool.connect();
+    let pub;
+    let res;
+    const before = await versionCount();
+    try {
+      await holder.query('SELECT pg_advisory_lock($1, hashtext($2))', [MEDIA_LOCK_NS, LEAF.toLowerCase()]);
+      pub = publish({ change_notes: 'deleted meanwhile' }).then((r) => r);
+      expect(await waitForMediaLockWait()).toBe(true);                       // past fetchFlow + validation
+      await query(`UPDATE ivr_flows SET deleted_at = now() WHERE id = $1`, [flowId]);
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock($1, hashtext($2))', [MEDIA_LOCK_NS, LEAF.toLowerCase()]).catch(() => {});
+      holder.release();
+      if (pub) res = await pub;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(404);
+    expect(res.body).toEqual({ error: 'Flow not found' });
+    expect(await versionCount()).toBe(before);
+  });
+});

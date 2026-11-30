@@ -364,10 +364,11 @@ export const publishFlow = asyncHandler(async (req, res) => {
       `SELECT f.graph, md5(f.graph::text) AS draft_hash, f.updated_at, u.email AS updated_by_email
          FROM ivr_flows f
          LEFT JOIN users u ON u.id = f.updated_by
-        WHERE f.id = $1
+        WHERE f.id = $1 AND f.deleted_at IS NULL
         FOR UPDATE OF f`,
       [flow.id]
     );
+    if (!locked) throw flowGoneError();                                       // soft-deleted meanwhile
     if (expectedHash !== undefined && locked && locked.draft_hash !== expectedHash) throw draftConflictError(locked);
     if (JSON.stringify(locked?.graph) !== JSON.stringify(flow.graph)) throw new MediaLockError('MEDIA_CHANGED', null);
     const { rows: [{ next_ver }] } = await tq(
@@ -386,7 +387,8 @@ export const publishFlow = asyncHandler(async (req, res) => {
   }));
   } catch (err) {
     if (err?.draftConflict) return res.status(409).json(err.draftConflict);
-    const mapped = mediaGuardErrorResponse(err);
+    if (err?.flowGone) return res.status(404).json({ error: 'Flow not found' });
+    const mapped = mediaGuardErrorResponse(err) || dbRetryResponse(err);
     if (mapped) return res.status(mapped.status).json(mapped.body);
     throw err;
   }
