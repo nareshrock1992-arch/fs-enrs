@@ -34,13 +34,42 @@ export default function IvrBuilder() {
   // Warn on browser tab close / reload while there are unsaved changes.
   useEffect(() => {
     const handler = (e) => {
-      if (!graph.dirty) return;
+      if (!graph.dirty && !graph.layoutDirty) return;   // layoutDirty: moved nodes not saved yet
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [graph.dirty]);
+  }, [graph.dirty, graph.layoutDirty]);
+
+  // Ctrl+S / Cmd+S = Save now (also saves node positions, which never autosave).
+  const saveNowRef = useRef(graph.saveNow);
+  saveNowRef.current = graph.saveNow;
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault();
+        saveNowRef.current().catch(() => {});
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Back to the list: node positions are only saved on Save, so ask before
+  // dropping them (in-app navigation does not trigger the browser's warning).
+  const handleBack = useCallback(async () => {
+    if (graph.layoutDirty && !graph.dirty) {
+      const leave = await confirmAction({
+        title: 'Node positions not saved',
+        message: 'You moved nodes but did not click Save. Leave without saving the new positions? The call flow itself is not affected.',
+        confirmLabel: 'Leave without saving',
+        variant: 'warning',
+      });
+      if (!leave) return;
+    }
+    navigate('/ivr');
+  }, [graph.layoutDirty, graph.dirty, navigate]);
 
   // Resizable property-panel width (persisted per-viewer; safe defaults).
   const [propWidth, setPropWidth] = useState(() => {
@@ -179,6 +208,7 @@ export default function IvrBuilder() {
         dirty={graph.dirty}
         saving={graph.saving}
         saveError={graph.saveError}
+        layoutDirty={graph.layoutDirty}
         draftConflict={!!graph.saveConflict}
         errors={graph.errors}
         warnings={graph.warnings}
@@ -190,7 +220,7 @@ export default function IvrBuilder() {
         onSaveNow={graph.saveNow}
         onToggleErrors={() => setShowErrorPanel(v => !v)}
         showErrors={showErrorPanel}
-        onBack={() => navigate('/ivr')}
+        onBack={handleBack}
       />
 
       {/* Draft conflict — the server refused a save because the stored draft changed

@@ -30,7 +30,7 @@ function harness(answers) {
     log: null,
   });
   let n = 0;
-  const edit = () => dispatch({ type: 'MOVE_NODE', id: 'n2', x: 500 + (++n), y: 100 });
+  const edit = () => dispatch({ type: 'UPDATE_NODE', id: 'n1', patch: { text: `Hi ${++n}` } });
   const runTimers = async () => { while (timers.length) { timers.shift().fn(); await new Promise((r) => setTimeout(r, 0)); } };
   const fireOne = async () => { const t = timers.shift(); if (t) { t.fn(); await new Promise((r) => setTimeout(r, 0)); } };
   return { get state() { return state; }, sent, timers, dispatch, edit, runTimers, fireOne };

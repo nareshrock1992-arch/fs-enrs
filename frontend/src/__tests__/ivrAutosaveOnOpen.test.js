@@ -99,7 +99,7 @@ describe('KF-26 — viewing is not editing', () => {
     expect(h.saves).toHaveLength(0);
     expect(h.state.viewport).toEqual({ x: 300, y: 10, scale: 1.2 });
 
-    h.dispatch({ type: 'MOVE_NODE', id: 'n2', x: 420, y: 140 });
+    h.dispatch({ type: 'UPDATE_NODE', id: 'n2', patch: { nickname: 'End call' } });
     await h.runTimers();
     expect(h.saves).toHaveLength(1);
     expect(h.saves[0].viewport).toEqual({ x: 300, y: 10, scale: 1.2 });
@@ -124,7 +124,7 @@ describe('KF-26 — viewing is not editing', () => {
 
   it('pan during an edit does not cause an extra save', async () => {
     const h = harness();
-    h.dispatch({ type: 'MOVE_NODE', id: 'n1', x: 150, y: 100 });
+    h.dispatch({ type: 'UPDATE_NODE', id: 'n1', patch: { max_digits: 3 } });
     h.dispatch({ type: 'MOVE_VIEWPORT', viewport: { x: 1, y: 2, scale: 1 } });
     await h.runTimers();
     expect(h.saves).toHaveLength(1);

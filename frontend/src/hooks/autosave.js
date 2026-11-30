@@ -102,11 +102,15 @@ export function createAutosaveController({
     }
     cancel();                                // a timer armed by the previous save's result is superseded
     const s = getState();
-    if (!active || !s?.dirty || !s.flowMeta?.flow_uuid) return;
+    // Autosave runs only for real edits (dirty). Layout-only changes (node moves)
+    // are saved by the admin's Save click, or ride along with the next real edit.
+    const hasWork = s?.dirty || (manual && s?.layoutDirty);
+    if (!active || !hasWork || !s.flowMeta?.flow_uuid) return;
     if (!manual && autosaveDelayMs(s) === null) return;   // paused (or saving): idle until a change / manual save
 
     const flowUuid = s.flowMeta.flow_uuid;
     const rev = s.rev;
+    const layoutRev = s.layoutRev;
     const epoch = s.seedEpoch;
     let error = null;
     let result = null;
@@ -117,7 +121,7 @@ export function createAutosaveController({
 
     const now = getState();
     if (!active || now?.flowMeta?.flow_uuid !== flowUuid || now?.seedEpoch !== epoch) return;   // stale response
-    if (!error) { dispatch({ type: 'MARK_SAVED', rev, draftHash: result?.flow?.draft_hash }); return; }
+    if (!error) { dispatch({ type: 'MARK_SAVED', rev, layoutRev, draftHash: result?.flow?.draft_hash }); return; }
 
     log?.error?.('[ivr] save failed', error);
     const status = nextSaveStatus(now.saveStatus, error, rev);
