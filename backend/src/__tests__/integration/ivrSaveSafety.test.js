@@ -120,6 +120,7 @@ describe('KF-28 — lock order of a save with a draft fingerprint', () => {
     const holder = await pool.connect();
     const probe = await pool.connect();
     let save;
+    let res;
     try {
       await holder.query('SELECT pg_advisory_lock($1, hashtext($2))', [MEDIA_LOCK_NS, LEAF.toLowerCase()]);
       const h = await currentHash();
@@ -149,8 +150,9 @@ describe('KF-28 — lock order of a save with a draft fingerprint', () => {
       await holder.query('SELECT pg_advisory_unlock($1, hashtext($2))', [MEDIA_LOCK_NS, LEAF.toLowerCase()]).catch(() => {});
       holder.release();
       probe.release();
+      // Always let the started save finish here, so it cannot land in the next test.
+      if (save) res = await save;
     }
-    const res = await save;
     expect(res.status).toBe(200);
   });
 
