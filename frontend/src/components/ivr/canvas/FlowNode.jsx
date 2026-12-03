@@ -21,7 +21,7 @@ const FALLBACK_CFG = { label: 'Unknown', type: '', category: '', ports: [] };
 export default function FlowNode({
   node, isSelected, isEntry, hasErrors, hasWarnings, errorCount = 0, warningCount = 0, edges, scale,
   onSelect, onMove, onDelete, onPortDragStart, onPortClick,
-  onDragStart, onDragEnd, onContextMenu, onHover, summaryResolvers,
+  onDragStart, onDragEnd, onContextMenu, onHover, summaryResolvers, activePort,
 }) {
   const { byType } = useNodeTypes();
   const cfg   = byType[node.type] || FALLBACK_CFG;
@@ -106,7 +106,7 @@ export default function FlowNode({
       )}
 
       <div
-        className="h-full rounded-lg overflow-hidden"
+        className="h-full rounded-[10px]"
         style={{
           background: surface,
           border: `1px solid ${borderColor}`,
@@ -116,25 +116,25 @@ export default function FlowNode({
         }}
       >
         {/* Category accent bar */}
-        <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, background: accent }} />
+        <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, background: accent, borderRadius: '10px 0 0 10px' }} />
 
         {/* Header — drag handle */}
         <div
           onPointerDown={headerPointerDown}
           style={{ height: HEADER_H, cursor: isDragging ? 'grabbing' : 'grab', borderBottom: '1px solid rgb(var(--node-border))' }}
-          className="pl-2.5 pr-2 flex items-center gap-2"
+          className="pl-4 pr-3 flex items-center gap-2.5"
         >
-          <span className="flex items-center justify-center w-7 h-7 rounded-lg shrink-0"
+          <span className="flex items-center justify-center w-8 h-8 rounded-lg shrink-0"
                 style={{ background: `${accent}1f`, color: accent }}>
-            <Icon size={15} strokeWidth={2} />
+            <Icon size={17} strokeWidth={2} />
           </span>
           {/* Title (prominent) over an optional type eyebrow (secondary) */}
-          <span className="flex flex-col min-w-0 flex-1 justify-center" style={{ lineHeight: 1.15 }}>
-            <span className="text-[12.5px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
+          <span className="flex flex-col min-w-0 flex-1 justify-center" style={{ lineHeight: 1.2 }}>
+            <span className="text-[15px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
               {cardTitle}
             </span>
             {typeLabel && (
-              <span className="text-[9px] font-semibold uppercase tracking-wide truncate"
+              <span className="text-[11px] font-semibold uppercase tracking-wide truncate mt-0.5"
                     style={{ color: NODE_TEXT.muted }}>
                 {typeLabel}
               </span>
@@ -143,17 +143,17 @@ export default function FlowNode({
           {/* Status badge: error count > warning count > valid. Non-color-only
               (icon + count) so it reads for color-blind users. */}
           {errorCount > 0 ? (
-            <span className="shrink-0 flex items-center gap-0.5 text-[10px] font-bold" style={{ color: '#DC2626' }}
+            <span className="shrink-0 flex items-center gap-0.5 text-[12px] font-bold" style={{ color: '#DC2626' }}
                   title={`${errorCount} error${errorCount !== 1 ? 's' : ''} — open to fix`}>
-              <XCircle size={12} />{errorCount}
+              <XCircle size={15} />{errorCount}
             </span>
           ) : warningCount > 0 ? (
-            <span className="shrink-0 flex items-center gap-0.5 text-[10px] font-bold" style={{ color: '#D97706' }}
+            <span className="shrink-0 flex items-center gap-0.5 text-[12px] font-bold" style={{ color: '#D97706' }}
                   title={`${warningCount} warning${warningCount !== 1 ? 's' : ''}`}>
-              <AlertTriangle size={12} />{warningCount}
+              <AlertTriangle size={15} />{warningCount}
             </span>
           ) : (
-            <CheckCircle2 size={13} className="shrink-0" style={{ color: '#059669', opacity: 0.55 }} title="Valid" />
+            <CheckCircle2 size={16} className="shrink-0" style={{ color: '#059669', opacity: 0.75 }} title="Valid" />
           )}
           {isSelected && (
             <button
@@ -163,7 +163,7 @@ export default function FlowNode({
               onPointerDown={e => e.stopPropagation()}
               onClick={e => { e.stopPropagation(); onDelete(node.id); }}
             >
-              <Trash2 size={13} />
+              <Trash2 size={15} />
             </button>
           )}
         </div>
@@ -171,12 +171,12 @@ export default function FlowNode({
         {/* Summary (reserved area) — click opens inspector */}
         <div
           style={{ height: SUMMARY_H }}
-          className="px-3 py-1 leading-tight cursor-pointer overflow-hidden"
+          className="px-4 pt-2 cursor-pointer overflow-hidden"
           onClick={e => { e.stopPropagation(); onSelect(node.id); }}
           title={[primary, secondary, detail].filter(Boolean).join(' — ')}
         >
-          {primary && <span className="truncate block text-[11px] font-medium" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
-          {secondary && <span className="truncate block text-[10px]" style={{ color: NODE_TEXT.muted }}>{secondary}</span>}
+          {primary && <span className="truncate block text-[13px] font-medium leading-snug" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
+          {secondary && <span className="truncate block text-[12px] leading-snug" style={{ color: NODE_TEXT.muted }}>{secondary}</span>}
         </div>
 
         {/* Output ports — absolutely positioned to match FlowCanvas anchor math */}
@@ -188,8 +188,8 @@ export default function FlowNode({
               label={p.label}
               color={accent}
               connected={connectedPorts.has(p.key)}
+              active={activePort === p.key}
               onDragStart={(portKey) => onPortDragStart?.(node.id, portKey)}
-              variant={isMenu ? 'row' : undefined}
             />
           </div>
         ))}
