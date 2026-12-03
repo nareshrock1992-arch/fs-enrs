@@ -9,13 +9,16 @@
 //   ...
 //   [ BOTTOM_PAD ]
 
-export const NODE_WIDTH = 212;
-export const HEADER_H   = 40;
-export const SUMMARY_H  = 30;
-export const PORT_ROW_H = 28;
-export const BOTTOM_PAD = 8;
-export const PORT_TOP   = HEADER_H + SUMMARY_H;   // 70 — top of the first port row
-export const PORT_INSET = 14;                     // dot centre, px left of the node's right edge
+// Sizes chosen for readability at 100% zoom (owner-approved mockup, 2026-12-04):
+// 15px titles, 13px outcome names in boxed rows, dot ON the right edge.
+export const NODE_WIDTH = 248;
+export const HEADER_H   = 52;
+export const SUMMARY_H  = 46;
+export const PORT_ROW_H = 38;
+export const BOTTOM_PAD = 10;
+export const PORT_TOP   = HEADER_H + SUMMARY_H;   // 98 — top of the first port row
+export const PORT_INSET = 0;                      // dot centre sits on the node's right edge
+export const INPUT_Y    = HEADER_H / 2;           // lines arrive at the title row (node-local y)
 
 // Vertical centre of the i-th output port (node-local y).
 export function portCenterY(index) {

@@ -582,7 +582,12 @@ describe('source wiring', () => {
   it('the canvas card draws Menu exits as rows with the Menu exit names', () => {
     const flowNode = read('../components/ivr/canvas/FlowNode.jsx');
     expect(flowNode).toMatch(/menuExitLabel\(node, p\.key/);
-    expect(flowNode).toMatch(/variant=\{isMenu \? 'row' : undefined\}/);
+    // Every outcome (Menu exits included) is now drawn as a boxed row by ConnectionDot.
+    const dot = read('../components/ivr/canvas/ConnectionDot.jsx');
+    expect(dot).not.toMatch(/variant/);                       // no per-type branch: all rows boxed
+    expect(dot).toMatch(/border: `1px solid \$\{active \? color : 'rgb\(var\(--node-row-border\)\)'\}`/);
+    expect(dot).toMatch(/\{label\}/);                          // the exit name is drawn in the row
+    expect(flowNode).toMatch(/label=\{p\.label\}/);
     const canvas = read('../components/ivr/canvas/FlowCanvas.jsx');
     expect(canvas).toMatch(/from\?\.type === 'gather'\) return menuExitLabel\(from, edge\.fromPort, \{ withTarget: false \}\)/);
   });
