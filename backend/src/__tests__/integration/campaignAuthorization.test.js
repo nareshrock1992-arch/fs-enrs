@@ -52,8 +52,8 @@ beforeAll(async () => {
   // ENS configuration for Tenant A
   const { rows: [cfgA] } = await query(
     `INSERT INTO ens_configurations
-       (name, tenant_id, organization_id, is_active, max_concurrent_calls, max_attempts, retry_interval_sec)
-     VALUES ($1, $2, $3, true, 5, 1, 30)
+       (name, tenant_id, organization_id, is_active, max_concurrent_calls, max_attempts, retry_interval_sec, blast_clid)
+     VALUES ($1, $2, $3, true, 5, 1, 30, '5550100')
      RETURNING id`,
     [`CampAuthConfigA-${SUFFIX}`, tenantA, orgA]
   );

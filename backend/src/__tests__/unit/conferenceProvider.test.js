@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+// Disabled params are written as XML comments; check active markup only.
+const stripComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
 import { ConferenceProvider } from '../../../platform/configuration/providers/ConferenceProvider.js';
 import { paramKey, splitKey } from '../../../platform/configuration/parsers/ConferenceParser.js';
 
@@ -262,7 +264,7 @@ describe('ConferenceProvider — applyChanges', () => {
       { op: 'disable', key: 'default___rate' },
     ]);
     const out = provider.serialize(changed);
-    expect(out).not.toMatch(/<param name="rate" value="8000"\/>/);
+    expect(stripComments(out)).not.toMatch(/<param name="rate" value="8000"\/>/);
     expect(out).toContain('rate');
   });
 

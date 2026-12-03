@@ -115,11 +115,12 @@ describe('SOURCE — ersRingService.js: originateLeg null-safe name handling', (
   });
 
   it('always sets origination_caller_id_number regardless of name', () => {
-    expect(ersRingSrc).toContain('`origination_caller_id_number=${callerIdentity.number}`');
+    // IVR-17: the number is sanitised (safeNumber) and only left out when it could inject.
+    expect(ersRingSrc).toContain('safeNumber !== null ? `origination_caller_id_number=${safeNumber}`');
   });
 
   it('always sets effective_caller_id_number regardless of name', () => {
-    expect(ersRingSrc).toContain('`effective_caller_id_number=${callerIdentity.number}`');
+    expect(ersRingSrc).toContain('safeNumber !== null ? `effective_caller_id_number=${safeNumber}`');
   });
 });
 
@@ -280,6 +281,11 @@ describe('TEST E — SIP name is whitespace-only: treated as absent', async () =
 // Named caller: name vars present. Unnamed caller: name vars absent, number present.
 // ═══════════════════════════════════════════════════════════════════════════════
 
+// Each run gets its own room: the previous run's ring loop is still waiting
+// out its wave when the next test starts, and startRingAll refuses a room that
+// already has an active loop ("ring loop already active").
+let roomSeq = 0;
+
 async function runOriginateLeg(callerIdentity) {
   const { resolveDialString }   = await import('../../services/dialResolver.js');
   const { eslCommand, getConferenceMemberCount } = await import('../../services/eslService.js');
@@ -312,7 +318,7 @@ async function runOriginateLeg(callerIdentity) {
     incidentUuid:  'uuid-f',
     configId:      10,
     tier:          'primary',
-    room:          'ers_10_primary',
+    room:          `ers_10_primary_t${++roomSeq}`,
     tenantId:      5,
     callerNumber:  callerIdentity.number,
     callerName:    callerIdentity.name,
@@ -352,7 +358,7 @@ describe('TEST F — Mobile/PSTN caller: ERS Ring All completes without caller n
 
   it('originate command still contains conference bridge target', async () => {
     const cmd = await runOriginateLeg({ number: '+966512345678', name: null });
-    expect(cmd).toContain('&conference(ers_10_primary@');
+    expect(cmd).toMatch(/&conference\(ers_10_primary_t\d+@/);
   });
 });
 
@@ -393,7 +399,9 @@ describe('ENS regression — ENS caller identity completely isolated from ERS ch
     expect(eslServiceSrc).toContain('ensCli');
     const fnStart = eslServiceSrc.indexOf('export async function originateCampaignCall(');
     const fnEnd   = eslServiceSrc.indexOf('\nexport', fnStart + 10);
-    expect(eslServiceSrc.slice(fnStart, fnEnd)).not.toContain('caller_id_name');
+    // A fixed 'Emergency' display name is set on purpose; what must never happen
+    // is reading the inbound caller's name (channel var or ERS caller data).
+    expect(eslServiceSrc.slice(fnStart, fnEnd)).not.toMatch(/\$\{caller_id_name\}|\.caller_id_name|callerName|caller_name/);
   });
 
   it('ersRingService.js does NOT reference blast_clid', () => {

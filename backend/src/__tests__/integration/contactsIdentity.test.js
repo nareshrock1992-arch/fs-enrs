@@ -526,7 +526,10 @@ describe('CI-12: recipient safeguard (ENS / ERS)', () => {
       `SELECT DISTINCT ec.id, ec.first_name, ec.last_name, ec.mobile_number, ec.extension_number
        FROM emergency_contacts ec WHERE ec.deleted_at IS NULL AND ec.is_active = true
          AND ec.id IN (SELECT contact_id FROM ers_tier_contacts WHERE ers_configuration_id = $1 AND tier = 'secondary')`, [ersId]);
-    expect(legs).toEqual(raw);
+    // Neither query has an ORDER BY (SELECT DISTINCT), so row order is not defined:
+    // compare the same rows, sorted by id (order flipped between runs on 2026-12-03).
+    const byId = (rows) => [...rows].sort((a, b) => Number(a.id) - Number(b.id));
+    expect(byId(legs)).toEqual(byId(raw));
     expect(legs).toHaveLength(2);
   });
 

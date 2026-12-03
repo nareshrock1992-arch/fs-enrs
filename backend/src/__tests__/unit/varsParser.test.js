@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+// Disabled params are written as XML comments; check active markup only.
+const stripComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
 import {
   parse, serialize, toEntries, applyChanges, buildIndex,
   buildGroupMap, groupByKey,
@@ -145,10 +147,9 @@ describe('VarsParser — multi-line comment with leading whitespace on opener/cl
 
 describe('VarsParser — multi-line block with EXTRA content (known limitation)', () => {
   // The exact-3-line look-ahead only fires for <!--\n<X-PRE-PROCESS/>\n-->.
-  // A block comment with extra text before or after the directive is NOT
-  // specially handled: the inner <X-PRE-PROCESS> line matches RE_ACTIVE and
-  // appears as an enabled entry. This is a documented limitation; fixing it
-  // fully requires a stateful comment-context parser (future work).
+  // A block comment with extra text before or after the directive used to
+  // leak the inner <X-PRE-PROCESS> as an enabled entry (old limitation).
+  // The parser now tracks block comments, so it must never appear enabled.
   const EXTRA_CONTENT = `<?xml version="1.0"?>
 <include>
   <!--
@@ -158,13 +159,11 @@ describe('VarsParser — multi-line block with EXTRA content (known limitation)'
   -->
 </include>`;
 
-  it('inner X-PRE-PROCESS inside a multi-content block appears as an enabled entry (known limitation)', () => {
+  it('inner X-PRE-PROCESS inside a multi-content block is never an enabled entry', () => {
     const { segments } = parse(EXTRA_CONTENT);
     const entries = toEntries(segments);
-    // Look-ahead does not match (extra lines) → inner directive hits RE_ACTIVE
     const e = entries.find(e => e.key === 'some_var');
-    expect(e).toBeDefined();
-    expect(e.enabled).toBe(true); // limitation: appears enabled, not disabled
+    expect(e?.enabled ?? false).toBe(false);
   });
 });
 
@@ -603,7 +602,7 @@ describe('VarsParser — applyChanges: set on existing key', () => {
     const after  = applyChanges(segments, idx, [{ op: 'set', key: 'max_sessions', value: '1000', enabled: false }]);
     const out    = serialize(after);
     expect(out).toContain('<!--<X-PRE-PROCESS cmd="set" data="max_sessions=1000"/>-->');
-    expect(out).not.toMatch(/<X-PRE-PROCESS[^!]*max_sessions/);
+    expect(stripComments(out)).not.toMatch(/<X-PRE-PROCESS[^>]*max_sessions/);
   });
 
   it('inserts a new variable before </include> when key is absent', () => {
