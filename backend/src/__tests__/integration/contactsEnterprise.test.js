@@ -461,7 +461,10 @@ describe('CE-12: search, filters, sort and paging together', () => {
     expect([...ids(p1), ...ids(p2)]).toEqual(ids(all).slice(0, 4));
     expect(all.body.contacts.every(r => r.organization_id === orgA1 && r.is_active)).toBe(true);
     const names = all.body.contacts.map(r => r.last_name);
-    expect(names).toEqual([...names].sort().reverse());
+    // Expected order comes from the database's own collation (CI and dev databases
+    // differ: 'three' vs 'Two'); a JS .sort() would compare code units instead.
+    const { rows: sorted } = await query(`SELECT n FROM unnest($1::text[]) AS n ORDER BY n DESC`, [names]);
+    expect(names).toEqual(sorted.map(r => r.n));
     const csv = await request(server).get('/api/v1/contacts/export').query(q).set(auth(adminA))
       .buffer(true).parse((res, cb) => { let d = ''; res.setEncoding('utf8'); res.on('data', x => { d += x; }); res.on('end', () => cb(null, d)); });
     expect(parse(csv.body, { columns: true, bom: true }).map(r => r.last_name)).toEqual(names);
