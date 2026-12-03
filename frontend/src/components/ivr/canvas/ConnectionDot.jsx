@@ -56,7 +56,7 @@ export default function ConnectionDot({ portKey, label, color = '#2563EB', conne
             width: 12, height: 12,
             background: connected ? color : 'rgb(var(--node-surface))',
             border: `2px solid ${color}`,
-            boxShadow: active ? `0 0 0 4px ${color}33` : 'none',
+            transform: active ? 'scale(1.25)' : undefined,
           }}
         />
       </div>

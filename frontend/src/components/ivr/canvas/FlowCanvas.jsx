@@ -438,6 +438,7 @@ export default function FlowCanvas({
   // ── Fit view ──────────────────────────────────────────────────────────────
 
   const nodeList = Object.values(nodes);
+  const hoveredEdge = hoveredEdgeId ? edges.find(e => e.id === hoveredEdgeId) : null;
 
   // ── Line routing (presentation only — nothing here is saved) ─────────────
   const accentOf = useCallback((node) => nodeStyle(byType[node?.type] || {}).accent, [byType]);
@@ -772,7 +773,7 @@ export default function FlowCanvas({
             onContextMenu={handleContextMenu}
             onHover={setHoveredNodeId}
             summaryResolvers={summaryResolvers}
-            activePort={(() => { const he = hoveredEdgeId && edges.find(e => e.id === hoveredEdgeId); return he && he.from === node.id ? he.fromPort : null; })()}
+            activePort={hoveredEdge && hoveredEdge.from === node.id ? hoveredEdge.fromPort : null}
             onPortClick={(targetId) => {
               if (draft) {
                 onConnect(draft.fromNode, draft.fromPort, targetId);
