@@ -65,7 +65,7 @@ export async function ensureCampaignTtsWav(campaignId, text) {
     logger.info({ module: 'campaignEngine', campaignId, wavPath: finalPath },
       'Campaign TTS WAV already exists — reusing');
     return finalPath;
-  } catch {}
+  } catch { /* no cached WAV yet; synthesize below */ }
 
   // In-process dedup: return the pending promise if another tick is already synthesizing
   if (ttsSynthesisMap.has(campaignId)) {

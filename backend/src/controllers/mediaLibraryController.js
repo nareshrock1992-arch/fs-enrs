@@ -510,7 +510,7 @@ export const uploadMedia = asyncHandler(async (req, res) => {
         [record.id, JSON.stringify(peaks)]
       );
     }
-  } catch {}
+  } catch { /* best effort: waveform peaks are optional */ }
 
   // Step 5 — reload fresh record
   const { rows: [fresh] } = await query(
@@ -781,7 +781,7 @@ export const downloadMedia = asyncHandler(async (req, res) => {
   let filePath = null;
   for (const p of candidates) {
     const resolved = path.isAbsolute(p) ? p : path.resolve(p);
-    try { await fs.access(resolved); filePath = resolved; break; } catch {}
+    try { await fs.access(resolved); filePath = resolved; break; } catch { /* not here; try the next path */ }
   }
   if (!filePath) {
     console.warn(`[media-download] id=${record.id} — file not found. tried: ${candidates.join(', ')}`);
@@ -885,7 +885,7 @@ export const getWaveform = asyncHandler(async (req, res) => {
   let filePath = null;
   for (const p of candidates) {
     const resolved = path.isAbsolute(p) ? p : path.resolve(p);
-    try { await fs.access(resolved); filePath = resolved; break; } catch {}
+    try { await fs.access(resolved); filePath = resolved; break; } catch { /* not here; try the next path */ }
   }
 
   // If file not accessible, generate synthetic waveform from path/name as seed
