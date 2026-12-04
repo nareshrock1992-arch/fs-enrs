@@ -193,7 +193,7 @@ describe('LC-T06: createFromTemplate stamps tenant_id of calling user', () => {
     const tpl = templates[0];
 
     const res = await request(server)
-      .post(`/api/v1/ivr/flows/templates/${tpl.id}`)
+      .post(`/api/v1/ivr/flows/templates/${tpl.id}/create`)
       .set('Authorization', `Bearer ${adminA}`)
       .send({ name: 'From Template A' });
 
@@ -237,7 +237,8 @@ describe('LC-T08: Flow detail reflects Published state after publish', () => {
       .set('Authorization', `Bearer ${adminA}`);
 
     expect(res.status).toBe(200);
-    expect(res.body.flow.latest_version).toBe(1);
+    // latest_version is the full version row (number, notes, published_by_email).
+    expect(res.body.flow.latest_version.version_number).toBe(1);
   });
 });
 

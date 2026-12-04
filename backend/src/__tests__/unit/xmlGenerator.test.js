@@ -8,12 +8,15 @@ import { generateDialplanXml, generateDiagnosticsXml } from '../../utils/xmlGene
 // reloadxml reports success regardless. Both layouts are legitimate
 // FreeSWITCH configs, so both must be tested explicitly — never assume one.
 
+// Header comments legitimately mention "<context>"; check markup only (KF-16).
+const stripComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
+
 const BINDING = { number: '1222', flow_uuid: 'abc-123', flow_name: 'Test Flow', version_number: 1 };
 
 describe('xmlGenerator — nested layout (bare, no <context> wrapper)', () => {
   it('generateDialplanXml never emits a <context> tag when nested=true', () => {
     const xml = generateDialplanXml([BINDING], { nested: true });
-    expect(xml).not.toMatch(/<context/);
+    expect(stripComments(xml)).not.toMatch(/<context/);
     expect(xml).toMatch(/^<\?xml/);
     expect(xml).toContain('<include>');
     expect(xml).toContain('<extension name="enrs_ivr_1222" continue="false">');
@@ -22,7 +25,7 @@ describe('xmlGenerator — nested layout (bare, no <context> wrapper)', () => {
 
   it('generateDiagnosticsXml never emits a <context> tag when nested=true', () => {
     const xml = generateDiagnosticsXml({ nested: true });
-    expect(xml).not.toMatch(/<context/);
+    expect(stripComments(xml)).not.toMatch(/<context/);
     expect(xml).toContain('<extension name="enrs_diagnostics_probe">');
   });
 });
@@ -69,6 +72,9 @@ describe('xmlGenerator — test mode caller_id override', () => {
 
   it('produces no override markup at all when testMode is omitted', () => {
     const xml = generateDialplanXml([BINDING], { nested: true });
-    expect(xml).not.toContain('caller_id_number=');
+    // effective_caller_id_number=${caller_id_number} is always emitted; the
+    // test-mode override is its own `set caller_id_number=...` action.
+    expect(xml).not.toContain('data="caller_id_number=');
+    expect(xml).not.toContain('TEST MODE');
   });
 });

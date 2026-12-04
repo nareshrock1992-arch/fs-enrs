@@ -61,18 +61,18 @@ async function seed() {
   // Initiator contact (the person who triggers the ERS call)
   const { rows: [ic] } = await query(
     `INSERT INTO emergency_contacts
-       (first_name, last_name, extension_number, mobile_number, organization_id, tenant_id)
-     VALUES ('Init', 'User', $1, '0400000001', $2, $3) RETURNING id`,
-    [INITIATOR_EXT, orgId, tenantId]
+       (first_name, last_name, extension_number, mobile_number, organization_id)
+     VALUES ('Init', 'User', $1, '0400000001', $2) RETURNING id`,
+    [INITIATOR_EXT, orgId]
   );
   initiatorContactId = ic.id;
 
   // Responder contact (the person being rung via ring-all originate)
   const { rows: [rc] } = await query(
     `INSERT INTO emergency_contacts
-       (first_name, last_name, extension_number, mobile_number, organization_id, tenant_id)
-     VALUES ('Resp', 'User', $1, '0400000002', $2, $3) RETURNING id`,
-    [RESPONDER_EXT, orgId, tenantId]
+       (first_name, last_name, extension_number, mobile_number, organization_id)
+     VALUES ('Resp', 'User', $1, '0400000002', $2) RETURNING id`,
+    [RESPONDER_EXT, orgId]
   );
   responderContactId = rc.id;
 

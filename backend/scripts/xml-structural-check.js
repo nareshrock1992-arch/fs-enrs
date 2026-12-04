@@ -76,6 +76,13 @@ const FIXTURES = [
   },
 ];
 
+// Structural checks look at markup only: header comments legitimately
+// mention "<context>" (e.g. "bare, no <context> wrapper") and must not
+// trip the forbidden-tag rule (KF-16 false positive).
+function stripComments(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, '');
+}
+
 function main() {
   const hasXmllint = findXmllint();
   if (!hasXmllint) {
@@ -106,8 +113,9 @@ function main() {
       for (const must of fixture.mustContain || []) {
         if (!xml.includes(must)) problems.push(`missing required content: "${must}"`);
       }
+      const markup = stripComments(xml);
       for (const mustNot of fixture.mustNotContain || []) {
-        if (xml.includes(mustNot)) problems.push(`contains forbidden content: "${mustNot}"`);
+        if (markup.includes(mustNot)) problems.push(`contains forbidden content: "${mustNot}"`);
       }
 
       if (problems.length === 0) {

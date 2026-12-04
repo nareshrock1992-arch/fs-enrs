@@ -105,6 +105,11 @@ describe('Phase 4 — adding a tenant default gateway switches exactly the affec
 
   it('a per-contact gateway_id override switches exactly that contact, no others, with the tenant default left at NULL', async () => {
     // No tenant default this time — isolate the per-contact override path.
+    // The previous test leaves its default gateway in place (removed in
+    // afterAll), so switch it off for this test and restore it after.
+    if (gatewayId) {
+      await query(`UPDATE sip_gateways SET is_default_outbound = false WHERE id = $1`, [gatewayId]);
+    }
     const { rows: [gw] } = await query(
       `INSERT INTO sip_gateways (tenant_id, name, type, host, port, is_default_outbound, is_active)
        VALUES ($1, 'p4_override_test', 'generic_sip', '127.0.0.1', 5081, false, true)
@@ -126,6 +131,9 @@ describe('Phase 4 — adding a tenant default gateway switches exactly the affec
     } finally {
       await query(`UPDATE emergency_contacts SET gateway_id = NULL WHERE id = $1`, [contactAId]);
       await query(`DELETE FROM sip_gateways WHERE id = $1`, [gw.id]);
+      if (gatewayId) {
+        await query(`UPDATE sip_gateways SET is_default_outbound = true WHERE id = $1`, [gatewayId]);
+      }
     }
   });
 });

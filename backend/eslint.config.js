@@ -16,6 +16,14 @@ export default [
         setInterval: 'readonly',
         clearTimeout: 'readonly',
         clearInterval: 'readonly',
+        // Node 18+ built-in globals (were missing → false no-undef errors, KF-16)
+        setImmediate: 'readonly',
+        clearImmediate: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        fetch: 'readonly',
+        Headers: 'readonly',
+        AbortController: 'readonly',
       },
     },
     rules: {
@@ -40,6 +48,13 @@ export default [
         describe: 'readonly', it: 'readonly', expect: 'readonly',
         beforeAll: 'readonly', afterAll: 'readonly', beforeEach: 'readonly', afterEach: 'readonly',
       },
+    },
+  },
+  {
+    files: ['**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: { module: 'writable', require: 'readonly', exports: 'writable' },
     },
   },
   {

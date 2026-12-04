@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+// Disabled params are written as XML comments; check active markup only.
+const stripComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
 import { SofiaProvider } from '../../../platform/configuration/providers/SofiaProvider.js';
 
 // ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -184,7 +186,8 @@ describe('SofiaProvider — applyChanges', () => {
     ]);
     const out = provider.serialize(changed);
     expect(out).toContain('value="6"');
-    expect(out).not.toContain('value="0"');
+    // debug-presence also has value="0" in MINIMAL; check log-level only.
+    expect(out).not.toContain('name="log-level" value="0"');
   });
 
   it('enables a disabled param (abort-on-empty-external-ip)', () => {
@@ -206,7 +209,7 @@ describe('SofiaProvider — applyChanges', () => {
     expect(out).toContain('<!--');
     expect(out).toContain('log-level');
     // Must not appear as an active param
-    expect(out).not.toMatch(/<param name="log-level"/);
+    expect(stripComments(out)).not.toMatch(/<param name="log-level"/);
   });
 
   it('applyChanges returns updated entries with catalog metadata', () => {

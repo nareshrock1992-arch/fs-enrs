@@ -31,6 +31,17 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # infrastructure.redis.test.js needs a live Redis on localhost:6379;
+      # without it the suite's cleanup hook hangs and fails the run.
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       NODE_ENV: test
       INTERNAL_API_KEY: test-internal-key-32charmin
@@ -40,6 +51,8 @@ jobs:
       DB_USER: postgres
       DB_PASSWORD: postgres
 
+    # Every gate below runs even when an earlier gate fails (if: !cancelled()),
+    # so one red gate never hides the others (KF-16: the XML gate hid lint + tests for weeks).
     steps:
       - uses: actions/checkout@v4
 
@@ -71,28 +84,35 @@ jobs:
         run: npm run migrate
 
       - name: Lua syntax gate
+        if: ${{ !cancelled() }}
         working-directory: backend
         run: npm run verify:lua
 
       - name: XML structural gate
+        if: ${{ !cancelled() }}
         working-directory: backend
         run: npm run verify:xml
 
       - name: API contract checker
+        if: ${{ !cancelled() }}
         run: node scripts/verify-api-contracts.js
 
       - name: Backend lint
+        if: ${{ !cancelled() }}
         working-directory: backend
         run: npm run lint
 
       - name: Frontend lint
+        if: ${{ !cancelled() }}
         working-directory: frontend
         run: npm run lint
 
       - name: Backend tests (unit + integration, real Postgres above)
+        if: ${{ !cancelled() }}
         working-directory: backend
         run: npm test
 
       - name: Frontend tests
+        if: ${{ !cancelled() }}
         working-directory: frontend
         run: npm test

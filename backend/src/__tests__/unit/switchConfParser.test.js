@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+// Disabled params are written as XML comments; check active markup only.
+const stripComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
 import {
   parse, serialize, applyChanges, buildIndex,
   buildGroupMap, groupByKey, toEntries,
@@ -147,7 +149,7 @@ describe('SwitchConfParser — serialize: lossless round-trip', () => {
     const after = applyChanges(segments, idx, [{ op: 'disable', key: 'loglevel' }]);
     const out = serialize(after);
     expect(out).toContain('<!--<param name="loglevel" value="DEBUG"/>-->');
-    expect(out).not.toMatch(/<param name="loglevel"[^!]/);
+    expect(stripComments(out)).not.toMatch(/<param name="loglevel"/);
   });
 
   it('does not output deleted segments', () => {
@@ -206,7 +208,7 @@ describe('SwitchConfParser — applyChanges: set', () => {
     ]);
     const out = serialize(after);
     expect(out).toContain('<!--<param name="loglevel" value="WARNING"/>-->');
-    expect(out).not.toMatch(/<param name="loglevel" value/);
+    expect(stripComments(out)).not.toMatch(/<param name="loglevel" value/);
   });
 });
 

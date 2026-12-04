@@ -615,7 +615,7 @@ describe('S14: Expiry clock uses started_at when completed_at is NULL', () => {
 
     await query(
       `INSERT INTO ens_campaign_destinations (campaign_id, phone_number, status, max_attempts)
-       VALUES ($1, $2, 'pending', 1)`,
+       VALUES ($1, $2, 'queued', 1)`,
       [campaignId, CALLER_A]
     );
   });
@@ -680,7 +680,7 @@ describe('S15: Expiry clock falls back to created_at when both timestamps are NU
 
     await query(
       `INSERT INTO ens_campaign_destinations (campaign_id, phone_number, status, max_attempts)
-       VALUES ($1, $2, 'pending', 1)`,
+       VALUES ($1, $2, 'queued', 1)`,
       [campaignId, CALLER_A]
     );
   });

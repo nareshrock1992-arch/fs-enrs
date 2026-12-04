@@ -109,7 +109,11 @@ for (const call of luaPostCalls) {
   else fail(`POST ${call.path} — Lua calls this but NO matching Express route is registered`);
 }
 for (const p of luaGetPaths) {
-  const found = registeredRoutes.some(r => r.method === 'GET' && pathMatches(r.path, p));
+  // A literal ending in "/" is the start of a concatenated path ("/ens/campaigns/" .. id .. "/x"):
+  // it matches any registered route under that prefix with at least one more segment.
+  const found = p.endsWith('/')
+    ? registeredRoutes.some(r => r.method === 'GET' && r.path.startsWith(p) && r.path.length > p.length)
+    : registeredRoutes.some(r => r.method === 'GET' && pathMatches(r.path, p));
   if (found) ok(`GET ${p} is registered`);
   else fail(`GET ${p} — Lua calls this but NO matching Express route is registered`);
 }
@@ -172,15 +176,19 @@ function extractResponseFields(controllerSrc, exportName) {
   if (fnStart === -1) return null;
   // Grab a generous window after the export to find its res.json(...) call —
   // these handlers are short, a few KB window is always enough.
-  const window = controllerSrc.slice(fnStart, fnStart + 4000);
-  const jsonCallRe = /res\.(?:status\(\d+\)\.)?json\(\{([\s\S]*?)\n\s*\}\)/;
-  const jm = jsonCallRe.exec(window);
-  if (!jm) return null;
+  // Stop at the next export so another handler's reply is never counted.
+  const nextExport = controllerSrc.indexOf('\nexport ', fnStart + 10);
+  const window = controllerSrc.slice(fnStart, nextExport === -1 ? fnStart + 4000 : nextExport);
+  // Every multi-line res.json({...}) in the handler counts (the first one is often
+  // an early 404 error reply, not the success reply Lua reads — KF-16).
+  const jsonCallRe = /res\.(?:status\(\d+\)\.)?json\(\{([\s\S]*?)\n\s*\}\)/g;
   const fieldRe = /^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/gm;
   const fields = [];
-  let fm;
-  while ((fm = fieldRe.exec(jm[1]))) fields.push(fm[1]);
-  return fields;
+  for (const jm of window.matchAll(jsonCallRe)) {
+    let fm;
+    while ((fm = fieldRe.exec(jm[1]))) if (!fields.includes(fm[1])) fields.push(fm[1]);
+  }
+  return fields.length ? fields : null;
 }
 
 console.log('\nInternal API — response fields Lua reads vs what the controller returns:');
@@ -212,11 +220,11 @@ for (const check of RESPONSE_CHECK) {
 // ── Step 5: frontend/src/api/client.js paths vs registered /api/v1/* routes ──
 
 console.log('\nFrontend API client — path prefixes vs registered v1 routes:');
-const V1_MOUNTS = [
-  '/auth', '/users', '/organizations', '/contacts', '/groups', '/ens', '/ers',
-  '/ivr/flows', '/deployment', '/services', '/campaigns', '/dashboard',
-  '/reports', '/media', '/settings',
-];
+// Read the real mounts from routes/v1/index.js (a hard-coded list went stale:
+// /gateways, /tenants, /audit ... were reported as missing although mounted — KF-16).
+const v1IndexSrc = readFileSync(path.join(backendRoot, 'src', 'routes', 'v1', 'index.js'), 'utf8');
+const V1_MOUNTS = [...v1IndexSrc.matchAll(/router\.(?:use|get|post|put|patch|delete)\(\s*'(\/[^']*)'/g)]
+  .map(m => m[1]);
 
 const clientSrc = readFileSync(path.join(frontendRoot, 'src', 'api', 'client.js'), 'utf8');
 const requestCallRe = /request\('(\w+)',\s*`?\/([a-zA-Z0-9_-]+)/g;
