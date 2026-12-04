@@ -1615,7 +1615,7 @@ async function persistEvent(action, details) {
 
 // ─── Connect to FreeSWITCH ───────────────────────────────────
 export function connect() {
-  if (conn) { try { conn.end(); } catch {} }
+  if (conn) { try { conn.end(); } catch { /* old connection already closed */ } }
 
   // Log the resolved host/port so we can immediately verify env vars loaded
   console.log(
@@ -1786,19 +1786,15 @@ export async function originateCampaignCall({
 }) {
   let resolved;
   let resolvedGateway = null;
-  try {
-    if (dialString) {
-      resolved = dialString;
-      // Pre-resolved dial string — no gateway object available; PAI domain falls back to config.
-    } else {
-      const r = await resolveDialString({
-        tenantId, contactId, mobileNumber: number, gatewayId, gatewayName,
-      });
-      resolved        = r.dialString;
-      resolvedGateway = r.gateway;
-    }
-  } catch (resolveErr) {
-    throw resolveErr;
+  if (dialString) {
+    resolved = dialString;
+    // Pre-resolved dial string — no gateway object available; PAI domain falls back to config.
+  } else {
+    const r = await resolveDialString({
+      tenantId, contactId, mobileNumber: number, gatewayId, gatewayName,
+    });
+    resolved        = r.dialString;
+    resolvedGateway = r.gateway;
   }
 
   // ENS outbound identity: source is always the configured blast_clid (via clid param).

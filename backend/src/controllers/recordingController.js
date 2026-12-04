@@ -168,7 +168,7 @@ async function resolveFile(rec) {
   const candidates = [rec.recording_path, rec.original_path].filter(Boolean);
   for (const p of candidates) {
     const resolved = path.isAbsolute(p) ? p : path.resolve(p);
-    try { await fs.access(resolved); return resolved; } catch {}
+    try { await fs.access(resolved); return resolved; } catch { /* not here; try the next path */ }
   }
   console.warn(`[recording-stream] id=${rec.id} — file not found. recording_path=${rec.recording_path || '(null)'} CWD=${process.cwd()}`);
   return null;

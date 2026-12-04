@@ -50,7 +50,7 @@ export function requireAuthOrToken(req, res, next) {
 export function optionalAuth(req, res, next) {
   const token = bearerOf(req);
   if (token) {
-    try { req.user = jwt.verify(token, config.jwt.accessSecret); } catch {}
+    try { req.user = jwt.verify(token, config.jwt.accessSecret); } catch { /* optional auth: a bad token means no user */ }
   }
   next();
 }

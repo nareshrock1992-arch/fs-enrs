@@ -275,18 +275,14 @@ export const startCampaignByConfig = asyncHandler(async (req, res) => {
     logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config without ivr_number (executor predates the tenant check; redeploy it)');
   }
 
-  let campaign;
-  try {
-    campaign = await createCampaignByConfigId({
-      configId,
-      triggeredBy:  null,
-      triggeredVia: 'PHONE',
-      recordingFile: req.body.recording_file || null,
-      messageText:   null,
-    });
-  } catch (err) {
-    throw err; // let asyncHandler/errorHandler handle it
-  }
+  // Errors go to asyncHandler/errorHandler.
+  const campaign = await createCampaignByConfigId({
+    configId,
+    triggeredBy:  null,
+    triggeredVia: 'PHONE',
+    recordingFile: req.body.recording_file || null,
+    messageText:   null,
+  });
 
   res.status(campaign.idempotent_replay ? 200 : 201).json({
     success:            true,

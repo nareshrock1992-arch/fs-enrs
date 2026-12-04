@@ -48,7 +48,7 @@ export const getMetrics = asyncHandler(async (req, res) => {
     (async () => {
       let snap = getConferenceSnapshot();
       if (snap.length === 0) {
-        try { await seedConferenceRegistry(); } catch {}
+        try { await seedConferenceRegistry(); } catch { /* best effort: show an empty list if FreeSWITCH is unreachable */ }
         snap = getConferenceSnapshot();
       }
       return { rows: [{ n: snap.length }] };
@@ -84,7 +84,7 @@ export const getActive = asyncHandler(async (req, res) => {
   // Seed conference registry if empty so dashboard shows live conferences
   // even when monitoring page hasn't been opened yet.
   if (getConferenceSnapshot().length === 0) {
-    try { await seedConferenceRegistry(); } catch {}
+    try { await seedConferenceRegistry(); } catch { /* best effort: show an empty list if FreeSWITCH is unreachable */ }
   }
 
   const { rows: incidents } = await query(
