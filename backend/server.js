@@ -106,13 +106,46 @@ app.use(errorHandler);
 
 // ── Boot sequence ─────────────────────────────────────────────
 // ── Auto-seed admin user ──────────────────────────────────────────────────────
-// Creates the default admin user and supporting tenant/org/ESL row if they
-// do not already exist. Never mutates an existing user's password — only
-// inserts when the row is absent, so existing logins are never disrupted.
+// Creates the supporting tenant/org/ESL rows if they do not exist.
+// The boot admin user (SEED_ADMIN_EMAIL, default admin@enrs.local) is created
+// only when SEED_ADMIN_PASSWORD is set, or outside production (developer
+// machines). Production installs get their first admin from
+// src/db/seed-initial-admin.js (INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD).
+// Older builds created admin@enrs.local with a public default password on every
+// install. In production that account is switched off (is_active = false) at
+// boot while it still accepts that password AND another active admin exists;
+// otherwise a loud warning is logged. Never changes an existing user's password.
+const LEGACY_SEED_EMAIL = 'admin@enrs.local';
+const LEGACY_SEED_PASSWORD = 'Admin@12345'; // public in old releases — used only to detect it
+
+async function disableLegacyDefaultAdmin() {
+  const { rows: [legacy] } = await query(
+    `SELECT id, password_hash FROM users
+      WHERE email = $1 AND deleted_at IS NULL AND is_active = true`,
+    [LEGACY_SEED_EMAIL]
+  );
+  if (!legacy || !legacy.password_hash) return;
+  if (!(await bcrypt.compare(LEGACY_SEED_PASSWORD, legacy.password_hash))) return;
+  const { rows: [other] } = await query(
+    `SELECT id FROM users
+      WHERE id <> $1 AND deleted_at IS NULL AND is_active = true
+        AND role IN ('SUPER_ADMIN', 'ADMIN')
+      LIMIT 1`,
+    [legacy.id]
+  );
+  if (other) {
+    await query('UPDATE users SET is_active = false WHERE id = $1', [legacy.id]);
+    console.warn(`[boot] SECURITY: ${LEGACY_SEED_EMAIL} still had the old public default password — account switched off. Use your own admin account.`);
+  } else {
+    console.warn(`[boot] SECURITY: ${LEGACY_SEED_EMAIL} still has the old public default password and is the only admin. Sign in and change its password now.`);
+  }
+}
+
 async function ensureAdminUser() {
   try {
-    const email    = process.env.SEED_ADMIN_EMAIL    || 'admin@enrs.local';
-    const password = process.env.SEED_ADMIN_PASSWORD || 'Admin@12345';
+    const isProd   = (process.env.NODE_ENV || 'development') === 'production';
+    const email    = (process.env.SEED_ADMIN_EMAIL || LEGACY_SEED_EMAIL).toLowerCase();
+    const password = process.env.SEED_ADMIN_PASSWORD || (isProd ? '' : LEGACY_SEED_PASSWORD);
 
     // Upsert tenant
     const { rows: [tenant] } = await query(
@@ -122,21 +155,27 @@ async function ensureAdminUser() {
       ['Default Tenant', 'DEFAULT']
     );
 
-    // Insert admin user only when absent — never overwrite an existing hash
-    const { rows: [existing] } = await query(
-      `SELECT id FROM users WHERE email = $1 AND deleted_at IS NULL`,
-      [email.toLowerCase()]
-    );
-
-    if (!existing) {
-      const hash = await bcrypt.hash(password, 12);
-      await query(
-        `INSERT INTO users (tenant_id, email, password_hash, full_name, role)
-         VALUES ($1, $2, $3, 'System Administrator', 'ADMIN')
-         ON CONFLICT (email) DO NOTHING`,
-        [tenant.id, email.toLowerCase(), hash]
+    if (password) {
+      // Insert admin user only when absent — never overwrite an existing hash
+      const { rows: [existing] } = await query(
+        `SELECT id FROM users WHERE email = $1 AND deleted_at IS NULL`,
+        [email]
       );
-      console.log(`[boot] Admin user created: ${email} (change password after first login)`);
+      if (!existing) {
+        const hash = await bcrypt.hash(password, 12);
+        await query(
+          `INSERT INTO users (tenant_id, email, password_hash, full_name, role)
+           VALUES ($1, $2, $3, 'System Administrator', 'ADMIN')
+           ON CONFLICT (email) DO NOTHING`,
+          [tenant.id, email, hash]
+        );
+        console.log(`[boot] Admin user created: ${email} (change password after first login)`);
+      }
+    }
+
+    if (isProd) {
+      await disableLegacyDefaultAdmin().catch((err) =>
+        console.warn('[boot] legacy admin check failed (non-fatal):', err.message));
     }
 
     // Default organization — SELECT-first to avoid any dependency on index timing
