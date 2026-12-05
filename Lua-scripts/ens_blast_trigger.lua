@@ -24,13 +24,23 @@
 -- Environment variables (set in /etc/freeswitch/vars.xml or shell):
 --   ENRS_INTERNAL_API  — backend base URL (default: http://127.0.0.1:4100/api/v1/internal)
 --   FS_INTERNAL_KEY    — X-Internal-Key header value (required)
---   ENRS_REC_DIR       — ENS recording directory (default: /opt/freeswitch/recordings/ens)
+--   ENRS_REC_DIR       — ENS recording directory (default: FreeSWITCH recordings_dir/ens)
 --   PIPER_LUA_URL      — Piper TTS service URL reachable from FreeSWITCH (required for TTS prompts)
 -- =============================================================================
 
 local API_BASE     = os.getenv("ENRS_INTERNAL_API") or "http://127.0.0.1:4100/api/v1/internal"
 local API_KEY      = os.getenv("FS_INTERNAL_KEY")   or ""
-local REC_DIR      = os.getenv("ENRS_REC_DIR")      or "/opt/freeswitch/recordings/ens"
+-- Recording folder: ENRS_REC_DIR (set by the install, Step 13) → FreeSWITCH's own
+-- recordings_dir/ens (works on any install layout) → old fixed folder (last resort).
+local function fs_rec_dir(sub, fixed)
+  local ok, v = pcall(function() return freeswitch.API():execute("global_getvar", "recordings_dir") end)
+  v = ok and v and tostring(v):gsub("%s+$", "") or ""
+  if v:sub(1, 1) ~= "/" or v:find("'", 1, true) then return fixed end
+  local dir = v .. "/" .. sub
+  os.execute("mkdir -p '" .. dir .. "'")
+  return dir
+end
+local REC_DIR      = os.getenv("ENRS_REC_DIR")      or fs_rec_dir("ens", "/opt/freeswitch/recordings/ens")
 local PIPER_URL    = os.getenv("PIPER_LUA_URL") or ""
 local HTTP_TIMEOUT = 8
 
