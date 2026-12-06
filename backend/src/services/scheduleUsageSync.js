@@ -17,6 +17,9 @@ import { query } from '../db/pool.js';
 import { logger } from '../infrastructure/index.js';
 import { fsccConfigured, putUsage } from './fsccClient.js';
 
+/** fs-cc keeps ref_name in VARCHAR(128) and rejects the whole list if one is longer. */
+export const shortName = (name) => String(name ?? '').slice(0, 128);
+
 /** Positive integer schedule ids used by business_hours steps in a flow graph. */
 export function businessHoursScheduleIds(graph) {
   const ids = new Set();
@@ -49,7 +52,7 @@ export async function buildEnrsUsage() {
   );
   for (const f of flows) {
     for (const sid of businessHoursScheduleIds(f.graph)) {
-      items.push({ schedule_id: sid, kind: 'ivr', ref_id: `${f.flow_uuid}:${sid}`, ref_name: f.name });
+      items.push({ schedule_id: sid, kind: 'ivr', ref_id: `${f.flow_uuid}:${sid}`, ref_name: shortName(f.name) });
     }
   }
 
@@ -59,7 +62,7 @@ export async function buildEnrsUsage() {
       ORDER BY name`
   );
   for (const c of configs) {
-    items.push({ schedule_id: Number(c.schedule_id), kind: 'ens', ref_id: String(c.id), ref_name: c.name });
+    items.push({ schedule_id: Number(c.schedule_id), kind: 'ens', ref_id: String(c.id), ref_name: shortName(c.name) });
   }
 
   return items;
