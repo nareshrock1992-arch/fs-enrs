@@ -26,6 +26,7 @@ const KNOWN_REQUIRED_RELAXATIONS = new Set([
   'ers_overflow_check.branches',   // record(...).optional().default({}) — wired on canvas, checked at publish
   'ers_overflow_wait.ers_configuration_id',
   'ens_playback.branches',         // record(...).optional() — outcomes wired on canvas
+  'business_hours.schedule_id',    // optional in a draft; required at validate/publish (nodeRules)
 ]);
 
 // Registry fields that intentionally have NO zod rule and are therefore stripped

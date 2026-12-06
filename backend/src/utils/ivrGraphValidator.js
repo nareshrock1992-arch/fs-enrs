@@ -243,6 +243,13 @@ export async function validateGraph(graph, tenantId, { alreadyPublished = false 
       warnings.push(`Node "${nid}" (ENS Blast Record): Next Node not connected`);
     }
 
+    // Check opening hours: Open is the exit callers take when open, and also when the
+    // hours cannot be read and "Can't check" is not connected. Without it they are
+    // disconnected — a warning, not an error (the designer may want that).
+    if (node.type === 'business_hours' && !(node.branches || {}).open) {
+      warnings.push(`Node "${nid}" (Check opening hours): the "Open" exit is not connected — callers will be disconnected when open (and when the hours cannot be read)`);
+    }
+
     // ENS Playback: warn if no branches wired
     if (node.type === 'ens_playback') {
       const br = node.branches || {};
