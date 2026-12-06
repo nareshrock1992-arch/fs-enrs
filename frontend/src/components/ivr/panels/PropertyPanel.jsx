@@ -5,7 +5,8 @@ import { useConfigOptions } from '../../../hooks/useConfigOptions.js';
 import { api } from '../../../api/client.js';
 import { useMediaUrl } from '../../../api/mediaAccess.js';
 import { IVR_VARIABLES, insertAtCursor } from '../ivrVariables.js';
-import { GATHER_INTERNAL_EVENTS, gatherBranchKeysFor, gatherIsConfigurable } from '../canvas/nodePorts.js';
+import { GATHER_INTERNAL_EVENTS, gatherBranchKeysFor, gatherIsConfigurable, FIXED_BRANCH_KEYS, labelFor } from '../canvas/nodePorts.js';
+import SchedulePicker from '../../schedules/SchedulePicker.jsx';
 import { nodeStyle } from '../canvas/nodeStyle.js';
 import { nodeOptionLabel, nodeDisplayNames } from '../canvas/nodeIdentity.js';
 import { bucketNodeErrors } from './inspectorErrors.js';
@@ -464,11 +465,12 @@ function MediaPickerField({ value, onChange }) {
 // the <select> on each render — which, combined with the autosave re-renders,
 // tore down the control mid-selection and made branch/route target dropdowns
 // snap back to the placeholder (the "can't select a route" regression).
-function BranchRow({ branchKey, removable, value, nodes, excludeId, byType, onChange, onRemove }) {
+function BranchRow({ branchKey, label, removable, value, nodes, excludeId, byType, onChange, onRemove }) {
+  // label: a plain-words exit name (e.g. "Can't check"); without it the raw key is shown, as before.
   return (
     <div className="flex gap-1.5 items-center">
-      <span className="text-[10px] font-mono bg-surface-hover px-1.5 py-1 rounded border border-surface-border text-text-muted w-28 text-center shrink-0 truncate" title={branchKey}>
-        {branchKey}
+      <span className={`text-[10px] ${label ? '' : 'font-mono '}bg-surface-hover px-1.5 py-1 rounded border border-surface-border text-text-muted w-28 text-center shrink-0 truncate`} title={label || branchKey}>
+        {label || branchKey}
       </span>
       <div className="flex-1">
         <NodePicker
@@ -524,6 +526,32 @@ function BranchesMapField({ node, onUpdate, nodes, byType }) {
       onRemove={() => removeBranch(k)}
     />
   );
+
+  // Named outcome exits (Check opening hours): one row per exit in plain words,
+  // no catch-all row — every outcome is listed. Keys are unchanged.
+  const namedOutcomes = FIXED_BRANCH_KEYS[node.type];
+  if (namedOutcomes) {
+    const portLabels = byType?.[node.type]?.portLabels;
+    const keys = declared.length > 0 ? declared : namedOutcomes;
+    return (
+      <div className="space-y-1.5">
+        {keys.map(k => (
+          <BranchRow
+            key={k}
+            branchKey={k}
+            label={labelFor(k, portLabels)}
+            removable={false}
+            value={branches[k] || ''}
+            nodes={nodes}
+            excludeId={node.id}
+            byType={byType}
+            onChange={v => updateBranch(k, v)}
+            onRemove={() => {}}
+          />
+        ))}
+      </div>
+    );
+  }
 
   if (fixedMode) {
     // Extra keys present in the data but not declared and not _default (e.g. a
@@ -604,8 +632,9 @@ function GenericField({ fieldDef, node, nodes, byType, onChange, onUpdate, field
   // means something different when operator === 'ens_pin_valid').
   const cond = fieldDef.conditionalOn;
   const active = cond && node[cond.field] === cond.value;
-  const label = active ? cond.label : fieldDef.label;
-  const hint = active ? cond.hint : fieldDef.hint;
+  const isSchedule = fieldDef.fieldType === 'schedule_ref';
+  const label = (active ? cond.label : fieldDef.label) || (isSchedule ? 'Opening hours' : undefined);
+  const hint = (active ? cond.hint : fieldDef.hint) || (isSchedule ? 'Made in the Contact Center under Business hours' : undefined);
   const example = active ? (cond.example ?? fieldDef.example) : fieldDef.example;
   const placeholder = active ? cond.placeholder : fieldDef.placeholder;
 
@@ -634,6 +663,18 @@ function GenericField({ fieldDef, node, nodes, byType, onChange, onUpdate, field
       break;
     case 'ens_config_ref':
       control = <ConfigPicker kind="ens" value={value} onChange={set} required={fieldDef.required} />;
+      break;
+    case 'schedule_ref':
+      // Business-hours schedule from the Contact Center; stores the id as a number.
+      control = (
+        <SchedulePicker
+          value={value}
+          onChange={set}
+          ariaLabel={label || 'Opening hours'}
+          messageClassName="text-[9px]"
+          selectClassName="w-full bg-surface border border-surface-border rounded-lg px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-brand"
+        />
+      );
       break;
     case 'audio_url':
       // For play node: hide the audio_url field when source type is 'variable'.

@@ -11,7 +11,7 @@
 import {
   Play, MessageSquareText, Keyboard, GitBranch, CornerUpLeft, Megaphone,
   Siren, PhoneOff, Mic, Variable, PhoneForwarded, Webhook, Plug, BellRing,
-  Split, Timer, Radio, Volume2, Circle,
+  Split, Timer, Radio, Volume2, Circle, Clock,
 } from 'lucide-react';
 
 // ── Visual categories → accent colour ─────────────────────────────────────────
@@ -56,6 +56,7 @@ const TYPE_ICON = {
   webhook: Webhook, rest_api: Plug, ers_ring_all: BellRing,
   ers_overflow_check: Split, ers_overflow_wait: Timer,
   ens_blast_record: Radio, ens_playback: Volume2,
+  business_hours: Clock,
 };
 
 // Per-type → visual category. Gives the enterprise granularity the registry's
@@ -63,7 +64,7 @@ const TYPE_ICON = {
 // callControl/termination/flow). Falls back to the registry category below.
 const TYPE_VISUAL = {
   gather: 'input',
-  condition: 'logic', set_variable: 'logic',
+  condition: 'logic', set_variable: 'logic', business_hours: 'logic',
   play: 'audio', say: 'audio',
   goto: 'flow',
   transfer: 'callControl',

@@ -129,6 +129,22 @@ export function gatherBranchKeysFor(node) {
  * Shared by getPortsForNode (port dots) and FlowCanvas (edge/wire labels) so
  * both stay in sync.
  */
+/**
+ * Fixed outcome exits a node type always shows, even before they are wired,
+ * when the registry entry does not declare branchKeys itself. Display and
+ * wiring only: the keys are the registry's portLabels keys, unchanged.
+ * business_hours = "Check opening hours" (M4c): Open / Closed / Holiday / Can't check.
+ */
+export const FIXED_BRANCH_KEYS = {
+  business_hours: ['open', 'closed', 'holiday', 'cant_check'],
+};
+
+/** Declared fixed exits for a node type: the registry's branchKeys, else FIXED_BRANCH_KEYS. */
+export function declaredBranchKeys(type, branchKeys) {
+  if (Array.isArray(branchKeys) && branchKeys.length > 0) return branchKeys;
+  return FIXED_BRANCH_KEYS[type] || [];
+}
+
 export function labelFor(key, portLabels) {
   if (portLabels && portLabels[key]) return portLabels[key];
   if (key !== '_default' && DTMF_KEY.test(key)) return `Press ${key}`;
@@ -149,7 +165,7 @@ export function getPortsForNode(node, portsStrategy, branchKeys, portLabels) {
       // even before they are wired — so authors can connect them by name.
       // Free-form nodes (gather digit menus) declare none and keep the existing
       // data-driven behavior. Declared keys first, then any extra author keys.
-      const declared = Array.isArray(branchKeys) ? branchKeys : [];
+      const declared = declaredBranchKeys(node?.type, branchKeys);
       // Gather is mode-aware (legacy vs configurable) + retry-aware and preserves
       // wired keys — see gatherBranchKeysFor. It never shows the legacy and
       // configurable key sets simultaneously (the source of the duplicate-key

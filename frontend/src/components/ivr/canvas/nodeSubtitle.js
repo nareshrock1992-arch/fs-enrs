@@ -25,10 +25,17 @@ import { menuCanvasSummary, menuPromptPreview } from '../panels/menu/menuModel.j
 // target_node_id: 'node', operator: 'operator' }. When a resolver returns a value
 // it replaces the raw id/token; otherwise the raw value is shown (graceful
 // fallback if names aren't loaded yet). This never affects the stored config.
+// Canvas summary for node types whose registry entry declares none: Check
+// opening hours shows the chosen schedule's name (resolver 'schedule').
+export const FALLBACK_SUMMARY = {
+  business_hours: { summaryTemplate: '${schedule_id}', summaryResolve: { schedule_id: 'schedule' } },
+};
+
 export function renderSummaryTemplate(node, cfg, resolvers = {}) {
-  const tmpl = cfg?.summaryTemplate;
+  const fallback = FALLBACK_SUMMARY[node?.type];
+  const tmpl = cfg?.summaryTemplate || fallback?.summaryTemplate;
   if (!tmpl) return null;
-  const resolveMap = cfg?.summaryResolve || {};
+  const resolveMap = cfg?.summaryResolve || fallback?.summaryResolve || {};
   return tmpl.replace(/\$\{(\w+)\}/g, (_, key) => {
     const v = node?.[key];
     if (v === undefined || v === null || v === '') return '?';
