@@ -3,6 +3,7 @@ import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2 } from 'lucide-rea
 import { useZoomPan } from '../../../hooks/useZoomPan.js';
 import { useNodeTypes } from '../../../hooks/useNodeTypes.js';
 import { useConfigOptions } from '../../../hooks/useConfigOptions.js';
+import { useScheduleOptions, scheduleName } from '../../../hooks/useScheduleOptions.js';
 import { getPortKeysForNode, labelFor } from './nodePorts.js';
 import { menuExitLabel } from '../panels/menu/menuModel.js';
 import { nodeDisplayNames } from './nodeIdentity.js';
@@ -165,6 +166,9 @@ export default function FlowCanvas({
   // raw value if a name isn't loaded.
   const { options: ensOptions } = useConfigOptions('ens');
   const { options: ersOptions } = useConfigOptions('ers');
+  // Opening-hours schedules are only fetched when a Check opening hours step is on the canvas.
+  const hasHoursStep = useMemo(() => Object.values(nodes || {}).some(n => n?.type === 'business_hours'), [nodes]);
+  const { options: scheduleOptions } = useScheduleOptions(hasHoursStep);
   const displayNames = useMemo(() => nodeDisplayNames(nodes, byType), [nodes, byType]);
   const summaryResolvers = useMemo(() => {
     const nameOf = (opts, id) => {
@@ -177,8 +181,9 @@ export default function FlowCanvas({
       node: id => displayNames[id],
       displayName: id => displayNames[id],
       operator: op => OPERATOR_LABELS[op],
+      schedule: id => scheduleName(scheduleOptions, id),
     };
-  }, [ensOptions, ersOptions, displayNames]);
+  }, [ensOptions, ersOptions, displayNames, scheduleOptions]);
 
   // Friendly wire label for an edge, mirroring the port-dot labels. Menu wires
   // use the Menu exit names without the destination (the wire already shows it).

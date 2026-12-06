@@ -355,6 +355,8 @@ export const api = {
     listTemplates:    ()            => request('GET',    '/ivr/flows/templates'),
     createFromTemplate: (id, name) => request('POST',   `/ivr/flows/templates/${id}/create`, name ? { name } : {}),
     nodeTypes: () => request('GET', '/ivr/node-types'),
+    // Business-hours schedules made in the Contact Center (read-only; 503 when it cannot be reached).
+    schedules: () => request('GET', '/ivr/schedules'),
   },
 
   // Media

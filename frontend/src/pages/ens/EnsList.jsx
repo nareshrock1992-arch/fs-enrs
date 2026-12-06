@@ -10,6 +10,8 @@ import Badge from '../../components/ui/Badge.jsx';
 import ContactPicker from '../../components/ui/ContactPicker.jsx';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
+import SchedulePicker from '../../components/schedules/SchedulePicker.jsx';
+import { CALL_WINDOW_ANY, CALL_WINDOW_HOURS, callWindowFromConfig, callWindowPayload, callWindowError } from './ensCallWindow.js';
 
 // ── Collapsible section wrapper ───────────────────────────────────────────────
 
@@ -210,6 +212,9 @@ const EMPTY = {
   max_attempts:              3,
   retry_interval_sec:        60,
   retry_failed_only:         false,
+  // When to call (M4c): 'any' = as before; 'hours' = only during a Contact Center schedule
+  call_window:               CALL_WINDOW_ANY,
+  schedule_id:               '',
   // Call routing
   sip_gateway:               '',
   gateway_override:          '',
@@ -317,6 +322,8 @@ export default function EnsList() {
   );
 
   async function handleSave() {
+    const windowError = callWindowError(form);
+    if (windowError) { setError(windowError); return; }
     setSaving(true); setError('');
     try {
       const payload = {
@@ -352,6 +359,7 @@ export default function EnsList() {
         max_active_campaigns:      Number(form.max_active_campaigns),
         group_ids:                 form.group_ids.map(Number),
         contact_ids:               form.contact_ids.map(Number),
+        ...callWindowPayload(form),
       };
       if (!modal.id) await api.ens.create(payload);
       else           await api.ens.update(modal.id, payload);
@@ -361,7 +369,7 @@ export default function EnsList() {
 
   function openCreate() {
     setForm(EMPTY);
-    setOpenSections(new Set(['general', 'callerid', 'campaign', 'callrouting', 'recipients']));
+    setOpenSections(new Set(['general', 'callerid', 'campaign', 'whentocall', 'callrouting', 'recipients']));
     setModal({}); setError('');
   }
 
@@ -386,6 +394,7 @@ export default function EnsList() {
         max_attempts:              full.max_attempts             ?? 3,
         retry_interval_sec:        full.retry_interval_sec       ?? 60,
         retry_failed_only:         full.retry_failed_only        ?? false,
+        ...callWindowFromConfig(full),
         sip_gateway:               full.sip_gateway              ?? '',
         gateway_override:          full.gateway_override         ?? '',
         routing_mode:              full.routing_mode             ?? 'auto',
@@ -416,7 +425,7 @@ export default function EnsList() {
     } catch {
       setForm({ ...EMPTY, organization_id: r.organization_id ?? '', name: r.name ?? '' });
     }
-    setOpenSections(new Set(['general', 'callerid', 'campaign', 'callrouting', 'recipients']));
+    setOpenSections(new Set(['general', 'callerid', 'campaign', 'whentocall', 'callrouting', 'recipients']));
     setModal(r); setError('');
   }
 
@@ -643,6 +652,36 @@ export default function EnsList() {
                 <span className="text-sm text-text-primary">Retry Failed Only</span>
                 <span className="text-[11px] text-text-muted">— skip contacts that answered on a previous attempt</span>
               </label>
+            </Section>
+
+            {/* ── When to call (M4c). Emergency blasts started by phone always call at once. ── */}
+            <Section id="whentocall" title="When to call" open={openSections.has('whentocall')} onToggle={toggleSection}>
+              <div className="space-y-2" role="radiogroup" aria-label="When to call">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="ens_call_window" checked={form.call_window !== CALL_WINDOW_HOURS}
+                         onChange={() => f('call_window', CALL_WINDOW_ANY)} />
+                  <span className="text-sm text-text-primary">Any time</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="ens_call_window" checked={form.call_window === CALL_WINDOW_HOURS}
+                         onChange={() => f('call_window', CALL_WINDOW_HOURS)} />
+                  <span className="text-sm text-text-primary">Only during opening hours</span>
+                </label>
+                {form.call_window === CALL_WINDOW_HOURS && (
+                  <div className="pl-6 max-w-sm">
+                    <SchedulePicker
+                      value={form.schedule_id}
+                      onChange={v => f('schedule_id', v ?? '')}
+                      selectClassName="input"
+                    />
+                    <p className="text-[11px] text-text-muted mt-1">
+                      Calls and retries outside these hours wait until the next opening time.
+                      Opening hours are made in the Contact Center under Business hours.
+                    </p>
+                  </div>
+                )}
+                <p className="text-[11px] text-text-muted">Emergency blasts started by phone always call straight away.</p>
+              </div>
             </Section>
 
             {/* ── Call Routing ── */}
