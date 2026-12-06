@@ -26,6 +26,7 @@ import { logger } from '../infrastructure/index.js';
 import { synthesize, PiperError } from './piperClient.js';
 import { fsConfig } from '../config/fsConfig.js';
 import { uniqueByDialTarget, maskIdentifier } from './contactIdentity.js';
+import { isHoursGated, checkCallWindow } from './ensCallWindow.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -417,6 +418,7 @@ async function processAllCampaigns() {
        AND (scheduled_at IS NULL OR scheduled_at <= now())
      ORDER BY campaign_priority DESC, created_at ASC`
   );
+  await attachCallWindows(campaigns);
   for (const c of campaigns) {
     await processCampaign(c).catch(e =>
       logger.error({ module: 'campaignEngine', campaignId: c.id, err: e }, 'Campaign tick error')
@@ -424,8 +426,41 @@ async function processAllCampaigns() {
   }
 }
 
+// M4c "When to call": copy call_window/schedule_id from the ENS configuration onto
+// campaigns whose configuration says 'hours'. Campaigns with 'any' (every campaign
+// before M4c) get nothing and run exactly as before. Fail open: if the lookup fails
+// (e.g. migration 052 not applied yet) no campaign is gated.
+let callWindowLookupWarned = false;
+export async function attachCallWindows(campaigns) {
+  const ids = [...new Set(campaigns.map(c => c.ens_configuration_id).filter(Boolean))];
+  if (ids.length === 0) return;
+  try {
+    const { rows } = await query(
+      `SELECT id, call_window, schedule_id FROM ens_configurations
+        WHERE id = ANY($1::int[]) AND call_window = 'hours'`,
+      [ids]
+    );
+    const byId = new Map(rows.map(r => [r.id, r]));
+    for (const c of campaigns) {
+      const w = byId.get(c.ens_configuration_id);
+      if (w) { c.call_window = w.call_window; c.schedule_id = w.schedule_id; }
+    }
+  } catch (e) {
+    if (!callWindowLookupWarned) {
+      callWindowLookupWarned = true;
+      logger.warn({ module: 'campaignEngine', err: e }, 'call window lookup failed — all campaigns call at once (run migrations)');
+    }
+  }
+}
+
 // Exported for unit testing (audio priority in Tests A/B/C).
 export async function processCampaign(campaign) {
+
+  // M4c: a non-emergency "Only during opening hours" campaign waits outside the hours.
+  // Not started yet → it stays queued (its timeout clock has not started). Running →
+  // its ready calls/retries are deferred below. Every other campaign: windowGate = null.
+  const windowGate = isHoursGated(campaign) ? await checkCallWindow(campaign) : null;
+  if (windowGate && !windowGate.dial && campaign.status === 'queued') return;
 
   // Transition queued → running (idempotent via WHERE status='queued')
   if (campaign.status === 'queued') {
@@ -492,6 +527,20 @@ export async function processCampaign(campaign) {
 
   const slots = Math.min(availableSlots, cpsCapacity, campaign.batch_size || 10, ready);
   if (slots === 0) return;
+
+  if (windowGate && !windowGate.dial) {
+    // Closed / holiday: every call and retry that is due now waits for the next opening.
+    const { rowCount } = await query(
+      `UPDATE ens_campaign_destinations
+       SET next_attempt_at = $2, updated_at = now()
+       WHERE campaign_id = $1 AND status = 'queued'
+         AND (next_attempt_at IS NULL OR next_attempt_at <= now())`,
+      [campaign.id, windowGate.until]
+    );
+    logger.info({ module: 'campaignEngine', campaignId: campaign.id, state: windowGate.state,
+      until: windowGate.until.toISOString(), deferred: rowCount }, 'outside opening hours — calls deferred');
+    return;
+  }
 
   // Resolve audio BEFORE claiming destinations — if Piper fails after a claim,
   // the destination rows get stuck in 'dialing' with no call ever placed.
