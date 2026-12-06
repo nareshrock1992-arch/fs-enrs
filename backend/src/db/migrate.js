@@ -28,7 +28,11 @@ import '../../load-env.js';
 import { readFileSync, readdirSync } from 'fs';
 import { join, dirname }             from 'path';
 import { fileURLToPath }             from 'url';
-import { pool, testConnection }      from './pool.js';
+import { pool }                      from './pool.js';
+import { waitForDatabase }           from './waitForDatabase.js';
+import { logger }                    from '../infrastructure/logger.js';
+
+const log = logger.forModule('migrate');
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = join(__dir, 'migrations');
@@ -94,27 +98,30 @@ async function isFreshDatabase(client) {
 // ── Apply helpers ─────────────────────────────────────────────────────────────
 
 async function applySchema(client, sqlPath) {
-  console.log('[migrate] Fresh database — applying schema.sql');
+  log.info('Fresh database — applying schema.sql');
   const sql = readFileSync(sqlPath, 'utf8');
   await client.query(sql);
   await recordApplied(client, 'schema.sql');
-  console.log('[migrate]  ✓ schema.sql');
+  log.info(' ✓ schema.sql');
 }
 
 async function applyMigration(client, filename, sql) {
-  console.log(`[migrate] Applying: ${filename}`);
+  log.info(`Applying: ${filename}`);
   // The migration file owns its own BEGIN/COMMIT — do not wrap.
   await client.query(sql);
   await recordApplied(client, filename);
-  console.log(`[migrate]  ✓ ${filename}`);
+  log.info(` ✓ ${filename}`);
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function migrate() {
-  const ok = await testConnection();
-  if (!ok) {
-    console.error('[migrate] Cannot connect to database — check DB_* env vars.');
+  // On a brand-new database the postgres container restarts once after its first-time
+  // init; keep trying for about a minute instead of failing on the first ECONNREFUSED.
+  const db = await waitForDatabase({ check: () => pool.query('SELECT 1'), log });
+  if (!db.ok) {
+    log.error('Cannot connect to database — check DB_* env vars and that PostgreSQL is running.');
+    await pool.end().catch(() => {});
     process.exit(1);
   }
 
@@ -148,7 +155,7 @@ async function migrate() {
         for (const f of migrationFiles) {
           if (coveredBySchema.has(f)) {
             await recordApplied(client, f);
-            console.log(`[migrate]  ✓ Skipped (covered by schema.sql): ${f}`);
+            log.info(` ✓ Skipped (covered by schema.sql): ${f}`);
           }
         }
 
@@ -157,7 +164,7 @@ async function migrate() {
       } else {
         // Existing database: record schema.sql as "done" without running it.
         await recordApplied(client, 'schema.sql');
-        console.log('[migrate] Existing database — schema.sql skipped, running migrations only.');
+        log.info('Existing database — schema.sql skipped, running migrations only.');
       }
     }
 
@@ -167,7 +174,7 @@ async function migrate() {
 
     for (const filename of migrationFiles) {
       if (currentApplied.has(filename)) {
-        console.log(`[migrate] Skip (already applied): ${filename}`);
+        log.info(`Skip (already applied): ${filename}`);
         continue;
       }
 
@@ -176,17 +183,15 @@ async function migrate() {
         await applyMigration(client, filename, sql);
         pendingCount++;
       } catch (err) {
-        console.error(`[migrate] FAILED: ${filename}`);
-        console.error(`[migrate] ${err.message}`);
-        console.error('[migrate] Fix the migration file and re-run.');
+        log.error('Migration FAILED — fix the migration file and re-run.', { file: filename, message: err.message });
         process.exit(1);
       }
     }
 
     if (pendingCount === 0) {
-      console.log('[migrate] Database is already up to date.');
+      log.info('Database is already up to date.');
     } else {
-      console.log(`[migrate] Applied ${pendingCount} migration(s) successfully.`);
+      log.info(`Applied ${pendingCount} migration(s) successfully.`);
     }
 
   } finally {

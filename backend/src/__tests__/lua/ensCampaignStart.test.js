@@ -191,14 +191,14 @@ describe('ens_blast_trigger.lua — campaign start (original behaviour)', () => 
 });
 
 describe('ens_blast_trigger.lua — recording filename (original format)', () => {
-  it('ENRS_REC_DIR default + ens_<cfg>_<callerdigits>_<ts>.wav, no call UUID; recorded path = path sent', () => {
+  it('ENRS_REC_DIR unset → FreeSWITCH recordings_dir/ens + ens_<cfg>_<callerdigits>_<ts>.wav, no call UUID; recorded path = path sent', () => {
     const r = runBlast({ caller: '+1 (555) 123-4567', uuid: 'u-9', start: ok });
     const rec = r.calls.find((c) => c[0] === 'execute' && c[1] === 'record')[2].split(' ')[0];
-    expect(rec).toBe('/opt/freeswitch/recordings/ens/ens_7_15551234567_1700000000.wav');
+    expect(rec).toBe('/var/lib/freeswitch/recordings/ens/ens_7_15551234567_1700000000.wav');
     expect(r.recPath()).toBe(rec);
   });
   it('anonymous caller keeps the original empty caller segment', () => {
-    expect(runBlast({ caller: '', start: ok }).recPath()).toBe('/opt/freeswitch/recordings/ens/ens_7__1700000000.wav');
+    expect(runBlast({ caller: '', start: ok }).recPath()).toBe('/var/lib/freeswitch/recordings/ens/ens_7__1700000000.wav');
   });
 });
 
