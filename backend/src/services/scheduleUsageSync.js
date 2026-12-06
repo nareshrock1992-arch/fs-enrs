@@ -99,3 +99,16 @@ export function syncScheduleUsage(reason = 'change') {
   })();
   return running;
 }
+
+export const STARTUP_SYNC_DELAY_MS = 30_000;
+
+/**
+ * One usage sync ~30 s after backend start, so a sync missed while fs-cc or this
+ * backend was down is repaired without waiting for the next change. Single attempt,
+ * no retry; a failure is logged once by runSync. The timer never keeps the process alive.
+ */
+export function scheduleStartupUsageSync(delayMs = STARTUP_SYNC_DELAY_MS) {
+  const t = setTimeout(() => { syncScheduleUsage('startup'); }, delayMs);
+  t.unref?.();
+  return t;
+}

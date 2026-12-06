@@ -44,6 +44,7 @@ import { requireAuthOrToken } from './src/middleware/auth.js';
 import { canViewMedia } from './src/middleware/rbac.js';
 import { serveUpload } from './src/middleware/uploadsAccess.js';
 import { checkNodeTypeApiEndpoints } from './src/nodeTypes/selfCheck.js';
+import { scheduleStartupUsageSync } from './src/services/scheduleUsageSync.js';
 
 const app    = express();
 const server = http.createServer(app);
@@ -386,6 +387,10 @@ async function start() {
   // (not at module load time) so that scripts/tests that import eslService
   // don't inherit intervals that outlive their pool.
   startBackgroundJobs();
+
+  // M4c: resend the business-hours schedule usage to fs-cc once, ~30 s after start
+  // (fail-soft, single attempt; skipped when FSCC_* is not configured).
+  scheduleStartupUsageSync();
 
   // Startup validation banner — fires 3 s after listen so ESL has time to
   // complete its handshake before we sample its connected state.

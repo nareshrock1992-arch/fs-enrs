@@ -35,7 +35,7 @@ vi.mock('../../infrastructure/index.js', () => {
 
 const { config } = await import('../../config/index.js');
 const fscc = await import('../../services/fsccClient.js');
-const { syncScheduleUsage, buildEnrsUsage, businessHoursScheduleIds } = await import('../../services/scheduleUsageSync.js');
+const { syncScheduleUsage, buildEnrsUsage, businessHoursScheduleIds, scheduleStartupUsageSync, STARTUP_SYNC_DELAY_MS } = await import('../../services/scheduleUsageSync.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');
 const v1 = (await import('../../routes/v1/index.js')).default;
 
@@ -233,5 +233,33 @@ describe('schedule usage sync', () => {
     const p3 = syncScheduleUsage('c');
     await Promise.all([p1, p2, p3]);
     expect(fetchCalls).toHaveLength(2);
+  });
+});
+
+describe('startup usage sync', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('sends the list once, ~30 s after start, and never keeps the process alive', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    stubFetch(() => jsonRes(200, { ok: true }));
+    expect(STARTUP_SYNC_DELAY_MS).toBe(30_000);
+    const t = scheduleStartupUsageSync();
+    expect(t.hasRef()).toBe(false);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(fetchCalls).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(fetchCalls).toHaveLength(1));
+    expect(fetchCalls[0].url).toContain('/internal/v1/schedule-usage/enrs');
+  });
+
+  it('fs-cc down at startup: one attempt, one warning, no retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    stubFetch(() => { throw new TypeError('fetch failed'); });
+    scheduleStartupUsageSync();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => expect(logged.filter(([l, a]) => l === 'warn' && a.includes('NOT sent'))).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchCalls).toHaveLength(1);
+    expect(logged.filter(([l]) => l === 'warn')).toHaveLength(1);
   });
 });
