@@ -21,7 +21,7 @@
  * ── configSchema field shape ──────────────────────────────────────────────
  *   key:        node property name (matches the graph JSON + Zod schema)
  *   label:      form field label
- *   fieldType:  'text' | 'textarea' | 'number' | 'select' | 'node_ref' |
+ *   fieldType:  'text' | 'textarea' | 'number' | 'select' | 'node_ref' | 'schedule_ref' |
  *               'audio_url' | 'branches_map' | 'mono_text'
  *   required:   boolean (informational — Zod schema is still authoritative)
  *   hint:       optional helper text shown under the field
@@ -686,6 +686,91 @@ local function exec_condition(s, node)
   end
 
   return ok and node.true_node or node.false_node
+end`,
+    apiEndpoint: null,
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Check opening hours (M4c). Routes by a contact-center (fs-cc) business-hours
+  // schedule. At call time it reads the per-schedule hours file fs-cc writes
+  // (<hours dir>/schedules/<id>.hrs) through fs-cc's own Lua helper cc_hours.lua,
+  // loaded once per call as a library — no network call during the call, works
+  // when either backend is down. Branch keys are stable persisted ids.
+  // Routing: holiday unset → closed; cant_check unset → open (fail open).
+  // ═══════════════════════════════════════════════════════════════════════════
+  {
+    type: 'business_hours',
+    label: 'Check opening hours',
+    icon: '🕘',
+    bg: '#1e2a3b', border: '#3a5a8a', color: '#bfdbfe',
+    category: 'Logic',
+    description: 'Route by the opening hours and holidays of a contact-center schedule',
+    footnote: 'Holiday not connected: holiday callers take the Closed exit. Can\'t check not connected: the Open exit is used when the hours cannot be read.',
+    ports: 'branches',
+    // Fixed, complete outcome set — exec_business_hours routes on exactly these keys.
+    branchKeys: ['open', 'closed', 'holiday', 'cant_check'],
+    portLabels: { open: 'Open', closed: 'Closed', holiday: 'Holiday', cant_check: "Can't check" },
+    configSchema: [
+      { key: 'schedule_id', label: 'Opening hours', fieldType: 'schedule_ref', required: true,
+        hint: 'A schedule from the contact center Business hours page. Its time zone and holidays are used.' },
+      { key: 'branches', label: 'Exits', fieldType: 'branches_map',
+        hint: 'Open, Closed, Holiday and Can\'t check. Holiday is optional (uses Closed). Can\'t check is used when the hours cannot be read; if it is not connected, Open is used.' },
+    ],
+    luaHandler: `
+-- business_hours: fs-cc's cc_hours.lua is loaded once per call (mod_lua gives each
+-- call a fresh Lua state). nil = not tried yet, true = loaded, false = unavailable.
+local _bh_lib = nil
+local function bh_global(name)
+  local v = _api:execute("global_getvar", name) or ""
+  if v == "_undef_" then v = "" end
+  return v
+end
+local function bh_load_lib()
+  if _bh_lib ~= nil then return _bh_lib end
+  _bh_lib = false
+  local dir = bh_global("script_dir")
+  if dir == "" then return false end
+  CC_HOURS_AS_LIBRARY = true   -- cc_hours.lua must not run its queue main()
+  local ok = pcall(dofile, dir .. "/cc_hours.lua")
+  if ok and type(cc_hours_decide) == "function" and type(cc_hours_dirs) == "function" then
+    _bh_lib = true
+  end
+  return _bh_lib
+end
+-- Returns state ("open"|"closed"|"holiday"|"cant_check"), reason, schedule id text.
+local function bh_check(node)
+  local id = tonumber(node.schedule_id or "")
+  if id == nil or id < 1 or id > 2147483647 or id ~= math.floor(id) then
+    return "cant_check", "bad_schedule_id", "?"
+  end
+  local sid = string.format("%d", id)   -- digits only: safe in a file path
+  if not bh_load_lib() then return "cant_check", "no_library", sid end
+  local name = "/schedules/" .. sid .. ".hrs"
+  local text = nil
+  for _, d in ipairs(cc_hours_dirs(bh_global("cc_hours_dir"), bh_global("storage_dir"))) do
+    local f = io.open(d .. name, "rb")
+    if f then text = f:read(262144); f:close(); break end
+  end
+  if text == nil then return "cant_check", "no_file", sid end
+  local r = cc_hours_decide(text, os.time())
+  local st = r and r.decision
+  if st == "open" or st == "closed" or st == "holiday" then return st, tostring(r.reason), sid end
+  return "cant_check", tostring(r and r.reason or "failopen"), sid
+end
+local function exec_business_hours(s, node)
+  local br = node.branches or {}
+  local ok, state, reason, sid = pcall(bh_check, node)
+  if not ok then
+    reason = "error " .. (tostring(state):gsub("[\\r\\n]", " "))
+    state, sid = "cant_check", "?"
+  end
+  local key, target = state, br[state]
+  if state == "holiday" and not target then key, target = "closed", br["closed"] end
+  if state == "cant_check" and not target then key, target = "open", br["open"] end
+  -- One line per check; never the caller's number.
+  freeswitch.consoleLog("INFO", "[ivr_executor] business_hours schedule=" .. tostring(sid)
+    .. " result=" .. state .. " reason=" .. tostring(reason) .. " exit=" .. key .. "\\n")
+  return target
 end`,
     apiEndpoint: null,
   },

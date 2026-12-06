@@ -69,11 +69,14 @@ function makeSession({ vars = {}, digits = [], readyAfter = Infinity } = {}) {
  *               time a '/ivr/' GET is made (to drive deadline loops deterministically)
  *   readyAfter  hang up after N session calls
  *   globalVars  values returned by freeswitch.API():execute('global_getvar', name)
+ *   files       optional map of path -> file text. When given, io.open (read) and
+ *               dofile read from this map instead of the disk (a missing path is
+ *               "No such file"), e.g. to load fs-cc's cc_hours.lua and hours files.
  * @returns { calls, vars, logs, httpLog }
  */
 export function runExecutor({
   graph, vars = {}, http = {}, digits = [], now = 1_000_000,
-  advanceOnPoll = 0, readyAfter = Infinity, globalVars = {},
+  advanceOnPoll = 0, readyAfter = Infinity, globalVars = {}, files = null,
 } = {}) {
   const { session, calls, state } = makeSession({ vars, digits, readyAfter });
   const logs = [];
@@ -138,6 +141,10 @@ export function runExecutor({
       return { read() { return out; }, close() { return true; } };
     },
     clock() { return clock; },
+    readFile(p) {
+      const k = String(p);
+      return files && Object.prototype.hasOwnProperty.call(files, k) ? String(files[k]) : false;
+    },
   });
 
   const bootstrap = `
@@ -147,7 +154,22 @@ export function runExecutor({
     os.execute = function() return 0 end
     os.remove  = function() return true end
   `;
-  if (lauxlib.luaL_dostring(L, to_luastring(bootstrap)) !== lua.LUA_OK) {
+  const fileBootstrap = files ? `
+    local H = __harness
+    io.open = function(p, mode)
+      local src = H:readFile(p)
+      if not src then return nil, tostring(p) .. ": No such file or directory" end
+      return { read = function(self, n) return src end, close = function(self) return true end }
+    end
+    dofile = function(p)
+      local src = H:readFile(p)
+      if not src then error("cannot open " .. tostring(p)) end
+      local fn, err = load(src, "@" .. tostring(p))
+      if not fn then error(err) end
+      return fn()
+    end
+  ` : '';
+  if (lauxlib.luaL_dostring(L, to_luastring(bootstrap + fileBootstrap)) !== lua.LUA_OK) {
     throw new Error('harness bootstrap failed: ' + to_jsstring(lua.lua_tostring(L, -1)));
   }
 

@@ -32,6 +32,8 @@ export const NODE_DEFAULTS = {
   ers_overflow_wait: { hold_source_type: 'tts', hold_prompt_text: 'All emergency responders are currently engaged. Please remain on the line.', max_wait_seconds: 300, next: '' },
   ens_blast_record:  { pin_prompt_source_type: 'tts', pin_prompt_text: 'Please enter your authorization PIN followed by pound.', pin_prompt_audio_url: '', record_prompt_source_type: 'tts', record_prompt_text: 'Record your emergency message after the tone. Press pound when finished.', record_prompt_audio_url: '', max_record_seconds: 120, next: '' },
   ens_playback: { branches: { active: '', unauthorized: '', no_campaign: '', expired: '' } },
+  // Check opening hours (M4c): all four exits exist from the start, unconnected.
+  business_hours: { branches: { open: '', closed: '', holiday: '', cant_check: '' } },
 };
 
 // ── Derive edges from node fields ─────────────────────────────────────────────

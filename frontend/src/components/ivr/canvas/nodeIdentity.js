@@ -96,6 +96,7 @@ export const DEFAULT_NAME_BASES = Object.freeze({
   transfer: 'Transfer', webhook: 'Webhook', rest_api: 'REST API', queue_eligibility: 'Queue check',
   queue_wait: 'Queue wait', ers_ring_all: 'Ring all', ers_overflow_check: 'Overflow check',
   ers_overflow_wait: 'Overflow wait', ens_blast_record: 'ENS blast', ens_playback: 'ENS playback',
+  business_hours: 'Opening hours',
 });
 
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { query } from '../db/pool.js';
 import { guardedQuery } from '../services/mediaDependencyService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { syncScheduleUsage } from '../services/scheduleUsageSync.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
@@ -86,7 +87,22 @@ const EnsConfigBase = z.object({
   contact_ids:               z.array(z.number().int().positive()).default([]),
 
   is_active: z.boolean().default(true),
+
+  // When to call (migration 052, M4c): 'any' = at once (default, as before);
+  // 'hours' = calls and retries wait for the opening hours of fs-cc schedule_id.
+  // Phone-triggered (emergency) blasts always call at once (campaignEngine).
+  call_window: z.enum(['any', 'hours']).default('any'),
+  schedule_id: z.number().int().positive().nullable().optional(),
 });
+
+// 'hours' needs a schedule. On update, schedule_id is only accepted together with
+// call_window so the pair is always written together.
+function refineCallWindow(d, ctx) {
+  if (d.call_window === 'hours' && !d.schedule_id) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['schedule_id'],
+      message: 'Only during opening hours: choose a schedule.' });
+  }
+}
 
 function refineAnnouncementSources(d, ctx) {
   const pairs = [
@@ -103,7 +119,10 @@ function refineAnnouncementSources(d, ctx) {
 }
 
 // Full schema for CREATE (all fields present, cross-field rules apply)
-const EnsConfigSchema = EnsConfigBase.superRefine(refineAnnouncementSources);
+const EnsConfigSchema = EnsConfigBase.superRefine((d, ctx) => {
+  refineAnnouncementSources(d, ctx);
+  refineCallWindow(d, ctx);
+});
 
 // ── Sync helpers ──────────────────────────────────────────────────────────────
 
@@ -232,11 +251,11 @@ export const createConfiguration = asyncHandler(async (req, res) => {
        no_pending_source_type, no_pending_msg, no_pending_audio_url,
        expiry_source_type, expiry_announcement, expiry_audio_url,
        unauthorized_source_type, unauthorized_msg, unauthorized_audio_url,
-       is_active
+       is_active, call_window, schedule_id
      ) VALUES (
        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,
-       $34,$35,$36,$37,$38,$39,$40,$41,$42,$43
+       $34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45
      ) RETURNING *`,
     [
       d.organization_id, tenantId, d.name, d.description,
@@ -254,6 +273,7 @@ export const createConfiguration = asyncHandler(async (req, res) => {
       d.expiry_source_type, d.expiry_announcement, d.expiry_audio_url,
       d.unauthorized_source_type, d.unauthorized_msg, d.unauthorized_audio_url,
       d.is_active,
+      d.call_window, d.call_window === 'hours' ? d.schedule_id : null,
     ]
   );
   const cfg = rows[0];
@@ -264,6 +284,7 @@ export const createConfiguration = asyncHandler(async (req, res) => {
   ]);
 
   const mappings = await loadMappings(cfg.id);
+  if (cfg.call_window === 'hours') syncScheduleUsage('ens_create');   // fail-soft, not awaited (M4c)
   res.status(201).json({ ...cfg, ...mappings });
 });
 
@@ -275,6 +296,11 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
   // are both present in this payload.
   const d = EnsConfigBase.partial().superRefine((data, ctx) => {
     refineAnnouncementSources(data, ctx);
+    refineCallWindow(data, ctx);
+    if (data.schedule_id !== undefined && data.call_window === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['call_window'],
+        message: 'call_window is required when schedule_id is sent.' });
+    }
   }).parse(req.body);
   // gateway_override uses direct assignment (not COALESCE) so administrators
   // can clear it by sending an empty string or null.  When the field is absent
@@ -325,6 +351,9 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
        is_active                 = COALESCE($41, is_active),
        gateway_override          = CASE WHEN $42::boolean THEN $43 ELSE gateway_override END,
        tenant_id                 = COALESCE(tenant_id, $44),
+       call_window               = COALESCE($45::varchar, call_window),
+       schedule_id               = CASE WHEN $45::varchar IS NULL THEN schedule_id
+                                        WHEN $45::varchar = 'hours' THEN $46::int ELSE NULL END,
        updated_at                = now()
      WHERE id = $1 AND deleted_at IS NULL AND ($44::int IS NULL OR tenant_id = $44) RETURNING *`,
     [
@@ -348,6 +377,8 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
       gatewayOverrideInBody,   // $42 — boolean: was the key present in req.body?
       d.gateway_override,      // $43 — the validated value (null when cleared)
       effectiveTenantId(req),  // $44
+      d.call_window ?? null,   // $45 — 'any' | 'hours' | null (unchanged)
+      d.call_window === 'hours' ? d.schedule_id : null,  // $46
     ]
   );
   if (!rows[0]) return res.status(404).json({ error: 'ENS configuration not found' });
@@ -358,6 +389,8 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
   await Promise.all(updates);
 
   const mappings = await loadMappings(req.params.id);
+  // The window, schedule or name may have changed: resend the usage list (M4c).
+  if (d.call_window !== undefined || rows[0].call_window === 'hours') syncScheduleUsage('ens_update');
   res.json({ ...rows[0], ...mappings });
 });
 
@@ -379,6 +412,7 @@ export const deleteConfiguration = asyncHandler(async (req, res) => {
     [req.params.id, effectiveTenantId(req)]
   );
   if (!rowCount) return res.status(404).json({ error: 'ENS configuration not found' });
+  syncScheduleUsage('ens_delete');   // fail-soft, not awaited (M4c)
   res.status(204).end();
 });
 

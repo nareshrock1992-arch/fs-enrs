@@ -384,6 +384,17 @@ const QueueWaitNodeSchema = z.object({
   branches:                  z.record(z.string(), nodeId),
 });
 
+// Check opening hours (M4c). schedule_id is an fs-cc schedule id; optional in a
+// draft (dropped on the canvas before a schedule is picked) and required at
+// validate/publish (nodeRules). Exits are a fixed set; an unset holiday exit uses
+// closed and an unset cant_check exit uses open (graph validator warns on no open).
+export const BUSINESS_HOURS_EXITS = ['open', 'closed', 'holiday', 'cant_check'];
+const BusinessHoursNodeSchema = z.object({
+  type:        z.literal('business_hours'),
+  schedule_id: optionalConfigId,
+  branches:    z.record(z.enum(BUSINESS_HOURS_EXITS), nodeId).optional().default({}),
+});
+
 export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
   PlayNodeSchema.extend(BASE_NODE_FIELDS),          // ZodObject ✓
   SayNodeSchema.extend(BASE_NODE_FIELDS),           // ZodObject ✓
@@ -405,6 +416,7 @@ export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
   EnsPlaybackNodeSchema.extend(BASE_NODE_FIELDS),       // ZodObject ✓
   QueueEligibilityNodeSchema.extend(BASE_NODE_FIELDS),  // ZodObject ✓
   QueueWaitNodeSchema.extend(BASE_NODE_FIELDS),         // ZodObject ✓
+  BusinessHoursNodeSchema.extend(BASE_NODE_FIELDS),     // ZodObject ✓
 ]);
 
 // Publish-time rules for values that reach SIPCommunication commands. These are not in
@@ -579,6 +591,9 @@ function nodeRules(node, ctx) {
     if (as !== 'none' && !(node.announcement_every_seconds > 0)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'an announcement source requires announcement_every_seconds > 0 (cadence)' });
     }
+  }
+  if (node.type === 'business_hours' && node.schedule_id === undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['schedule_id'], message: 'Check opening hours: choose a schedule' });
   }
   if (node.type === 'ens_blast_record') {
     const pinSt  = node.pin_prompt_source_type  ?? 'tts';

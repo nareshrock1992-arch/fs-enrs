@@ -31,6 +31,7 @@ export function zodForField(f) {
     }
     case 'ers_config_ref':
     case 'ens_config_ref':
+    case 'schedule_ref':   // fs-cc schedule id
       // A configuration id — must be a real positive integer, never "" or null.
       base = z.number({ invalid_type_error: `${f.key} must be a numeric configuration id` }).int().positive();
       break;
