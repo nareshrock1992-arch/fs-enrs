@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/asyncHandler.js';
-import { getNodeTypes } from '../../controllers/ivrController.js';
+import { getNodeTypes, getSchedules } from '../../controllers/ivrController.js';
 import authRoutes       from './auth.js';
 import orgRoutes        from './organizations.js';
 import contactRoutes    from './contacts.js';
@@ -39,6 +39,8 @@ router.use('/ers',           ersRoutes);
 // palette + property forms. Mounted at /ivr (not /ivr/flows) so it's not
 // shadowed by ivrRoutes' internal /:uuid param matcher.
 router.get('/ivr/node-types', requireAuth, asyncHandler(getNodeTypes));
+// fs-cc business-hours schedules for the Check opening hours step (M4c).
+router.get('/ivr/schedules',  requireAuth, getSchedules);
 router.use('/ivr/flows',     ivrRoutes);
 router.use('/deployment',    deploymentRoutes);
 router.use('/services',      serviceRoutes);

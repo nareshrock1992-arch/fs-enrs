@@ -4,6 +4,9 @@ import { validateGraph } from '../utils/ivrGraphValidator.js';
 import { guardMediaReferences, mediaGuardErrorResponse, MediaLockError } from '../services/mediaDependencyService.js';
 import { effectiveTenantId, resolveCreateTenant } from '../middleware/tenantScope.js';
 import { publicNodeTypes } from '../nodeTypes/registry.js';
+import { listSchedules } from '../services/fsccClient.js';
+import { syncScheduleUsage } from '../services/scheduleUsageSync.js';
+import { logger } from '../infrastructure/index.js';
 import {
   CreateFlowSchema,
   UpdateFlowSchema,
@@ -18,6 +21,20 @@ import {
 // see backend/src/nodeTypes/registry.js. Never leaks Lua handler source.
 export const getNodeTypes = asyncHandler(async (req, res) => {
   res.json({ node_types: publicNodeTypes() });
+});
+
+// ── GET /ivr/schedules ─────────────────────────────────────────────────────────
+// Business-hours schedules for the "Check opening hours" step, read from fs-cc
+// (M4c). fs-cc not configured / unreachable → 503 SCHEDULES_UNAVAILABLE; the
+// designer keeps the saved choice and says "Schedules unavailable, try again".
+export const getSchedules = asyncHandler(async (req, res) => {
+  try {
+    const schedules = await listSchedules();
+    res.json({ schedules });
+  } catch (e) {
+    logger.warn({ module: 'ivr', cause: e?.reason || e?.name }, 'fs-cc schedules unavailable');
+    res.status(503).json({ error: 'SCHEDULES_UNAVAILABLE' });
+  }
 });
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -309,6 +326,7 @@ export const deleteFlow = asyncHandler(async (req, res) => {
     );
   });
 
+  syncScheduleUsage('ivr_delete');   // fail-soft, not awaited (M4c)
   res.json({ message: 'Flow deleted and unbound from all numbers' });
 });
 
@@ -393,6 +411,7 @@ export const publishFlow = asyncHandler(async (req, res) => {
     throw err;
   }
 
+  syncScheduleUsage('ivr_publish');  // fail-soft, not awaited (M4c)
   res.status(201).json({ version: { ...version, warnings: result.warnings } });
 });
 
