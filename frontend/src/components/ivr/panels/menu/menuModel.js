@@ -420,6 +420,7 @@ export function reportCategoryPatch(value) {
 
 /** Sets or clears (empty) the label of one key. */
 export function reportLabelPatch(node, key, value) {
+  // eslint-disable-next-line no-control-regex
   const text = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, REPORT_LABEL_MAX);
   const next = { ...(node?.report_labels || {}) };
   if (text.trim() === '') delete next[key]; else next[key] = text;
