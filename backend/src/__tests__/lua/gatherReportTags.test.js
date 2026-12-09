@@ -103,6 +103,7 @@ describe('Menu reporting — safe strings', () => {
   it.each(nasty)('label %j reaches the channel as plain text (control characters become spaces)', (label) => {
     const nodes = nodesFor({ report_category: 'Language', report_labels: { 1: label } });
     const { calls, vars } = run(nodes, ['1'], 'Flow "x" ]] name');
+    // eslint-disable-next-line no-control-regex
     const expected = label.replace(/[\u0000-\u001f]/g, ' ').trim();
     expect(vars.cx_tag_language).toBe(expected);
     expect(vars.cx_tagmenu_language).toBe('Flow "x" ]] name');
