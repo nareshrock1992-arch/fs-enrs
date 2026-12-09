@@ -9,6 +9,8 @@ import {
   showTooFewDigits, togglePatch, sourcePatch, modePatch, collectType, collectTypePatch, retriesPatch,
   nextFreeKey, addOptionPatch, validateOptionKey, optionKeyWarning, renameOptionPatch, removeBranchPatch,
   setBranchPatch, menuExitLabel, defaultExitName, isWired, hasAnyExit,
+  REPORT_SUGGESTIONS, REPORT_CATEGORY_MAX, REPORT_LABEL_MAX, reportLabelKeys, reportCategoryPatch, reportLabelPatch,
+  reportCategoryProblem, reportLabelCount,
   WRONG_KEY, wrongKeyChoice, wrongKeyGoKey, wrongKeyChoicePatch, simulateEntry, describeEntry,
 } from './menuModel.js';
 import { nodeDisplayNames } from '../../canvas/nodeIdentity.js';
@@ -745,6 +747,70 @@ function FallbackSection({ node, nodes, byType, onChange, fieldErrors, controls 
   );
 }
 
+// ── Reporting ──────────────────────────────────────────────────────────────
+
+const INPUT_CLS = `w-full bg-surface-bg border border-surface-border rounded-md px-2 py-1 text-xs text-text-primary
+                   placeholder:text-text-muted focus:outline-none focus:border-brand transition-colors`;
+
+function ReportingSection({ node, onChange, fieldErrors }) {
+  const keys = reportLabelKeys(node);
+  const category = node.report_category || '';
+  const listId = `report-categories-${node.id}`;
+  const reported = reportLabelCount(node);
+  const problem = reportCategoryProblem(node);
+  const errors = [...(fieldErrors.report_category || []), ...(fieldErrors.report_labels || [])];
+  return (
+    <InspectorSection
+      title="Reporting"
+      summary={category.trim() && !problem ? `${category.trim()} · ${reported} labelled` : 'Not reported'}
+      info="Saves what the caller chose with each call, so reports can group calls, for example by Language or Service. Callers hear and do nothing different."
+      defaultOpen={!!category.trim()}
+      forceOpen={errors.length > 0}
+    >
+      <StackRow label="Report this choice as" warning={problem} errors={errors}>
+        <input
+          value={category}
+          onChange={e => onChange(reportCategoryPatch(e.target.value))}
+          list={listId}
+          maxLength={REPORT_CATEGORY_MAX}
+          placeholder="For example Language"
+          aria-label="Report this choice as"
+          className={INPUT_CLS}
+        />
+        <datalist id={listId}>
+          {REPORT_SUGGESTIONS.map(s => <option key={s} value={s} />)}
+        </datalist>
+      </StackRow>
+      <Note>Leave empty if this menu should not appear in reports.</Note>
+      {category.trim() && (
+        <StackRow label="Option labels for reports">
+          {keys.length === 0 ? (
+            <Note>Connect a key to a destination first, then name it here.</Note>
+          ) : (
+            <div className="space-y-1.5">
+              {keys.map(k => (
+                <div key={k} className="flex items-center gap-1.5">
+                  <span className="w-11 shrink-0 text-center text-xs font-mono font-semibold text-text-primary">{k}</span>
+                  <span aria-hidden className="text-text-muted text-[11px]">→</span>
+                  <input
+                    value={node.report_labels?.[k] ?? ''}
+                    onChange={e => onChange(reportLabelPatch(node, k, e.target.value))}
+                    maxLength={REPORT_LABEL_MAX}
+                    placeholder="Not reported"
+                    aria-label={`Report label for key ${k}`}
+                    className={INPUT_CLS}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </StackRow>
+      )}
+      {category.trim() && <Note>Saved when the caller chooses. Renaming a label later only affects new calls. Keys with no label are not reported.</Note>}
+    </InspectorSection>
+  );
+}
+
 // ── 4. More settings ───────────────────────────────────────────────────────
 
 function MoreSection({ node, onChange, fieldErrors, controls, renderAllFields }) {
@@ -831,6 +897,7 @@ export default function MenuInspector({ node, nodes, byType, onChange, fieldErro
       <WrongSection {...props} />
       <FallbackSection {...props} />
       <TestEntry key={`test-${node.id}`} node={node} nodes={nodes} byType={byType} />
+      {!digits && <ReportingSection key={`report-${node.id}`} node={node} onChange={onChange} fieldErrors={fieldErrors} />}
       <MoreSection {...props} renderAllFields={renderAllFields} />
     </div>
   );

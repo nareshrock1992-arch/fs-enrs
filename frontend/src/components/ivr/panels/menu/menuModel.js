@@ -371,13 +371,76 @@ export function renameOptionPatch(node, oldKey, newKey) {
   if (k === oldKey || validateOptionKey(node, k, oldKey)) return null;
   const out = {};
   for (const [key, target] of Object.entries(node?.branches || {})) out[key === oldKey ? k : key] = target;
-  return { branches: out };
+  const patch = { branches: out };
+  if (hasReportLabel(node, oldKey)) {
+    // The label moves with its key (dropped when the new key is not a single key).
+    const labels = withoutKey(node.report_labels, oldKey);
+    if (k.length === 1) labels[k] = node.report_labels[oldKey];
+    Object.assign(patch, reportLabelsPatch(labels));
+  }
+  return patch;
 }
 
-/** Removes exactly one option (or outcome) key. */
+/** Removes exactly one option (or outcome) key (and its report label, if any). */
 export function removeBranchPatch(node, key) {
   const { [key]: _removed, ...rest } = node?.branches || {};
-  return { branches: rest };
+  const patch = { branches: rest };
+  if (hasReportLabel(node, key)) Object.assign(patch, reportLabelsPatch(withoutKey(node.report_labels, key)));
+  return patch;
+}
+
+// ── Reporting labels ("Report this choice as") ─────────────────────────────
+
+/** Suggested category names; the admin may type any other. */
+export const REPORT_SUGGESTIONS = ['Language', 'Service', 'Region', 'Customer type'];
+export const REPORT_CATEGORY_MAX = 40;
+export const REPORT_LABEL_MAX = 64;
+
+function withoutKey(obj, key) {
+  const { [key]: _removed, ...rest } = obj || {};
+  return rest;
+}
+function hasReportLabel(node, key) {
+  return !!node?.report_labels && Object.prototype.hasOwnProperty.call(node.report_labels, key);
+}
+/** report_labels patch: an empty map is stored as "not set". */
+function reportLabelsPatch(labels) {
+  return { report_labels: Object.keys(labels).length ? labels : undefined };
+}
+
+/** Single keys the admin can label: connected options only (a key without a destination is not saved). */
+export function reportLabelKeys(node) {
+  return optionKeys(node).filter(k => k.length === 1 && isWired(node, k));
+}
+
+/** Category as typed. Empty = this menu is not reported. Labels are kept so retyping does not lose them. */
+export function reportCategoryPatch(value) {
+  return { report_category: String(value ?? '').slice(0, REPORT_CATEGORY_MAX) || undefined };
+}
+
+/** Sets or clears (empty) the label of one key. */
+export function reportLabelPatch(node, key, value) {
+  // eslint-disable-next-line no-control-regex
+  const text = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, REPORT_LABEL_MAX);
+  const next = { ...(node?.report_labels || {}) };
+  if (text.trim() === '') delete next[key]; else next[key] = text;
+  return reportLabelsPatch(next);
+}
+
+/** Advice for the Reporting section, or null. */
+export function reportCategoryProblem(node) {
+  const c = String(node?.report_category ?? '').trim();
+  if (!c) return null;
+  if (!/^[\p{L}\p{N} &-]+$/u.test(c)) return 'Use letters, digits, spaces, - and & only';
+  if (!/[a-zA-Z0-9]/.test(c)) return 'Include at least one letter a-z or digit';
+  return null;
+}
+
+/** How many keys are reported (a category is set and the key has a label). */
+export function reportLabelCount(node) {
+  const c = String(node?.report_category ?? '').trim();
+  if (!c) return 0;
+  return reportLabelKeys(node).filter(k => String(node?.report_labels?.[k] ?? '').trim() !== '').length;
 }
 
 /** Sets one destination. '' = not connected (removed when the flow is saved). */

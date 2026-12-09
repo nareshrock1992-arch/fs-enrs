@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isProtectedVarName } from '../utils/ivrProtectedVars.js';
+import { REPORT_CATEGORY_RE, REPORT_KEY_RE, CONTROL_CHARS_RE, reportCategoryKey } from '../utils/ivrReportTags.js';
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -115,6 +116,17 @@ const GatherNodeSchema = z.object({
   max_attempts_exceeded_source_type: z.enum(['tts', 'audio', 'none']).optional(),
   max_attempts_exceeded_text:        z.string().max(1000).optional(),
   max_attempts_exceeded_audio_url:   localAudioUrl.optional(),
+
+  // ── Business reporting (OPTIONAL) ─────────────────────────────────────────
+  // "Report this choice as" <category>, plus a label per option key. Empty/absent =
+  // not reported. Nothing about the call flow changes; see utils/ivrReportTags.js.
+  report_category: z.string().trim().max(40)
+    .regex(REPORT_CATEGORY_RE, 'category may use letters, digits, spaces, - and & only')
+    .optional(),
+  report_labels: z.record(
+    z.string().regex(REPORT_KEY_RE, 'label keys must be a single key: 0-9, * or #'),
+    z.string().trim().min(1).max(64).refine(v => !CONTROL_CHARS_RE.test(v), 'label must not contain control characters'),
+  ).optional(),
 });
 
 const GotoNodeSchema = z.object({
@@ -478,6 +490,17 @@ function nodeRules(node, ctx) {
         code: z.ZodIssueCode.custom,
         message: `min_digits (${minD}) must not exceed max_digits (${maxD})`,
       });
+    }
+    // Reporting labels: the category must produce a usable key, and every labelled
+    // key must be an option of this node.
+    if (node.report_category !== undefined && node.report_category.trim() !== ''
+        && reportCategoryKey(node.report_category) === '') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['report_category'], message: 'category needs at least one letter a-z or digit' });
+    }
+    for (const key of Object.keys(node.report_labels ?? {})) {
+      if (!Object.prototype.hasOwnProperty.call(node.branches ?? {}, key)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['report_labels'], message: `label for key "${key}" has no matching option` });
+      }
     }
     // R1 — explicit new-mode opt-in contract. The configurable retry model is
     // activated ONLY by max_attempts. If any configurable field is supplied

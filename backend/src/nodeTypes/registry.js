@@ -309,6 +309,25 @@ end`,
       },
     ],
     luaHandler: `
+-- Business reporting (optional). node.report_tags is added by the flow lookup ONLY for a
+-- Menu with a "Report this choice as" category; it maps a key to
+-- { k = <category key>, label, digit, category, menu }. Values are plain data decoded
+-- from JSON, never Lua source. Called after a valid choice, before following the branch;
+-- does nothing for nodes without report_tags. Never changes routing or throws.
+local function report_choice(s, node, digits)
+  local tags = node.report_tags
+  if type(tags) ~= "table" or not digits then return end
+  local t = tags[digits]
+  if type(t) ~= "table" or type(t.k) ~= "string" or t.k == "" or type(t.label) ~= "string" or t.label == "" then return end
+  if not (node.branches and node.branches[digits]) then return end
+  pcall(function()
+    set_var(s, "cx_tag_" .. t.k, t.label)
+    set_var(s, "cx_digit_" .. t.k, tostring(t.digit or digits))
+    set_var(s, "cx_tagname_" .. t.k, tostring(t.category or ""))
+    set_var(s, "cx_tagmenu_" .. t.k, tostring(t.menu or ""))
+  end)
+end
+
 local function exec_gather(s, node)
   local br = node.branches or {}
 
@@ -360,6 +379,7 @@ local function exec_gather(s, node)
       return br["timeout"] or br["_default"]
     end
     -- Input received: match exact branch, then _default (catch-all), then invalid.
+    report_choice(s, node, digits)
     return br[digits] or br["_default"] or br["invalid"]
   end
 
@@ -432,6 +452,7 @@ local function exec_gather(s, node)
     end
     local target = br[d] or br["_default"]
     if target then
+      report_choice(s, node, d)
       freeswitch.consoleLog("INFO", "[ivr_executor] gather(external): var=" .. var .. " reason=VALID\\n")
       return target
     end
@@ -513,6 +534,7 @@ local function exec_gather(s, node)
       -- Complete, well-formed entry: VALID if it maps to a branch/_default.
       local target = br[d] or br["_default"]
       if target then
+        report_choice(s, node, d)
         freeswitch.consoleLog("INFO", "[ivr_executor] gather: var=" .. var .. " attempt=" .. attempt .. "/" .. max_att .. " reason=VALID\\n")
         return target
       end

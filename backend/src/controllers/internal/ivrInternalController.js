@@ -2,6 +2,7 @@ import { query } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { upsertRecordingStart, closeRecording } from '../recordingController.js';
 import { getQueueEligibility } from '../../services/eslService.js';
+import { withReportTags } from '../../utils/ivrReportTags.js';
 
 /**
  * GET /api/v1/internal/ivr/lookup?number=<e164_number>
@@ -74,7 +75,8 @@ export const ivrLookup = asyncHandler(async (req, res) => {
     version_number: row.version_number,
     published_at:   row.published_at,
     entry_node_id:  graph.entry_node_id,
-    nodes:          graph.nodes,
+    // Menu nodes with a "Reporting" category get call-time report tags (no change otherwise).
+    nodes:          withReportTags(graph.nodes, row.flow_name),
   });
 });
 
