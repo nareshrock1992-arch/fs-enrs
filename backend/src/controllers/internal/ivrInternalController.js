@@ -138,16 +138,23 @@ export const registerIvrRecording = asyncHandler(async (req, res) => {
 export const queueEligibility = asyncHandler(async (req, res) => {
   const queue = String(req.body?.queue ?? req.query?.queue ?? '').trim();
   if (!queue) return res.status(400).json({ error: 'queue is required' });
+  // Optional queue-full limit from the node (0 / absent = no limit).
+  const rawMax = req.body?.max_waiting ?? req.query?.max_waiting;
+  const maxWaiting = rawMax === undefined || rawMax === null || rawMax === '' ? 0 : Number(rawMax);
+  if (!Number.isInteger(maxWaiting) || maxWaiting < 0 || maxWaiting > 1000) {
+    return res.status(400).json({ error: 'max_waiting must be a whole number from 0 to 1000' });
+  }
 
   try {
-    const result = await getQueueEligibility(queue);
+    const result = await getQueueEligibility(queue, { maxWaiting });
     // Observability (no secrets): queue + reason + the full count breakdown.
     // `detail` (per-agent status/state/tier_state) is in the RESPONSE for
     // diagnostic consumers but intentionally NOT dumped to the log line, to keep
     // logs bounded and free of agent identifiers.
     console.log(`[internal] queue-eligibility queue="${queue}" reason=${result.reason} ` +
       `members=${result.members} logged_in=${result.logged_in} available=${result.available} ` +
-      `busy=${result.busy} paused=${result.paused}`);
+      `busy=${result.busy} paused=${result.paused}` +
+      (result.max_waiting ? ` waiting=${result.waiting ?? 'unknown'}/${result.max_waiting}` : ''));
     return res.json(result);
   } catch (err) {
     console.error(`[internal] queue-eligibility FAILED queue="${queue}" — fail closed: ${err.message}`);

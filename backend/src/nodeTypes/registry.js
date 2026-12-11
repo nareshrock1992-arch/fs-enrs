@@ -1414,22 +1414,25 @@ end`,
     footnote: 'Decision node only — it does NOT transfer. Wire ELIGIBLE to a Transfer node. Eligibility is a point-in-time snapshot (no agent is reserved) and fails closed to CHECK_ERROR on any check failure.',
     ports: 'branches',
     // Fixed, complete outcome set — exec routes on exactly these keys.
-    branchKeys: ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR'],
+    branchKeys: ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'QUEUE_FULL', 'CHECK_ERROR'],
     summaryTemplate: 'Queue ${queue}',
     // Display-only labels (business-facing). Branch KEYS above are the stable,
     // persisted outcome IDs and must never change — only these labels do.
     portLabels: {
       ELIGIBLE: 'Agent available', NO_MEMBERS: 'No agents assigned', NO_AGENTS_LOGGED_IN: 'All agents logged out',
       ALL_AGENTS_PAUSED: 'All agents on break', NO_AVAILABLE_AGENTS: 'Agents busy / unavailable',
-      QUEUE_NOT_FOUND: 'Queue not configured', CHECK_ERROR: 'Check failed (route safely)',
+      QUEUE_NOT_FOUND: 'Queue not configured', QUEUE_FULL: 'Queue full (too many waiting)',
+      CHECK_ERROR: 'Check failed (route safely)',
     },
     configSchema: [
       { key: 'queue', label: 'Queue name', fieldType: 'mono_text', required: true, placeholder: 'SAPAPPS@YASREF',
         hint: 'Exact SIPCommunication queue name (e.g. SAPAPPS@YASREF). Supports ${var}.' },
       { key: 'timeout_seconds', label: 'Timeout (seconds)', fieldType: 'number', min: 1, max: 15,
         hint: 'Max wait for the eligibility check. On timeout the node routes CHECK_ERROR (fail closed). Default 5.' },
+      { key: 'max_waiting', label: 'Queue full at (callers waiting)', fieldType: 'number', min: 0, max: 1000,
+        hint: 'Optional. When this many callers (or more) are already waiting in the queue, the node routes "Queue full (too many waiting)" instead of entering. 0 or empty = no limit. If the waiting count cannot be read, the limit is skipped and the other outcomes still apply.' },
       { key: 'branches', label: 'Branches (outcome → target node)', fieldType: 'branches_map', required: true,
-        hint: 'Route each outcome to a node. "Agent available" (ELIGIBLE) should normally go to a Transfer node that enters the queue. The other outcomes — No agents assigned, All agents logged out, All agents on break, Agents busy / unavailable, Queue not configured, Check failed — can go to an announcement, overflow, voicemail, or another queue. Any outcome you leave unwired falls through to _default, so wire _default to a safe fallback (e.g. an announcement or voicemail) rather than leaving it empty. NOTE: eligibility is a point-in-time snapshot — it does not reserve an agent or guarantee the transfer is answered; a failed check routes CHECK_ERROR and never Agent available.' },
+        hint: 'Route each outcome to a node. "Agent available" (ELIGIBLE) should normally go to a Transfer node that enters the queue. The other outcomes — No agents assigned, All agents logged out, All agents on break, Agents busy / unavailable, Queue not configured, Queue full (too many waiting), Check failed — can go to an announcement, overflow, voicemail, or another queue. Any outcome you leave unwired falls through to _default, so wire _default to a safe fallback (e.g. an announcement or voicemail) rather than leaving it empty. NOTE: eligibility is a point-in-time snapshot — it does not reserve an agent or guarantee the transfer is answered; a failed check routes CHECK_ERROR and never Agent available.' },
     ],
     luaHandler: `
 -- Queue Eligibility — point-in-time snapshot (NOT a guarantee; no agent is
@@ -1447,7 +1450,12 @@ local function exec_queue_eligibility(s, node)
   local tmo = tonumber(node.timeout_seconds) or 5
   if tmo < 1 then tmo = 1 end
   if tmo > 15 then tmo = 15 end
-  local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, tmo + 2)
+  local max_waiting = math.floor(tonumber(node.max_waiting) or 0)
+  if max_waiting < 0 then max_waiting = 0 end
+  if max_waiting > 1000 then max_waiting = 1000 end
+  local req = { queue = queue }
+  if max_waiting > 0 then req.max_waiting = max_waiting end
+  local resp = internal_post_t("/ivr/queue-eligibility", req, tmo + 2)
   if resp == nil or resp.reason == nil then
     freeswitch.consoleLog("ERR", "[ivr_executor] queue_eligibility: no/invalid response — fail closed\\n")
     return br["CHECK_ERROR"] or br["_default"]
@@ -1456,6 +1464,10 @@ local function exec_queue_eligibility(s, node)
   s:setVariable("queue_elig_reason",    tostring(resp.reason))
   s:setVariable("queue_elig_available", tostring(resp.available or 0))
   s:setVariable("queue_elig_members",   tostring(resp.members or 0))
+  if max_waiting > 0 then
+    -- "" when the waiting count could not be read (limit skipped).
+    s:setVariable("queue_elig_waiting", resp.waiting ~= nil and tostring(resp.waiting) or "")
+  end
   freeswitch.consoleLog("INFO",
     "[ivr_executor] queue_eligibility queue=" .. queue .. " reason=" .. tostring(resp.reason)
     .. " available=" .. tostring(resp.available or 0) .. "\\n")
@@ -1513,6 +1525,11 @@ end`,
       { key: 'policy_queue_not_found', label: 'When the queue does not exist (misconfigured)', fieldType: 'select', section: 'Business policy',
         options: [{ value: 'error', label: 'Treat as a configuration error (CHECK_ERROR)' }, { value: 'overflow', label: 'Go to overflow now' }],
         hint: 'The configured queue name is not found. Default: configuration error. (Waiting is not offered.)' },
+      { key: 'max_waiting', label: 'Queue full at (callers waiting)', fieldType: 'number', min: 0, max: 1000, section: 'Business policy',
+        hint: 'Optional. When this many callers (or more) are already waiting in the queue, apply the "queue full" policy below. 0 or empty = no limit.' },
+      { key: 'policy_queue_full', label: 'When the queue is full', fieldType: 'select', section: 'Business policy',
+        options: [{ value: 'overflow', label: 'Go to overflow now' }, { value: 'wait', label: 'Keep waiting (until a place frees up or deadline)' }],
+        hint: 'Only used when "Queue full at" is set. Default: Go to overflow now.' },
       // ── Hold & announcements ──
       { key: 'hold_source_type', label: 'Hold audio source', fieldType: 'select', section: 'Hold & announcements',
         options: [{ value: 'none', label: 'None (silence)' }, { value: 'audio', label: 'Audio File' }, { value: 'tts', label: 'Text to Speech' }],
@@ -1550,6 +1567,11 @@ local function exec_queue_wait(s, node)
   if chk_tmo < 1 then chk_tmo = 1 end
   if chk_tmo > 15 then chk_tmo = 15 end
   local ann_every = tonumber(node.announcement_every_seconds) or 0
+  local max_waiting = math.floor(tonumber(node.max_waiting) or 0)
+  if max_waiting < 0 then max_waiting = 0 end
+  if max_waiting > 1000 then max_waiting = 1000 end
+  local req = { queue = queue }
+  if max_waiting > 0 then req.max_waiting = max_waiting end
 
   -- Deadline computed ONCE. os.time() (wall-clock seconds) is the elapsed-time
   -- source already used by the executor; 1s granularity is adequate here.
@@ -1559,7 +1581,7 @@ local function exec_queue_wait(s, node)
 
   while s:ready() and os.time() < deadline do
     -- 1) One eligibility snapshot (reuses the read-only endpoint; fail closed).
-    local resp = internal_post_t("/ivr/queue-eligibility", { queue = queue }, chk_tmo + 2)
+    local resp = internal_post_t("/ivr/queue-eligibility", req, chk_tmo + 2)
     if resp == nil or resp.reason == nil then
       freeswitch.consoleLog("ERR", "[ivr_executor] queue_wait: eligibility check failed for queue=" .. queue .. " — CHECK_ERROR\\n")
       return br["CHECK_ERROR"] or br["_default"]
@@ -1595,6 +1617,10 @@ local function exec_queue_wait(s, node)
     elseif reason == "NO_AGENTS_LOGGED_IN"  then action = policy_pick(node.policy_no_agents_logged_in,  "wait",  "overflow", "wait")
     elseif reason == "NO_MEMBERS"           then action = policy_pick(node.policy_no_members,            "error", "overflow", "error")
     elseif reason == "QUEUE_NOT_FOUND"      then action = policy_pick(node.policy_queue_not_found,       "error", "overflow", "error")
+    elseif reason == "QUEUE_FULL"           then
+      -- Only reachable when max_waiting is set: an absent or invalid policy
+      -- means overflow (the admin set a limit, so honour it).
+      action = (node.policy_queue_full == "wait") and "wait" or "overflow"
     else                                         action = "error" end
     if action == "overflow" then
       s:setVariable("queue_wait_reason", reason .. ":OVERFLOW")

@@ -126,10 +126,10 @@ describe('queue_wait — server-side validation', () => {
   });
 });
 
-describe('queue_eligibility remains unchanged', () => {
-  it('still one-shot with its 7 outcomes and still validates', () => {
+describe('queue_eligibility remains compatible', () => {
+  it('still one-shot with its 7 original outcomes (+ QUEUE_FULL) and still validates', () => {
     expect(getNodeType('queue_eligibility').branchKeys).toEqual(
-      ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR']);
+      ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'QUEUE_FULL', 'CHECK_ERROR']);
     expect(AnyNodeSchema.safeParse({ type: 'queue_eligibility', queue: 'Sales@ACME', branches: { ELIGIBLE: 'e', _default: 'd' } }).success).toBe(true);
   });
 });
@@ -285,5 +285,66 @@ describe('queue_wait — inspector grouping', () => {
     expect(sec('policy_no_available_agents')).toBe('Business policy');
     expect(sec('announcement_every_seconds')).toBe('Hold & announcements');
     expect(sec('queue')).toBe('Queue');
+  });
+});
+
+// ── Queue full ("too many waiting") — admin limit + policy ─────────────────────
+describe('queue_wait — queue full', () => {
+  const FULL = () => ({ reason: 'QUEUE_FULL', available: 1, waiting: 5, max_waiting: 3 });
+  const polls = (r) => r.httpLog.filter(h => h.url.includes('/ivr/queue-eligibility'));
+
+  it('sends max_waiting with each check only when set', () => {
+    const on = run({ max_wait_seconds: 60, max_waiting: 3 }, { http: { '/ivr/queue-eligibility': [{ reason: 'ELIGIBLE' }] } });
+    expect(JSON.parse(polls(on)[0].body)).toMatchObject({ queue: 'Sales@ACME', max_waiting: 3 });
+    const off = run({ max_wait_seconds: 60 }, { http: { '/ivr/queue-eligibility': [{ reason: 'ELIGIBLE' }] } });
+    expect(JSON.parse(polls(off)[0].body)).not.toHaveProperty('max_waiting');
+  });
+  it('limit set, no policy → OVERFLOW on the first check', () => {
+    const r = run({ max_wait_seconds: 60, max_waiting: 3 }, { http: { '/ivr/queue-eligibility': FULL } });
+    expect(dest(r.calls)).toEqual(['202']);
+    expect(polls(r).length).toBe(1);
+    expect(r.vars.queue_wait_reason).toBe('QUEUE_FULL:OVERFLOW');
+  });
+  it('policy=wait keeps waiting until a place frees up → ELIGIBLE', () => {
+    const r = run({ max_wait_seconds: 120, recheck_interval_seconds: 5, max_waiting: 3, policy_queue_full: 'wait' }, {
+      advanceOnPoll: 5, http: { '/ivr/queue-eligibility': [FULL(), FULL(), { reason: 'ELIGIBLE', available: 1 }] },
+    });
+    expect(dest(r.calls)).toEqual(['201']);
+    expect(polls(r).length).toBe(3);
+  });
+  it('policy=wait still ends at the deadline → OVERFLOW', () => {
+    const r = run({ max_wait_seconds: 20, recheck_interval_seconds: 5, max_waiting: 3, policy_queue_full: 'wait' }, {
+      advanceOnPoll: 5, http: { '/ivr/queue-eligibility': FULL },
+    });
+    expect(dest(r.calls)).toEqual(['202']);
+  });
+  it('schema: max_waiting 0..1000 whole number; policy overflow|wait only', () => {
+    const base = { type: 'queue_wait', queue: 'Sales@ACME', max_wait_seconds: 60, branches: BR };
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 10, policy_queue_full: 'wait' }).success).toBe(true);
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 0 }).success).toBe(true);
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: -1 }).success).toBe(false);
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 1001 }).success).toBe(false);
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 2.5 }).success).toBe(false);
+    expect(AnyNodeSchema.safeParse({ ...base, policy_queue_full: 'error' }).success).toBe(false);
+  });
+});
+
+describe('queue_eligibility — queue full (harness)', () => {
+  const runE = (node, http) => runExecutor({
+    graph: { entry_node_id: 'q', nodes: {
+      q: { type: 'queue_eligibility', queue: 'Sales@ACME', branches: { ELIGIBLE: 'e', QUEUE_FULL: 'f', _default: 'c' }, ...node },
+      e: { type: 'transfer', destination: '201' }, f: { type: 'transfer', destination: '204' }, c: { type: 'transfer', destination: '203' } } },
+    vars: { destination_number: '1222' }, http,
+  });
+  it('routes QUEUE_FULL to its own branch and exposes the waiting count', () => {
+    const r = runE({ max_waiting: 3 }, { '/ivr/queue-eligibility': [{ reason: 'QUEUE_FULL', waiting: 4, max_waiting: 3 }] });
+    expect(dest(r.calls)).toEqual(['204']);
+    expect(r.vars.queue_elig_waiting).toBe('4');
+    expect(JSON.parse(r.httpLog.find(h => h.url.includes('/ivr/queue-eligibility')).body)).toMatchObject({ max_waiting: 3 });
+  });
+  it('schema accepts max_waiting and rejects out-of-range values', () => {
+    const base = { type: 'queue_eligibility', queue: 'Sales@ACME', branches: { ELIGIBLE: 'e', QUEUE_FULL: 'f' } };
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 5 }).success).toBe(true);
+    expect(AnyNodeSchema.safeParse({ ...base, max_waiting: 5000 }).success).toBe(false);
   });
 });

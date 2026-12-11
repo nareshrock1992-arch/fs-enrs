@@ -2564,17 +2564,37 @@ function eligibilitySnapshot(consistent) {
   };
 }
 
-export function evaluateQueueEligibility(queueName, { queues, agents, tiers }) {
+// Callers counted as "waiting" for the queue-full limit: in the queue, not yet
+// with an agent (Waiting) or being offered to one (Trying).
+const WAITING_MEMBER_STATES = new Set(['Waiting', 'Trying']);
+
+/** Pure: waiting callers of one queue from `callcenter_config queue list members` rows. */
+export function countWaitingMembers(queueName, members) {
   const q = String(queueName || '').trim();
+  return (members || []).filter(m => m.queue === q && WAITING_MEMBER_STATES.has(m.state)).length;
+}
+
+/**
+ * maxWaiting (optional, admin-set per IVR node): when > 0 and `waiting` (callers
+ * already in the queue) is at or above it, the reason is QUEUE_FULL — checked
+ * after the structural reasons and before agent availability. `waiting` null =
+ * the count could not be read: the limit is not applied (waiting_check says so).
+ */
+export function evaluateQueueEligibility(queueName, { queues, agents, tiers, waiting = null }, { maxWaiting = 0 } = {}) {
+  const q = String(queueName || '').trim();
+  const limit = Number.isInteger(maxWaiting) && maxWaiting > 0 ? maxWaiting : 0;
+  const waitingInfo = limit
+    ? { waiting, max_waiting: limit, waiting_check: waiting === null ? 'unavailable' : 'ok' }
+    : {};
   const zero = { queue: q, queue_exists: false, members: 0, logged_in: 0, available: 0, busy: 0, paused: 0, eligible: false };
 
   const queueExists = (queues || []).some(r => r.name === q);
-  if (!queueExists) return { ...zero, reason: 'QUEUE_NOT_FOUND', detail: [], snapshot: eligibilitySnapshot(true) };
+  if (!queueExists) return { ...zero, ...waitingInfo, reason: 'QUEUE_NOT_FOUND', detail: [], snapshot: eligibilitySnapshot(true) };
 
   const agentByName = new Map((agents || []).map(a => [a.name, a]));
   const memberTiers = (tiers || []).filter(t => t.queue === q);
   const members = memberTiers.length;
-  if (members === 0) return { ...zero, queue_exists: true, reason: 'NO_MEMBERS', detail: [], snapshot: eligibilitySnapshot(true) };
+  if (members === 0) return { ...zero, ...waitingInfo, queue_exists: true, reason: 'NO_MEMBERS', detail: [], snapshot: eligibilitySnapshot(true) };
 
   // Per-agent diagnostic breakdown (bounded, PII-safe: agent login id + the
   // operational status/state/tier_state only — never contact/endpoint/secrets).
@@ -2611,14 +2631,15 @@ export function evaluateQueueEligibility(queueName, { queues, agents, tiers }) {
 
   // Deterministic reason order (see Phase 1B §12).
   let reason;
-  if (available >= 1)            reason = 'ELIGIBLE';
+  if (limit && waiting !== null && waiting >= limit) reason = 'QUEUE_FULL';
+  else if (available >= 1)       reason = 'ELIGIBLE';
   else if (logged_in === 0)      reason = 'NO_AGENTS_LOGGED_IN';
   else if (paused === logged_in) reason = 'ALL_AGENTS_PAUSED';
   else                           reason = 'NO_AVAILABLE_AGENTS';
 
   return {
     queue: q, queue_exists: true, members, logged_in, available, busy, paused,
-    eligible: available >= 1, reason,
+    eligible: reason === 'ELIGIBLE', reason, ...waitingInfo,
     detail, detail_truncated: members > ELIG_DETAIL_CAP,
     snapshot: eligibilitySnapshot(true),
   };
@@ -2626,7 +2647,7 @@ export function evaluateQueueEligibility(queueName, { queues, agents, tiers }) {
 
 // Fetch + parse + evaluate. Reuses the single shared ESL connection via
 // eslCommandTimeout. Throws on ESL/parse failure → caller returns CHECK_ERROR.
-export async function getQueueEligibility(queueName, { timeoutMs = 5000 } = {}) {
+export async function getQueueEligibility(queueName, { timeoutMs = 5000, maxWaiting = 0 } = {}) {
   const q = String(queueName || '').trim();
   if (q === '') throw new Error('queue-eligibility: queue is required');
   const [qRaw, aRaw, tRaw] = await Promise.all([
@@ -2640,5 +2661,19 @@ export async function getQueueEligibility(queueName, { timeoutMs = 5000 } = {}) 
   if (queues.err) throw new Error(`queue-eligibility: queue list parse error (${queues.err})`);
   if (agents.err) throw new Error(`queue-eligibility: agent list parse error (${agents.err})`);
   if (tiers.err)  throw new Error(`queue-eligibility: tier list parse error (${tiers.err})`);
-  return evaluateQueueEligibility(q, { queues: queues.rows, agents: agents.rows, tiers: tiers.rows });
+  // Queue-full limit: only when the node sets one. The GLOBAL member list (no queue
+  // argument) is read and filtered here, like the other three lists. If it cannot be
+  // read, the limit is skipped (waiting_check: 'unavailable') — the rest still decides.
+  let waiting = null;
+  if (Number.isInteger(maxWaiting) && maxWaiting > 0) {
+    try {
+      const mRaw = await eslCommandTimeout('callcenter_config queue list members', timeoutMs);
+      const m = parseCcTable(mRaw);
+      if (m.err) throw new Error(m.err);
+      waiting = countWaitingMembers(q, m.rows);
+    } catch (err) {
+      console.warn(`[queue-eligibility] waiting callers of "${q}" could not be read — queue-full limit skipped: ${err.message}`);
+    }
+  }
+  return evaluateQueueEligibility(q, { queues: queues.rows, agents: agents.rows, tiers: tiers.rows, waiting }, { maxWaiting });
 }

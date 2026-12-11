@@ -17,13 +17,15 @@ vi.mock('modesl', () => ({ default: { Connection: class {} } }));
 vi.mock('../../db/pool.js', () => ({ query: vi.fn(async () => ({ rows: [] })), pool: {} }));
 vi.mock('../../config/index.js', () => ({ config: {}, default: {} }));
 
-const { parseCcTable, evaluateQueueEligibility } = await import('../../services/eslService.js');
+const { parseCcTable, evaluateQueueEligibility, countWaitingMembers } = await import('../../services/eslService.js');
 const { getNodeType, publicNodeTypes } = await import('../../nodeTypes/registry.js');
 
 // ── node registry: stable branch IDs + display-only labels ──────────────────────
 describe('queue_eligibility node — branch IDs stable, labels display-only', () => {
-  const EXPECTED_IDS = ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR'];
-  it('keeps the 7 persisted branch keys exactly (saved-flow compatibility)', () => {
+  // The 7 original keys stay unchanged (saved flows keep working); QUEUE_FULL was
+  // added for the optional "too many waiting" limit.
+  const EXPECTED_IDS = ['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'QUEUE_FULL', 'CHECK_ERROR'];
+  it('keeps the persisted branch keys exactly (saved-flow compatibility) plus QUEUE_FULL', () => {
     expect(getNodeType('queue_eligibility').branchKeys).toEqual(EXPECTED_IDS);
   });
   it('publicNodeTypes surfaces the same branch keys to the frontend', () => {
@@ -38,6 +40,7 @@ describe('queue_eligibility node — branch IDs stable, labels display-only', ()
       ALL_AGENTS_PAUSED: 'All agents on break',
       NO_AVAILABLE_AGENTS: 'Agents busy / unavailable',
       QUEUE_NOT_FOUND: 'Queue not configured',
+      QUEUE_FULL: 'Queue full (too many waiting)',
       CHECK_ERROR: 'Check failed (route safely)',
     });
   });
@@ -197,8 +200,8 @@ describe('queue-eligibility regression — incident shape & current policy', () 
 
   // (4) Reason-set invariant → guarantees unknown reasons can't appear, so the
   // Lua `br[reason] or _default` contract and saved flows stay compatible.
-  it('only ever emits one of the 7 persisted reason codes across the matrix', () => {
-    const KNOWN = new Set(['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'CHECK_ERROR']);
+  it('only ever emits one of the persisted reason codes across the matrix', () => {
+    const KNOWN = new Set(['ELIGIBLE', 'NO_MEMBERS', 'NO_AGENTS_LOGGED_IN', 'ALL_AGENTS_PAUSED', 'NO_AVAILABLE_AGENTS', 'QUEUE_NOT_FOUND', 'QUEUE_FULL', 'CHECK_ERROR']);
     const cases = [
       evaluateQueueEligibility('missing@y', { queues: Q('other@y'), agents: [], tiers: [] }),
       evaluateQueueEligibility('q@y', { queues, agents: [], tiers: [] }),
@@ -206,6 +209,7 @@ describe('queue-eligibility regression — incident shape & current policy', () 
       evaluateQueueEligibility('q@y', { queues, agents: [ag('a', 'On Break', 'Waiting')], tiers: [tr('q@y', 'a')] }),
       evaluateQueueEligibility('q@y', { queues, agents: [ag('a', 'Available', 'Waiting')], tiers: [tr('q@y', 'a', 'No Answer')] }),
       evaluateQueueEligibility('q@y', { queues, agents: [ag('a', 'Available', 'Waiting')], tiers: [tr('q@y', 'a')] }),
+      evaluateQueueEligibility('q@y', { queues, agents: [ag('a', 'Available', 'Waiting')], tiers: [tr('q@y', 'a')], waiting: 9 }, { maxWaiting: 3 }),
     ];
     for (const r of cases) expect(KNOWN.has(r.reason)).toBe(true);
   });
@@ -264,5 +268,55 @@ describe('queue-eligibility vs transfer destination — independent fields (stat
     expect(elig).toContain('queue');
     expect(xfer).toContain('destination');
     expect(xfer).not.toContain('queue'); // transfer does not inherit the checked queue → they CAN diverge
+  });
+});
+
+// ── Queue full ("too many waiting") — optional admin limit ─────────────────────
+describe('queue full — max_waiting limit', () => {
+  const queues = Q('q@y');
+  const ready = { queues, agents: [ag('a', 'Available', 'Waiting')], tiers: [tr('q@y', 'a')] };
+  const offBreak = { queues, agents: [ag('a', 'On Break', 'Waiting')], tiers: [tr('q@y', 'a')] };
+  const m = (queue, state) => ({ queue, state, uuid: 'u', cid_number: '1' });
+
+  it('countWaitingMembers counts only Waiting/Trying callers of that queue', () => {
+    const rows = [m('q@y', 'Waiting'), m('q@y', 'Trying'), m('q@y', 'Answered'), m('q@y', 'Abandoned'), m('other@y', 'Waiting')];
+    expect(countWaitingMembers('q@y', rows)).toBe(2);
+    expect(countWaitingMembers('q@y', [])).toBe(0);
+    expect(countWaitingMembers('q@y', undefined)).toBe(0);
+  });
+  it('no limit set → unchanged result, no waiting fields', () => {
+    const r = evaluateQueueEligibility('q@y', { ...ready, waiting: 50 });
+    expect(r.reason).toBe('ELIGIBLE');
+    expect(r).not.toHaveProperty('max_waiting');
+  });
+  it('waiting at the limit → QUEUE_FULL even with an agent free (not eligible)', () => {
+    const r = evaluateQueueEligibility('q@y', { ...ready, waiting: 3 }, { maxWaiting: 3 });
+    expect(r).toMatchObject({ reason: 'QUEUE_FULL', eligible: false, waiting: 3, max_waiting: 3, waiting_check: 'ok', available: 1 });
+  });
+  it('waiting below the limit → normal outcome', () => {
+    expect(evaluateQueueEligibility('q@y', { ...ready, waiting: 2 }, { maxWaiting: 3 }).reason).toBe('ELIGIBLE');
+    expect(evaluateQueueEligibility('q@y', { ...offBreak, waiting: 2 }, { maxWaiting: 3 }).reason).toBe('ALL_AGENTS_PAUSED');
+  });
+  it('QUEUE_FULL wins over agent states (all on break and full → full)', () => {
+    expect(evaluateQueueEligibility('q@y', { ...offBreak, waiting: 5 }, { maxWaiting: 3 }).reason).toBe('QUEUE_FULL');
+  });
+  it('structural reasons still come first', () => {
+    expect(evaluateQueueEligibility('nope@y', { ...ready, waiting: 9 }, { maxWaiting: 1 }).reason).toBe('QUEUE_NOT_FOUND');
+    expect(evaluateQueueEligibility('q@y', { queues, agents: [], tiers: [], waiting: 9 }, { maxWaiting: 1 }).reason).toBe('NO_MEMBERS');
+  });
+  it('unreadable waiting count (null) → limit skipped, says so', () => {
+    const r = evaluateQueueEligibility('q@y', { ...ready, waiting: null }, { maxWaiting: 1 });
+    expect(r).toMatchObject({ reason: 'ELIGIBLE', waiting: null, waiting_check: 'unavailable' });
+  });
+  it('0 / invalid limit means off', () => {
+    for (const maxWaiting of [0, -1, 2.5, '3', null]) {
+      expect(evaluateQueueEligibility('q@y', { ...ready, waiting: 99 }, { maxWaiting }).reason).toBe('ELIGIBLE');
+    }
+  });
+  it('node config: max_waiting field exists and the Lua sends it / sets queue_elig_waiting', () => {
+    const n = getNodeType('queue_eligibility');
+    expect(n.configSchema.find(f => f.key === 'max_waiting')).toMatchObject({ fieldType: 'number', min: 0, max: 1000 });
+    expect(n.luaHandler).toContain('req.max_waiting = max_waiting');
+    expect(n.luaHandler).toContain('queue_elig_waiting');
   });
 });

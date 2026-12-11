@@ -364,6 +364,8 @@ const QueueEligibilityNodeSchema = z.object({
   type:            z.literal('queue_eligibility'),
   queue:           z.string().min(1).max(255),
   timeout_seconds: z.number().int().min(1).max(15).optional(),
+  // Optional queue-full limit: callers already waiting ≥ this → QUEUE_FULL. 0 = off.
+  max_waiting:     z.number().int().min(0).max(1000).optional(),
   branches:        z.record(z.string(), nodeId),
 });
 
@@ -393,6 +395,9 @@ const QueueWaitNodeSchema = z.object({
   policy_no_agents_logged_in: z.enum(['wait', 'overflow']).optional(),
   policy_no_members:          z.enum(['error', 'overflow']).optional(),
   policy_queue_not_found:     z.enum(['error', 'overflow']).optional(),
+  // Queue-full limit + policy (absent policy with a limit set = overflow).
+  max_waiting:                z.number().int().min(0).max(1000).optional(),
+  policy_queue_full:          z.enum(['overflow', 'wait']).optional(),
   branches:                  z.record(z.string(), nodeId),
 });
 
