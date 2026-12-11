@@ -393,6 +393,10 @@ export default function IvrBuilder() {
               onSetEntry={graph.setEntry}
               onClose={() => setInspectorOpen(false)}
               nodes={graph.nodes}
+              edges={graph.edges}
+              onConnect={graph.connect}
+              onDisconnect={graph.disconnect}
+              onSelectNode={handleSelect}
             />
           </div>
         )}

@@ -13,6 +13,7 @@ import { bucketNodeErrors } from './inspectorErrors.js';
 import { groupFields, sectionDefaultOpen } from './fieldSections.js';
 import { confirmAction } from '../../../components/ui/ConfirmDialog.jsx';
 import MenuInspector from './menu/MenuInspector.jsx';
+import ExitsTab, { exitRows } from './ExitsTab.jsx';
 import { mapMenuErrors } from './menu/menuModel.js';
 
 // Phase 3: this used to be one hand-built <XyzFields> component per node
@@ -784,12 +785,29 @@ function CopyIdButton({ id }) {
   );
 }
 
+// Settings | Exits tab button (module scope: stable identity across renders).
+function TabBtn({ id, tab, setTab, children }) {
+  return (
+    <button type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)}
+            className={`px-1 py-2 -mb-px text-xs font-medium border-b-2 transition-colors ${tab === id
+              ? 'border-brand text-text-primary' : 'border-transparent text-text-muted hover:text-text-primary'}`}>
+      {children}
+    </button>
+  );
+}
+
 // Field controls the Menu inspector reuses (module scope, so their identities
 // are stable across renders and native <select>s reconcile in place).
 const MENU_CONTROLS = { NodePicker, MediaPickerField, InterpolableTextarea, TextInput, Select };
 
-export default function PropertyPanel({ node, errors, warnings = {}, isEntry, onUpdate, onDelete, onSetEntry, onClose, nodes = {} }) {
+export default function PropertyPanel({
+  node, errors, warnings = {}, isEntry, onUpdate, onDelete, onSetEntry, onClose, nodes = {},
+  edges = [], onConnect, onDisconnect, onSelectNode,
+}) {
   const { byType } = useNodeTypes();
+  // Settings | Exits tabs (Zoom-like). The chosen tab stays as you click
+  // from step to step, so you can walk a flow checking only its exits.
+  const [tab, setTab] = useState('settings');
 
   if (!node) {
     return (
@@ -880,6 +898,25 @@ export default function PropertyPanel({ node, errors, warnings = {}, isEntry, on
         </div>
       </div>
 
+      {/* Settings | Exits */}
+      {(() => {
+        const rows = onConnect ? exitRows(node, cfg, edges) : [];
+        if (!onConnect) return null;
+        const open = rows.filter(r => !r.target).length;
+        return (
+          <div role="tablist" className="px-4 flex gap-4 border-b border-surface-border shrink-0 bg-surface-panel">
+            <TabBtn id="settings" tab={tab} setTab={setTab}>Settings</TabBtn>
+            <TabBtn id="exits" tab={tab} setTab={setTab}>
+              Exits <span className="text-text-muted font-normal">({rows.length})</span>
+              {open > 0 && rows.length > 0 && (
+                <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-amber-500 align-middle"
+                      title={`${open} not connected`} />
+              )}
+            </TabBtn>
+          </div>
+        );
+      })()}
+
       {/* Node-level (graph) errors — field-scoped errors render inline below. */}
       {nodeLevelErrors.length > 0 && (
         <div className="mx-3 mt-3 px-2.5 py-2 rounded-lg bg-red-500/10 border border-red-500/20">
@@ -891,7 +928,10 @@ export default function PropertyPanel({ node, errors, warnings = {}, isEntry, on
 
       {/* Fields — generated from configSchema */}
       <div className="flex-1 overflow-y-auto px-4 py-3">
-        {isMenu ? (
+        {onConnect && tab === 'exits' ? (
+          <ExitsTab node={node} cfg={cfg} nodes={nodes} edges={edges} byType={byType}
+                    onConnect={onConnect} onDisconnect={onDisconnect} onSelectNode={onSelectNode} />
+        ) : isMenu ? (
           // Menu (Gather DTMF): a purpose-built, sectioned inspector over the
           // SAME stored fields. Its "Show all fields" link renders the generic
           // form below, so no setting is ever out of reach.
