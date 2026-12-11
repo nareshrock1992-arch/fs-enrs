@@ -8,8 +8,10 @@ import { getPortKeysForNode, labelFor } from './nodePorts.js';
 import { menuExitLabel } from '../panels/menu/menuModel.js';
 import { nodeDisplayNames } from './nodeIdentity.js';
 import FlowNode, { NODE_WIDTH, NODE_HEIGHT } from './FlowNode.jsx';
-import { PORT_INSET, portCenterY, nodeHeight } from './nodeGeometry.js';
-import FlowEdge, { DraftEdge } from './FlowEdge.jsx';
+import { PORT_INSET, INPUT_Y, portCenterY, nodeHeight } from './nodeGeometry.js';
+import FlowEdge, { DraftEdge, EdgeLabel } from './FlowEdge.jsx';
+import { routeEdges, placeLabels, roundedPath, elbow } from './edgeRouting.js';
+import { nodeStyle, CATEGORY_VISUALS } from './nodeStyle.js';
 import { shouldReportViewport } from './viewportSync.js';
 
 // Human-readable Condition operators for the canvas summary (display only —
@@ -31,28 +33,27 @@ function portPosition(node, portKey, allPorts) {
   return { x, y };
 }
 
-function inputPosition(node, height = NODE_HEIGHT) {
-  return { x: node.x, y: node.y + height / 2 };
+// Lines arrive at the node's title row (left edge), so the target is obvious.
+function inputPosition(node) {
+  return { x: node.x, y: node.y + INPUT_Y };
 }
 
-// ── Edge colours keyed by port ────────────────────────────────────────────────
+// ── Line colours / arrowheads ──────────────────────────────────────────────────
+// Lines are neutral at rest; a traced line takes its source node's accent.
+const ACCENTS = [...new Set(Object.values(CATEGORY_VISUALS).map(v => v.accent))];
+const markerIdFor = (accent) => (accent ? `arrow-${accent.replace('#', '')}` : 'arrow-neutral');
 
-const EDGE_COLORS = {
-  next:     '#4f46e5',
-  goto:     '#a78bfa',
-  '1':      '#22c55e',
-  '2':      '#3b82f6',
-  '3':      '#f59e0b',
-  timeout:  '#f59e0b',
-  invalid:  '#ef4444',
-  true:     '#22c55e',
-  false:    '#ef4444',
-  _default: '#64748b',
-  default:  '#64748b',
-};
-
-function edgeColor(portKey) {
-  return EDGE_COLORS[portKey] || EDGE_COLORS.default;
+// Text width for label pills (12px, weight 500); falls back to an estimate in tests.
+let measureCtx;
+function measureLabel(text) {
+  try {
+    measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
+    if (measureCtx) {
+      measureCtx.font = '500 12px Inter, ui-sans-serif, system-ui, sans-serif';
+      return measureCtx.measureText(String(text)).width;
+    }
+  } catch { /* no canvas (tests) */ }
+  return String(text).length * 6.6;
 }
 
 // ── Alignment guide helpers ───────────────────────────────────────────────────
@@ -247,6 +248,10 @@ export default function FlowCanvas({
 
   // Hovered node → highlight its connected edges, dim the rest (trace the path).
   const [hoveredNodeId, setHoveredNodeId] = useState(null);
+  // Hovered line → highlight it, show its label, highlight its outcome row.
+  const [hoveredEdgeId, setHoveredEdgeId] = useState(null);
+  // Bumped when a node drag ends, so big flows get a full re-route on drop.
+  const [dragEpoch, setDragEpoch] = useState(0);
 
   // Node context menu (right-click)
   const handleContextMenu = useCallback((nodeId, e) => {
@@ -386,6 +391,7 @@ export default function FlowCanvas({
     draggingIdRef.current = null;
     draggingInitRef.current = null;
     setGuides([]);
+    setDragEpoch(n => n + 1);
   }, []);
 
   // ── Attach wheel natively with { passive: false } ─────────────────────────
@@ -437,6 +443,52 @@ export default function FlowCanvas({
   // ── Fit view ──────────────────────────────────────────────────────────────
 
   const nodeList = Object.values(nodes);
+  const hoveredEdge = hoveredEdgeId ? edges.find(e => e.id === hoveredEdgeId) : null;
+
+  // ── Line routing (presentation only — nothing here is saved) ─────────────
+  const accentOf = useCallback((node) => nodeStyle(byType[node?.type] || {}).accent, [byType]);
+  const routeInput = useMemo(() => {
+    const boxes = Object.values(nodes).map(n => ({
+      id: n.id, x: n.x, y: n.y, w: NODE_WIDTH, h: nodeHeight(portKeysFor(n).length),
+    }));
+    const specs = [];
+    for (const edge of edges) {
+      const from = nodes[edge.from], to = nodes[edge.to];
+      if (!from || !to) continue;
+      const keys = portKeysFor(from);
+      specs.push({ id: edge.id, from: portPosition(from, edge.fromPort, keys), to: inputPosition(to), target: edge.to, source: edge.from });
+    }
+    return { boxes, specs };
+  }, [nodes, edges, portKeysFor]);
+
+  // Small flows re-route on every drag frame (a few ms). On a big flow, while a
+  // node is being dragged only its own lines take a quick right-angled path and
+  // the rest keep their routes; everything is re-routed cleanly on drop.
+  const routeCacheRef = useRef({ routes: new Map(), ms: 0 });
+  const routes = useMemo(() => {
+    const dragging = draggingIdRef.current;
+    const cache = routeCacheRef.current;
+    if (dragging && cache.ms > 16) {
+      const quick = new Map();
+      for (const e of routeInput.specs) {
+        const old = cache.routes.get(e.id);
+        const touches = e.source === dragging || e.target === dragging;
+        quick.set(e.id, !touches && old ? old : elbow(e.from, e.to));
+      }
+      return quick;
+    }
+    const t0 = performance.now();
+    const fresh = routeEdges(routeInput.boxes, routeInput.specs);
+    routeCacheRef.current = { routes: fresh, ms: performance.now() - t0 };
+    return fresh;
+  // dragEpoch: force a full re-route when a drag ends
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeInput, dragEpoch]);
+
+  const edgeLabels = useMemo(() => {
+    const items = edges.map(e => ({ id: e.id, label: edgeLabelFor(e) })).filter(x => x.label);
+    return placeLabels(routes, items, routeInput.boxes, { height: 22, measure: measureLabel });
+  }, [routes, edges, edgeLabelFor, routeInput]);
 
   const handleFitView = useCallback(() => {
     if (nodeList.length === 0) { reset(); return; }
@@ -444,12 +496,12 @@ export default function FlowCanvas({
     const ys   = nodeList.map(n => n.y);
     const minX = Math.min(...xs) - 40;
     const minY = Math.min(...ys) - 40;
-    const maxX = Math.max(...xs) + NODE_WIDTH  + 40;
+    const maxX = Math.max(...xs) + NODE_WIDTH  + 60;
     const maxY = Math.max(...nodeList.map(n => n.y + nodeHeight(portKeysFor(n).length))) + 40;
     const el   = canvasRef.current;
     if (!el) return;
     const { width, height } = el.getBoundingClientRect();
-    const scale = Math.min(2, Math.max(0.15, Math.min(width / (maxX - minX), height / (maxY - minY))));
+    const scale = Math.min(1.25, Math.max(0.15, Math.min(width / (maxX - minX), height / (maxY - minY))));
     const x = (width  - (maxX - minX) * scale) / 2 - minX * scale;
     const y = (height - (maxY - minY) * scale) / 2 - minY * scale;
     setTransform({ x, y, scale });
@@ -631,33 +683,60 @@ export default function FlowCanvas({
         {/* SVG layer — edges + alignment guides */}
         <svg style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', overflow: 'visible', pointerEvents: 'none' }}>
           <defs>
-            {Object.entries(EDGE_COLORS).map(([k, c]) => (
-              <marker key={k} id={`arrow-${c.replace('#', '')}`}
-                markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-                <path d="M0,0 L0,6 L8,3 z" fill={c} opacity="0.85" />
+            {[null, ...ACCENTS].map(c => (
+              <marker key={c || 'neutral'} id={markerIdFor(c)} viewBox="0 0 10 10"
+                markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M1,1 L9,5 L1,9" fill="none" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
+                      style={{ stroke: c || 'rgb(var(--canvas-edge))' }} />
               </marker>
             ))}
           </defs>
 
-          {/* Edges */}
-          {edges.map(edge => {
-            if (!nodes[edge.from] || !nodes[edge.to]) return null;
-            const from = getPortPos(edge.from, edge.fromPort);
-            const to   = inputPosition(nodes[edge.to], nodeHeight(portKeysFor(nodes[edge.to]).length));
-            const touchesHovered = hoveredNodeId && (edge.from === hoveredNodeId || edge.to === hoveredNodeId);
+          {/* Edges — right-angled routes; traced ones drawn last (on top) */}
+          {(() => {
+            const byId = new Map(edges.map(e => [e.id, e]));
+            const isActive = (e) => hoveredEdgeId === e.id ||
+              (!!hoveredNodeId && (e.from === hoveredNodeId || e.to === hoveredNodeId));
+            const tracing = !!hoveredNodeId || !!hoveredEdgeId;
+            const drawn = [...routes.keys()].map(id => byId.get(id)).filter(Boolean)
+              .sort((a, b) => Number(isActive(a)) - Number(isActive(b)));
             return (
-              <FlowEdge
-                key={edge.id}
-                fromX={from.x} fromY={from.y}
-                toX={to.x}    toY={to.y}
-                label={edgeLabelFor(edge)}
-                color={edgeColor(edge.fromPort)}
-                highlighted={!!touchesHovered}
-                dimmed={!!hoveredNodeId && !touchesHovered}
-                onDoubleClick={() => onDisconnect(edge.from, edge.fromPort)}
-              />
+              <>
+                {drawn.map(edge => {
+                  const on = isActive(edge);
+                  const accent = accentOf(nodes[edge.from]);
+                  return (
+                    <FlowEdge
+                      key={edge.id}
+                      d={roundedPath(routes.get(edge.id), 8)}
+                      color={accent}
+                      active={on}
+                      dimmed={tracing && !on}
+                      markerId={on ? markerIdFor(accent) : markerIdFor(null)}
+                      onHoverChange={(over) => setHoveredEdgeId(over ? edge.id : null)}
+                      onDoubleClick={() => onDisconnect(edge.from, edge.fromPort)}
+                    />
+                  );
+                })}
+                {drawn.map(edge => {
+                  const box = edgeLabels.get(edge.id);
+                  if (!box) return null;
+                  const on = isActive(edge);
+                  if (box.hoverOnly && hoveredEdgeId !== edge.id) return null;
+                  return (
+                    <EdgeLabel
+                      key={`label-${edge.id}`}
+                      text={edgeLabelFor(edge)}
+                      box={box}
+                      color={accentOf(nodes[edge.from])}
+                      active={on}
+                      dimmed={tracing && !on}
+                    />
+                  );
+                })}
+              </>
             );
-          })}
+          })()}
 
           {/* Draft edge while dragging a port */}
           {draft?.toX !== undefined && (
@@ -699,6 +778,7 @@ export default function FlowCanvas({
             onContextMenu={handleContextMenu}
             onHover={setHoveredNodeId}
             summaryResolvers={summaryResolvers}
+            activePort={hoveredEdge && hoveredEdge.from === node.id ? hoveredEdge.fromPort : null}
             onPortClick={(targetId) => {
               if (draft) {
                 onConnect(draft.fromNode, draft.fromPort, targetId);

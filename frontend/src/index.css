@@ -29,6 +29,9 @@
   --node-surface-hover: 248 250 252;   /* #F8FAFC */
   --node-surface-sel:   239 246 255;   /* #EFF6FF subtle brand tint */
   --node-border:        226 232 240;   /* #E2E8F0 subtle */
+  --node-row-bg:        250 251 253;   /* #FAFBFD outcome row box */
+  --node-row-border:    213 220 229;   /* #D5DCE5 */
+  --canvas-edge:        148 163 184;   /* #94A3B8 connection line at rest */
 }
 
 .dark {
@@ -49,6 +52,9 @@
   --node-surface-hover: 22  32  52;   /* #162034 */
   --node-surface-sel:   23  37  84;   /* #172554 subtle brand tint */
   --node-border:        39  51  71;   /* #273347 */
+  --node-row-bg:        22  31  50;   /* #161F32 */
+  --node-row-border:    51  65  85;   /* #334155 */
+  --canvas-edge:        100 116 139;   /* #64748B */
 }
 
 /* ─── Base ──────────────────────────────────────────────────── */

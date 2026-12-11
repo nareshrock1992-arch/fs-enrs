@@ -1,30 +1,40 @@
 import { PORT_INSET } from './nodeGeometry.js';
 
-// One output row: a branch label + a connection dot whose CENTRE sits exactly
-// PORT_INSET px left of the node's right edge (matching the edge anchor math in
-// FlowCanvas.portPosition). The visible dot stays small; the interactive hit
-// area is much larger so ports are easy to grab.
-//
-// variant "row" (Menu nodes): each exit is a bordered row with its name on the
-// left and the dot inside its right end. Same geometry, so wiring is unchanged.
-export default function ConnectionDot({ portKey, label, color = '#2563EB', connected, onDragStart, variant }) {
-  const row = variant === 'row';
+// One output row: the outcome name in its own bordered box, and a connection
+// dot whose CENTRE sits PORT_INSET px left of the node's right edge (0 = on the
+// edge), matching the edge anchor math in FlowCanvas.portPosition. The visible
+// dot stays small; the interactive hit area is much larger so ports are easy to
+// grab. `active` = a line from this row is hovered (row takes the node colour).
+export default function ConnectionDot({ portKey, label, color = '#2563EB', connected, active, onDragStart }) {
   return (
     <div className="relative h-full select-none">
-      {row && (
-        <span
-          aria-hidden
-          className="absolute rounded-md pointer-events-none"
-          style={{ left: 10, right: 4, top: 3, bottom: 3, border: '1px solid rgb(var(--node-border))' }}
-        />
-      )}
-      {/* Branch label */}
+      {/* Boxed row */}
       <span
-        className={`absolute top-1/2 -translate-y-1/2 text-[11px] truncate leading-tight ${row ? 'text-left' : 'text-right'}`}
+        aria-hidden
+        className="absolute rounded-lg pointer-events-none"
         style={{
-          right: PORT_INSET + 12,
-          left: row ? 18 : 10,
-          color: row && connected ? 'rgb(var(--text-primary))' : 'rgb(var(--text-secondary))',
+          left: 12, right: 12, top: 4, bottom: 4,
+          border: `1px solid ${active ? color : 'rgb(var(--node-row-border))'}`,
+          background: active ? `${color}14` : 'rgb(var(--node-row-bg))',
+          transition: 'border-color 120ms, background 120ms',
+        }}
+      />
+      {/* Short stub from the row box to the dot */}
+      <span
+        aria-hidden
+        className="absolute pointer-events-none"
+        style={{
+          right: PORT_INSET + 6, width: 6, top: '50%',
+          borderTop: `1.5px solid ${connected ? color : 'rgb(var(--node-row-border))'}`,
+        }}
+      />
+      {/* Outcome name */}
+      <span
+        className="absolute top-1/2 -translate-y-1/2 text-[13px] truncate leading-tight text-left"
+        style={{
+          left: 24, right: PORT_INSET + 22,
+          color: active ? color : 'rgb(var(--text-primary))',
+          fontWeight: active ? 600 : 450,
         }}
         title={label}
       >
@@ -34,19 +44,19 @@ export default function ConnectionDot({ portKey, label, color = '#2563EB', conne
       {/* Large invisible hit target (easy to grab) */}
       <div
         onPointerDown={(e) => { e.stopPropagation(); onDragStart?.(portKey); }}
-        title={row ? `Drag to connect: ${label}` : `Drag to connect (${portKey})`}
+        title={`Drag to connect: ${label}`}
         className="absolute top-1/2 cursor-crosshair group"
-        style={{ right: PORT_INSET, transform: 'translate(50%, -50%)', width: 26, height: 26,
+        style={{ right: PORT_INSET, transform: 'translate(50%, -50%)', width: 28, height: 28,
                  display: 'flex', alignItems: 'center', justifyContent: 'center' }}
       >
         {/* Visible dot */}
         <span
           className="rounded-full transition-transform group-hover:scale-125"
           style={{
-            width: 11, height: 11,
-            background: connected ? color : '#FFFFFF',
+            width: 12, height: 12,
+            background: connected ? color : 'rgb(var(--node-surface))',
             border: `2px solid ${color}`,
-            boxShadow: connected ? `0 0 0 3px ${color}22` : 'none',
+            transform: active ? 'scale(1.25)' : undefined,
           }}
         />
       </div>
