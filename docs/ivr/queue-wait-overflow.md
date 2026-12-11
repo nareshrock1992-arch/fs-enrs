@@ -40,6 +40,7 @@ policy choice. For every other reason the administrator chooses the strategy:
 | `NO_AGENTS_LOGGED_IN` | `wait` / `overflow` | `wait` | `wait` |
 | `NO_MEMBERS` (misconfig) | `error` / `overflow` | `error` | `wait` *(legacy preserve)* |
 | `QUEUE_NOT_FOUND` (misconfig) | `error` / `overflow` | `error` | `wait` *(legacy preserve)* |
+| `QUEUE_FULL` (only when **Queue full at** is set) | `overflow` / `wait` | `overflow` | `overflow` *(a limit was set, so it is honoured)* |
 | `CHECK_ERROR` / malformed / timeout / **unknown reason** | fixed → `CHECK_ERROR` | — | — |
 
 - `wait` = keep polling until eligible or the deadline. `overflow` = exit now via `OVERFLOW`. `error` = exit now via `CHECK_ERROR`.
@@ -57,6 +58,26 @@ The runtime fallback depends on how the node was created, not only on the saved 
 
 - **Backward compatibility:** policy fields are optional; an **absent** field makes the Lua default to `wait` (the pre-policy behaviour) for **both** recoverable and structural reasons, so a legacy saved `queue_wait` graph is unchanged. New builder nodes get the safe defaults above (structural → `error`). **No existing graph's behaviour changes.**
 - **Defensive handling of invalid values (M-2):** a published graph can never carry an out-of-enum policy value — `ivrValidator.js` validates each policy field with a `z.enum` and rejects at publish. As a second layer, the Lua `policy_pick()` helper normalises a **present-but-invalid** value (empty string, unknown string, non-string) to the field's **safe default**: recoverable → `wait`, structural → `error`. This guarantees a corrupt or hand-imported structural value can **never silently become an indefinite `wait`**. An **absent** field is still `wait` for both — `policy_pick` distinguishes `nil` (legacy) from present-but-invalid, so an absent structural policy is never upgraded to `error`.
+
+### Queue full ("too many waiting")
+Both **Queue check** (`queue_eligibility`) and **Queue Wait** have an optional
+**Queue full at (callers waiting)** field (`max_waiting`, 0–1000, 0/empty = off).
+When it is set, the backend also reads the global
+`callcenter_config queue list members` (no queue argument, like the other three
+lists) and counts that queue's callers in state `Waiting` or `Trying`. If the count
+is **at or above** the limit the reason is `QUEUE_FULL` — checked after
+`QUEUE_NOT_FOUND` / `NO_MEMBERS` and before agent availability, so a full queue
+is reported even if an agent happens to be free.
+
+- Queue check: routes its own `QUEUE_FULL` branch ("Queue full (too many waiting)")
+  and sets `queue_elig_waiting`. Unwired → `_default`.
+- Queue Wait: applies **When the queue is full** (`policy_queue_full`):
+  `overflow` (default) exits via `OVERFLOW` with `queue_wait_reason=QUEUE_FULL:OVERFLOW`;
+  `wait` keeps holding until a place frees up or the deadline.
+- If the member list cannot be read, the limit is **skipped** (logged as a warning;
+  the API answer has `waiting: null, waiting_check: "unavailable"`) and the other
+  outcomes still decide. It never fails the whole check.
+- mod_callcenter has no queue-size limit of its own, so this is the place to set one.
 
 ## Outcomes (branches)
 - **ELIGIBLE** — an agent can take the call now (`status=Available`, `state∈{Waiting,Idle}`, tier `Ready`). Routes the instant it's detected. **Wire to a Transfer node.**
