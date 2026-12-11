@@ -1,5 +1,5 @@
 import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
-import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2, LayoutGrid } from 'lucide-react';
+import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2, LayoutGrid, Undo2, Redo2, Keyboard } from 'lucide-react';
 import { useZoomPan } from '../../../hooks/useZoomPan.js';
 import { useNodeTypes } from '../../../hooks/useNodeTypes.js';
 import { useConfigOptions } from '../../../hooks/useConfigOptions.js';
@@ -570,12 +570,23 @@ export default function FlowCanvas({
     onArrange(positions);
   }, [onArrange, nodeList.length, nodes, edges, entryNodeId, portKeysFor, summaryLinesFor, heightOf]);
 
-  // Fit the view once the arranged positions have rendered.
+  // After Tidy up, show the flow at a readable zoom (80–100%), starting from
+  // the top-left under the toolbar, instead of shrinking it to fit.
   useEffect(() => {
     if (!pendingFitRef.current) return;
     pendingFitRef.current = false;
-    handleFitView();
-  }, [nodes, handleFitView]);
+    const el = canvasRef.current;
+    const list = Object.values(nodes);
+    if (!el || list.length === 0) return;
+    const { width, height } = el.getBoundingClientRect();
+    const minX = Math.min(...list.map(n => n.x)), minY = Math.min(...list.map(n => n.y));
+    const maxX = Math.max(...list.map(n => n.x + NODE_WIDTH));
+    const maxY = Math.max(...list.map(n => n.y + heightOf(n)));
+    const fit = Math.min((width - 64) / (maxX - minX), (height - 120) / (maxY - minY));
+    const scale = Math.min(1, Math.max(0.8, fit));
+    const x = fit >= 0.8 ? (width - (maxX - minX) * scale) / 2 - minX * scale : 32 - minX * scale;
+    setTransform({ x, y: 76 - minY * scale, scale });
+  }, [nodes, heightOf, setTransform]);
 
   // ── Zoom buttons ──────────────────────────────────────────────────────────
 
@@ -739,7 +750,7 @@ export default function FlowCanvas({
 
       {/* Snap-to-grid indicator */}
       {snapGrid && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
           <span className="text-[9px] bg-indigo-900/80 border border-indigo-700 text-indigo-300
                            rounded-full px-2.5 py-1 font-mono">
             Snap G
@@ -792,7 +803,10 @@ export default function FlowCanvas({
                   const box = edgeLabels.get(edge.id);
                   if (!box) return null;
                   const on = isActive(edge);
-                  if (box.hoverOnly && hoveredEdgeId !== edge.id) return null;
+                  // The outcome row on the card already names the line, so a
+                  // label only shows while you point at the line (Zoom-like:
+                  // no pills cluttering the canvas).
+                  if (hoveredEdgeId !== edge.id) return null;
                   return (
                     <EdgeLabel
                       key={`label-${edge.id}`}
@@ -842,6 +856,7 @@ export default function FlowCanvas({
             onSelect={onSelect}
             onMove={handleMoveNode}
             onDelete={onDeleteNode}
+            onDuplicate={onDuplicateNode ? (id) => { const src = nodes[id]; if (src) onDuplicateNode(src, src.x + 24, src.y + 24); } : undefined}
             onPortDragStart={handlePortDragStart}
             onDragStart={handleNodeDragStart}
             onDragEnd={handleNodeDragEnd}
@@ -870,47 +885,33 @@ export default function FlowCanvas({
         )}
       </div>
 
-      {/* Zoom controls */}
-      <div className="absolute bottom-4 left-4 flex flex-col gap-1 z-10" style={{ pointerEvents: 'all' }}>
-        <button
-          className="btn-ghost p-2 bg-surface-panel border border-surface-border rounded-lg shadow"
-          title="Zoom in (Ctrl++)"
-          onClick={handleZoomIn}
-        >
-          <ZoomIn size={13} />
+      {/* Canvas toolbar — top centre: undo/redo · zoom · fit · tidy up · snap · keys */}
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-0.5 px-1 py-1
+                      bg-surface-panel border border-surface-border rounded-lg shadow-sm"
+           style={{ pointerEvents: 'all' }}
+           onPointerDown={e => e.stopPropagation()}
+           onDoubleClick={e => e.stopPropagation()}>
+        <ToolButton title="Undo (Ctrl+Z)" onClick={() => onUndo?.()}><Undo2 size={14} /></ToolButton>
+        <ToolButton title="Redo (Ctrl+Y)" onClick={() => onRedo?.()}><Redo2 size={14} /></ToolButton>
+        <span className="w-px h-4 bg-surface-border mx-1" />
+        <ToolButton title="Zoom out" onClick={handleZoomOut}><ZoomOut size={14} /></ToolButton>
+        <button className="text-[11px] tabular-nums w-11 text-center text-text-secondary hover:text-text-primary"
+                title="Back to 100%"
+                onClick={() => { const el = canvasRef.current; if (!el) return; const { width, height } = el.getBoundingClientRect(); zoomTo(1, width / 2, height / 2); }}>
+          {Math.round(transform.scale * 100)}%
         </button>
-        <button
-          className="btn-ghost p-2 bg-surface-panel border border-surface-border rounded-lg shadow"
-          title="Zoom out (Ctrl+-)"
-          onClick={handleZoomOut}
-        >
-          <ZoomOut size={13} />
-        </button>
-        <button
-          className="btn-ghost p-2 bg-surface-panel border border-surface-border rounded-lg shadow"
-          title="Fit view (F)"
-          onClick={handleFitView}
-        >
-          <Maximize2 size={13} />
-        </button>
+        <ToolButton title="Zoom in" onClick={handleZoomIn}><ZoomIn size={14} /></ToolButton>
+        <span className="w-px h-4 bg-surface-border mx-1" />
+        <ToolButton title="Fit the whole flow on screen (F)" onClick={handleFitView}><Maximize2 size={14} /></ToolButton>
         {onArrange && (
-          <button
-            className="btn-ghost p-2 bg-surface-panel border border-surface-border rounded-lg shadow"
-            title="Tidy up: line the steps up left to right, close together (Ctrl+Z undoes)"
-            aria-label="Tidy up layout"
-            onClick={handleArrange}
-            disabled={nodeList.length === 0}
-          >
-            <LayoutGrid size={13} />
-          </button>
+          <ToolButton title="Tidy up: line the steps up left to right, close together (Ctrl+Z undoes)"
+                      label="Tidy up layout" onClick={handleArrange} disabled={nodeList.length === 0}>
+            <LayoutGrid size={14} />
+          </ToolButton>
         )}
-        <button
-          className={`btn-ghost p-2 border rounded-lg shadow ${snapGrid ? 'bg-indigo-900 border-indigo-600 text-indigo-300' : 'bg-surface-panel border-surface-border'}`}
-          title="Snap to grid (G)"
-          onClick={() => setSnapGrid(prev => !prev)}
-        >
-          <Grid size={13} />
-        </button>
+        <ToolButton title="Snap to grid (G)" active={snapGrid} onClick={() => setSnapGrid(prev => !prev)}><Grid size={14} /></ToolButton>
+        <ToolButton title={'Shortcuts: Del delete · Ctrl+Z/Y undo/redo · Ctrl+C/V/D copy/paste/duplicate · Arrows nudge · G snap · F fit · Right-click a step: menu · Double-click a line: disconnect · Drag empty canvas: pan · Ctrl+scroll: zoom'}
+                    onClick={() => {}}><Keyboard size={14} /></ToolButton>
       </div>
 
       {/* Status badge */}
@@ -918,13 +919,6 @@ export default function FlowCanvas({
                       bg-surface-panel border border-surface-border rounded-lg px-2.5 py-1.5 z-10">
         {nodeList.length} node{nodeList.length !== 1 ? 's' : ''} · {edges.length} edge{edges.length !== 1 ? 's' : ''} · {Math.round(transform.scale * 100)}%
       </div>
-
-      {/* Keyboard hint (hidden on a narrow canvas, where it covered the flow) */}
-      {canvasSize.w >= 1000 && <div className="absolute top-3 right-4 text-[9px] text-text-muted
-                      bg-surface-panel/80 border border-surface-border rounded-lg px-2.5 py-1.5 z-10
-                      pointer-events-none opacity-50 leading-relaxed">
-        <span>Del · Ctrl+Z/Y · Ctrl+C/V/D · Arrows · G snap · F fit · Tidy-up button: compact layout · Right-click node: menu · Dbl-click edge: disconnect</span>
-      </div>}
 
       {/* ── Right-click context menu ────────────────────────────────────────── */}
       {contextMenu && (
@@ -1007,5 +1001,21 @@ export default function FlowCanvas({
         </>
       )}
     </div>
+  );
+}
+
+function ToolButton({ title, label, onClick, disabled, active, children }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={label || title}
+      onClick={onClick}
+      disabled={disabled}
+      className={`w-7 h-7 flex items-center justify-center rounded-md transition-colors disabled:opacity-40
+                  ${active ? 'bg-primary/15 text-primary' : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'}`}
+    >
+      {children}
+    </button>
   );
 }

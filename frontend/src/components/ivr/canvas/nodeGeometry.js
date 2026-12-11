@@ -3,7 +3,7 @@
 // stay attached to the exact centre of each rendered port dot.
 //
 // Layout (px, node-local, top-left origin):
-//   [ HEADER_H ........... icon + title ]
+//   [ HEADER_H ........... type line (icon + type) over the step's name ]
 //   [ summary ............ 0, 1 or 2 lines — only as tall as its text ]
 //   [ PORT_ROW_H ......... one output row per port (dot centred) ]
 //   ...
@@ -13,13 +13,15 @@
 // empty summary no longer reserves blank space, so flows fit more on screen
 // at 100% zoom while titles (14px) and outcome names (12.5px) stay readable.
 export const NODE_WIDTH     = 220;
-export const HEADER_H       = 42;
+export const TYPE_ROW_H     = 20;   // small grey "type" line at the top of the card
+export const TITLE_ROW_H    = 30;   // the step's name (lines arrive here)
+export const HEADER_H       = TYPE_ROW_H + TITLE_ROW_H;
 export const SUMMARY_LINE_H = 18;
 export const SUMMARY_PAD    = 8;    // top + bottom padding when there is a summary
 export const PORT_ROW_H     = 30;
 export const BOTTOM_PAD     = 6;
 export const PORT_INSET     = 0;    // dot centre sits on the node's right edge
-export const INPUT_Y        = HEADER_H / 2; // lines arrive at the title row (node-local y)
+export const INPUT_Y        = TYPE_ROW_H + TITLE_ROW_H / 2; // lines arrive at the name row (node-local y)
 
 // Height of the summary block for a given number of summary lines (0–2).
 export function summaryHeight(lines = 0) {

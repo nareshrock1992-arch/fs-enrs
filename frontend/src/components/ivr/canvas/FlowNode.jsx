@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Trash2, CheckCircle2, AlertTriangle, XCircle } from 'lucide-react';
+import { Trash2, Copy, AlertTriangle, XCircle } from 'lucide-react';
 import { useDrag } from '../../../hooks/useDrag.js';
 import { useNodeTypes } from '../../../hooks/useNodeTypes.js';
 import { getPortsForNode } from './nodePorts.js';
@@ -8,7 +8,7 @@ import { nodeHeaderParts } from './nodeIdentity.js';
 import { menuExitLabel } from '../panels/menu/menuModel.js';
 import { nodeStyle, NODE_TEXT } from './nodeStyle.js';
 import {
-  NODE_WIDTH, HEADER_H, PORT_ROW_H, portTop, summaryHeight, nodeHeight,
+  NODE_WIDTH, TYPE_ROW_H, TITLE_ROW_H, PORT_ROW_H, portTop, summaryHeight, nodeHeight,
 } from './nodeGeometry.js';
 import ConnectionDot from './ConnectionDot.jsx';
 
@@ -20,7 +20,7 @@ const FALLBACK_CFG = { label: 'Unknown', type: '', category: '', ports: [] };
 
 export default function FlowNode({
   node, isSelected, isEntry, hasErrors, hasWarnings, errorCount = 0, warningCount = 0, edges, scale,
-  onSelect, onMove, onDelete, onPortDragStart, onPortClick,
+  onSelect, onMove, onDelete, onDuplicate, onPortDragStart, onPortClick,
   onDragStart, onDragEnd, onContextMenu, onHover, summaryResolvers, activePort,
 }) {
   const { byType } = useNodeTypes();
@@ -64,27 +64,21 @@ export default function FlowNode({
   const height = nodeHeight(ports.length, summaryLines);
   const firstPortTop = portTop(summaryLines);
 
-  // Category-tinted surface — subtle at rest, stronger on hover, stronger still
-  // when selected (selection PRESERVES the category identity, per spec).
+  // Flat, quiet cards (Zoom-like): neutral surface, the step's colour only on
+  // its icon, a blue outline when selected. Errors/warnings still override.
+  const BRAND = 'rgb(var(--brand))';
   const surface = isSelected ? v.surfaceSel : hovered ? v.surfaceHover : v.surface;
-  // Border: error/warning are semantic overrides; otherwise category border,
-  // strengthened to the accent when selected/entry.
   const borderColor = hasErrors ? '#DC2626'
     : hasWarnings ? '#D97706'
-    : (isSelected || isEntry) ? v.borderSel
+    : isSelected ? BRAND
     : v.border;
-  const ring = hasErrors
-    ? '0 0 0 1px #DC2626'
-    : isSelected
-    ? `0 0 0 1px ${v.borderSel}`
-    : null;
-  // Restrained, enterprise shadows (slate, not pure black) so cards read as
-  // flat surfaces on the light canvas; kept subtle in dark mode too.
+  const ring = hasErrors ? '0 0 0 1px #DC2626' : isSelected ? `0 0 0 1px ${BRAND}` : null;
   const shadow = isDragging
     ? '0 10px 24px rgb(15 23 42 / 0.18)'
     : isSelected
     ? '0 2px 8px rgb(15 23 42 / 0.12)'
     : '0 1px 2px rgb(15 23 42 / 0.06)';
+  const typeText = typeLabel || cfg.label || node.type;
 
   return (
     <div
@@ -95,9 +89,9 @@ export default function FlowNode({
         willChange: isDragging ? 'transform' : undefined,
         transition: isDragging ? 'none' : 'box-shadow 140ms',
       }}
-      // A click anywhere on the card (title, summary, outcome rows) opens its
-      // settings. Before, only the summary strip did, so clicking the title
-      // or a row looked like it "did nothing" and needed a second click.
+      // A click anywhere on the card (type line, name, summary, outcome rows)
+      // opens its settings. Before, only the summary strip did, so clicking
+      // the name or a row looked like it "did nothing" and needed a 2nd click.
       onClick={e => { e.stopPropagation(); onSelect(node.id); }}
       onPointerUp={e => { e.stopPropagation(); onPortClick?.(node.id); }}
       onPointerEnter={() => { setHovered(true); onHover?.(node.id); }}
@@ -107,7 +101,7 @@ export default function FlowNode({
       {isEntry && (
         <div
           title="This node executes first when a call arrives"
-          style={{ position: 'absolute', top: -20, left: 0, background: 'rgb(var(--brand))' }}
+          style={{ position: 'absolute', top: -20, left: 0, background: BRAND }}
           className="flex items-center gap-1 px-1.5 py-0.5 rounded-md text-white text-[10px]
                      font-semibold uppercase tracking-wide select-none whitespace-nowrap pointer-events-none"
         >
@@ -115,8 +109,33 @@ export default function FlowNode({
         </div>
       )}
 
+      {/* Floating actions on the selected card (outside it, top right) */}
+      {isSelected && !isDragging && (
+        <div className="absolute flex gap-1" style={{ top: -32, right: 0 }}
+             onPointerDown={e => e.stopPropagation()}>
+          {onDuplicate && (
+            <button
+              className="w-7 h-7 flex items-center justify-center rounded-full bg-surface-panel border border-surface-border
+                         shadow-sm text-text-secondary hover:text-text-primary hover:border-primary/50"
+              title="Duplicate (Ctrl+D)" aria-label="Duplicate node"
+              onClick={e => { e.stopPropagation(); onDuplicate(node.id); }}
+            >
+              <Copy size={13} />
+            </button>
+          )}
+          <button
+            className="w-7 h-7 flex items-center justify-center rounded-full bg-surface-panel border border-surface-border
+                       shadow-sm text-red-500 hover:border-red-400"
+            title="Delete (Del)" aria-label="Delete node"
+            onClick={e => { e.stopPropagation(); onDelete(node.id); }}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      )}
+
       <div
-        className="h-full rounded-[10px]"
+        className="h-full rounded-lg overflow-hidden"
         style={{
           background: surface,
           border: `1px solid ${borderColor}`,
@@ -125,67 +144,42 @@ export default function FlowNode({
           transition: isDragging ? 'none' : 'background 140ms, border-color 140ms, box-shadow 140ms',
         }}
       >
-        {/* Category accent bar */}
-        <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, background: accent, borderRadius: '10px 0 0 10px' }} />
-
-        {/* Header — drag handle */}
-        <div
-          onPointerDown={headerPointerDown}
-          style={{ height: HEADER_H, cursor: isDragging ? 'grabbing' : 'grab', borderBottom: (summaryLines > 0 || ports.length > 0) ? '1px solid rgb(var(--node-border))' : 'none' }}
-          className="pl-3.5 pr-2.5 flex items-center gap-2"
-        >
-          <span className="flex items-center justify-center w-7 h-7 rounded-md shrink-0"
-                style={{ background: `${accent}1f`, color: accent }}>
-            <Icon size={15} strokeWidth={2} />
-          </span>
-          {/* Title (prominent) over an optional type eyebrow (secondary) */}
-          <span className="flex flex-col min-w-0 flex-1 justify-center" style={{ lineHeight: 1.2 }}>
-            <span className="text-[14px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
+        {/* Header — drag handle: grey type line over the step's name */}
+        <div onPointerDown={headerPointerDown} style={{ cursor: isDragging ? 'grabbing' : 'grab' }}>
+          <div style={{ height: TYPE_ROW_H, background: 'rgb(var(--node-row-bg))' }}
+               className="pl-2.5 pr-2 flex items-center gap-1.5 select-none">
+            <Icon size={12} strokeWidth={2.2} style={{ color: accent }} className="shrink-0" />
+            <span className="text-[11px] truncate flex-1" style={{ color: NODE_TEXT.muted }}>{typeText}</span>
+            {errorCount > 0 ? (
+              <span className="shrink-0 flex items-center gap-0.5 text-[11px] font-bold" style={{ color: '#DC2626' }}
+                    title={`${errorCount} error${errorCount !== 1 ? 's' : ''} — open to fix`}>
+                <XCircle size={12} />{errorCount}
+              </span>
+            ) : warningCount > 0 ? (
+              <span className="shrink-0 flex items-center gap-0.5 text-[11px] font-bold" style={{ color: '#D97706' }}
+                    title={`${warningCount} warning${warningCount !== 1 ? 's' : ''}`}>
+                <AlertTriangle size={12} />{warningCount}
+              </span>
+            ) : null}
+          </div>
+          <div style={{ height: TITLE_ROW_H }} className="pl-2.5 pr-2 flex items-center gap-2 select-none">
+            {/* Input circle: lines arrive here */}
+            <span className="shrink-0 rounded-full" aria-hidden
+                  style={{ width: 9, height: 9, border: '1.5px solid rgb(var(--text-muted))', background: 'rgb(var(--node-surface))' }} />
+            <span className="text-[13.5px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
               {cardTitle}
             </span>
-            {typeLabel && (
-              <span className="text-[10px] font-semibold uppercase tracking-wide truncate"
-                    style={{ color: NODE_TEXT.muted }}>
-                {typeLabel}
-              </span>
-            )}
-          </span>
-          {/* Status badge: error count > warning count > valid. Non-color-only
-              (icon + count) so it reads for color-blind users. */}
-          {errorCount > 0 ? (
-            <span className="shrink-0 flex items-center gap-0.5 text-[12px] font-bold" style={{ color: '#DC2626' }}
-                  title={`${errorCount} error${errorCount !== 1 ? 's' : ''} — open to fix`}>
-              <XCircle size={15} />{errorCount}
-            </span>
-          ) : warningCount > 0 ? (
-            <span className="shrink-0 flex items-center gap-0.5 text-[12px] font-bold" style={{ color: '#D97706' }}
-                  title={`${warningCount} warning${warningCount !== 1 ? 's' : ''}`}>
-              <AlertTriangle size={15} />{warningCount}
-            </span>
-          ) : (
-            <CheckCircle2 size={16} className="shrink-0" style={{ color: '#059669', opacity: 0.75 }} title="Valid" />
-          )}
-          {isSelected && (
-            <button
-              className="shrink-0 transition-colors hover:opacity-80"
-              style={{ color: NODE_TEXT.muted }}
-              aria-label="Delete node"
-              onPointerDown={e => e.stopPropagation()}
-              onClick={e => { e.stopPropagation(); onDelete(node.id); }}
-            >
-              <Trash2 size={15} />
-            </button>
-          )}
+          </div>
         </div>
 
         {/* Summary — only as tall as its text (no blank strip when empty) */}
         {summaryLines > 0 && (
           <div
             style={{ height: summaryHeight(summaryLines), lineHeight: '18px' }}
-            className="pl-4 pr-3 pt-1 cursor-pointer overflow-hidden"
+            className="pl-2.5 pr-3 cursor-pointer overflow-hidden"
             title={[primary, secondary, detail].filter(Boolean).join(' — ')}
           >
-            {primary && <span className="truncate block text-[12.5px] font-medium" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
+            {primary && <span className="truncate block text-[12px]" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
             {secondary && <span className="truncate block text-[12px]" style={{ color: NODE_TEXT.muted }}>{secondary}</span>}
           </div>
         )}
