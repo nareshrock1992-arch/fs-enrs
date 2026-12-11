@@ -295,6 +295,20 @@ function baseReducer(state, action) {
       };
     }
 
+    case 'MOVE_NODES': {
+      // Tidy up: many positions at once. Layout only, like MOVE_NODE.
+      let changed = false;
+      const next = { ...state.nodes };
+      for (const [id, p] of Object.entries(action.positions || {})) {
+        const node = next[id];
+        if (!node || (node.x === p.x && node.y === p.y)) continue;
+        next[id] = { ...node, x: p.x, y: p.y };
+        changed = true;
+      }
+      if (!changed) return state;
+      return { ...state, nodes: next, layoutDirty: true, layoutRev: (state.layoutRev || 0) + 1 };
+    }
+
     case 'DELETE_NODE': {
       const { [action.id]: _removed, ...remaining } = state.nodes;
       const cleaned = {};
@@ -490,6 +504,12 @@ export function useIvrGraph(flowUuid) {
     dispatch({ type: 'MOVE_NODE', id, x, y });
   }, []);
 
+  // Tidy up moves every node at once, so it IS undoable (one step).
+  const arrangeNodes = useCallback((positions) => {
+    pushUndoRef.current();
+    dispatch({ type: 'MOVE_NODES', positions });
+  }, []);
+
   const deleteNode = useCallback((id) => {
     pushUndoRef.current();
     dispatch({ type: 'DELETE_NODE', id });
@@ -566,7 +586,7 @@ export function useIvrGraph(flowUuid) {
     ...state,
     edges,
     dispatch,
-    addNode, duplicateNode, updateNode, moveNode, deleteNode,
+    addNode, duplicateNode, updateNode, moveNode, arrangeNodes, deleteNode,
     connect, disconnect,
     setSelected, setEntry, updateMeta, moveViewport,
     validate, saveNow, reloadDraft, restoreVersion, markDraftConflict,

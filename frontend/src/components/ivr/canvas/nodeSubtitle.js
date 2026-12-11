@@ -74,3 +74,10 @@ export function nodeSubtitleLines(node, cfg, resolvers = {}) {
     secondary: desc || null,
   };
 }
+
+// How many summary lines a card shows (0–2). FlowNode and FlowCanvas both use
+// this so the port rows and the line anchors always agree.
+export function summaryLineCount(node, cfg, resolvers = {}) {
+  const { primary, secondary } = nodeSubtitleLines(node, cfg, resolvers);
+  return (primary ? 1 : 0) + (secondary ? 1 : 0);
+}

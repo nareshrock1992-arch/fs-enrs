@@ -8,7 +8,7 @@ import { nodeHeaderParts } from './nodeIdentity.js';
 import { menuExitLabel } from '../panels/menu/menuModel.js';
 import { nodeStyle, NODE_TEXT } from './nodeStyle.js';
 import {
-  NODE_WIDTH, HEADER_H, SUMMARY_H, PORT_ROW_H, PORT_TOP, nodeHeight,
+  NODE_WIDTH, HEADER_H, PORT_ROW_H, portTop, summaryHeight, nodeHeight,
 } from './nodeGeometry.js';
 import ConnectionDot from './ConnectionDot.jsx';
 
@@ -40,7 +40,12 @@ export default function FlowNode({
 
   const { onPointerDown: headerPointerDown } = useDrag({
     threshold: 5,
-    onStart: (e) => { startPos.current = { x: node.x, y: node.y }; setIsDragging(true); onDragStart?.(node.id, e); },
+    onStart: (e) => {
+      startPos.current = { x: node.x, y: node.y };
+      setIsDragging(true);
+      onSelect(node.id);            // dragging a card also selects it (as in Zoom)
+      onDragStart?.(node.id, e);
+    },
     onMove:  (dx, dy) => onMove(node.id, startPos.current.x + dx / scale, startPos.current.y + dy / scale),
     onEnd:   (dx, dy, e, moved) => {
       setIsDragging(false);
@@ -55,7 +60,9 @@ export default function FlowNode({
   // only when it adds information (a real configured name/summary is present).
   // Preserves Phase-1 identity exactly (title === previous cardTitle).
   const { title: cardTitle, typeLabel } = nodeHeaderParts(node, cfg, summaryResolvers);
-  const height = nodeHeight(ports.length);
+  const summaryLines = (primary ? 1 : 0) + (secondary ? 1 : 0);
+  const height = nodeHeight(ports.length, summaryLines);
+  const firstPortTop = portTop(summaryLines);
 
   // Category-tinted surface — subtle at rest, stronger on hover, stronger still
   // when selected (selection PRESERVES the category identity, per spec).
@@ -88,7 +95,10 @@ export default function FlowNode({
         willChange: isDragging ? 'transform' : undefined,
         transition: isDragging ? 'none' : 'box-shadow 140ms',
       }}
-      onClick={e => e.stopPropagation()}
+      // A click anywhere on the card (title, summary, outcome rows) opens its
+      // settings. Before, only the summary strip did, so clicking the title
+      // or a row looked like it "did nothing" and needed a second click.
+      onClick={e => { e.stopPropagation(); onSelect(node.id); }}
       onPointerUp={e => { e.stopPropagation(); onPortClick?.(node.id); }}
       onPointerEnter={() => { setHovered(true); onHover?.(node.id); }}
       onPointerLeave={() => { setHovered(false); onHover?.(null); }}
@@ -121,20 +131,20 @@ export default function FlowNode({
         {/* Header — drag handle */}
         <div
           onPointerDown={headerPointerDown}
-          style={{ height: HEADER_H, cursor: isDragging ? 'grabbing' : 'grab', borderBottom: '1px solid rgb(var(--node-border))' }}
-          className="pl-4 pr-3 flex items-center gap-2.5"
+          style={{ height: HEADER_H, cursor: isDragging ? 'grabbing' : 'grab', borderBottom: (summaryLines > 0 || ports.length > 0) ? '1px solid rgb(var(--node-border))' : 'none' }}
+          className="pl-3.5 pr-2.5 flex items-center gap-2"
         >
-          <span className="flex items-center justify-center w-8 h-8 rounded-lg shrink-0"
+          <span className="flex items-center justify-center w-7 h-7 rounded-md shrink-0"
                 style={{ background: `${accent}1f`, color: accent }}>
-            <Icon size={17} strokeWidth={2} />
+            <Icon size={15} strokeWidth={2} />
           </span>
           {/* Title (prominent) over an optional type eyebrow (secondary) */}
           <span className="flex flex-col min-w-0 flex-1 justify-center" style={{ lineHeight: 1.2 }}>
-            <span className="text-[15px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
+            <span className="text-[14px] font-semibold truncate" style={{ color: NODE_TEXT.title }} title={cardTitle}>
               {cardTitle}
             </span>
             {typeLabel && (
-              <span className="text-[11px] font-semibold uppercase tracking-wide truncate mt-0.5"
+              <span className="text-[10px] font-semibold uppercase tracking-wide truncate"
                     style={{ color: NODE_TEXT.muted }}>
                 {typeLabel}
               </span>
@@ -168,21 +178,22 @@ export default function FlowNode({
           )}
         </div>
 
-        {/* Summary (reserved area) — click opens inspector */}
-        <div
-          style={{ height: SUMMARY_H }}
-          className="px-4 pt-2 cursor-pointer overflow-hidden"
-          onClick={e => { e.stopPropagation(); onSelect(node.id); }}
-          title={[primary, secondary, detail].filter(Boolean).join(' — ')}
-        >
-          {primary && <span className="truncate block text-[13px] font-medium leading-snug" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
-          {secondary && <span className="truncate block text-[12px] leading-snug" style={{ color: NODE_TEXT.muted }}>{secondary}</span>}
-        </div>
+        {/* Summary — only as tall as its text (no blank strip when empty) */}
+        {summaryLines > 0 && (
+          <div
+            style={{ height: summaryHeight(summaryLines), lineHeight: '18px' }}
+            className="pl-4 pr-3 pt-1 cursor-pointer overflow-hidden"
+            title={[primary, secondary, detail].filter(Boolean).join(' — ')}
+          >
+            {primary && <span className="truncate block text-[12.5px] font-medium" style={{ color: NODE_TEXT.summary }}>{primary}</span>}
+            {secondary && <span className="truncate block text-[12px]" style={{ color: NODE_TEXT.muted }}>{secondary}</span>}
+          </div>
+        )}
 
         {/* Output ports — absolutely positioned to match FlowCanvas anchor math */}
         {ports.map((p, i) => (
           <div key={p.key}
-               style={{ position: 'absolute', left: 0, right: 0, top: PORT_TOP + i * PORT_ROW_H, height: PORT_ROW_H }}>
+               style={{ position: 'absolute', left: 0, right: 0, top: firstPortTop + i * PORT_ROW_H, height: PORT_ROW_H }}>
             <ConnectionDot
               portKey={p.key}
               label={p.label}

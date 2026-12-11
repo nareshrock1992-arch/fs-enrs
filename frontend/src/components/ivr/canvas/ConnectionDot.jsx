@@ -11,9 +11,9 @@ export default function ConnectionDot({ portKey, label, color = '#2563EB', conne
       {/* Boxed row */}
       <span
         aria-hidden
-        className="absolute rounded-lg pointer-events-none"
+        className="absolute rounded-md pointer-events-none"
         style={{
-          left: 12, right: 12, top: 4, bottom: 4,
+          left: 10, right: 10, top: 3, bottom: 3,
           border: `1px solid ${active ? color : 'rgb(var(--node-row-border))'}`,
           background: active ? `${color}14` : 'rgb(var(--node-row-bg))',
           transition: 'border-color 120ms, background 120ms',
@@ -30,9 +30,9 @@ export default function ConnectionDot({ portKey, label, color = '#2563EB', conne
       />
       {/* Outcome name */}
       <span
-        className="absolute top-1/2 -translate-y-1/2 text-[13px] truncate leading-tight text-left"
+        className="absolute top-1/2 -translate-y-1/2 text-[12.5px] truncate leading-tight text-left"
         style={{
-          left: 24, right: PORT_INSET + 22,
+          left: 20, right: PORT_INSET + 20,
           color: active ? color : 'rgb(var(--text-primary))',
           fontWeight: active ? 600 : 450,
         }}
@@ -53,7 +53,7 @@ export default function ConnectionDot({ portKey, label, color = '#2563EB', conne
         <span
           className="rounded-full transition-transform group-hover:scale-125"
           style={{
-            width: 12, height: 12,
+            width: 11, height: 11,
             background: connected ? color : 'rgb(var(--node-surface))',
             border: `2px solid ${color}`,
             transform: active ? 'scale(1.25)' : undefined,

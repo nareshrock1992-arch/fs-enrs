@@ -1,5 +1,5 @@
 import { useRef, useState, useCallback, useEffect, useMemo } from 'react';
-import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2 } from 'lucide-react';
+import { ZoomIn, ZoomOut, Maximize2, Grid, Copy, Star, Trash2, LayoutGrid } from 'lucide-react';
 import { useZoomPan } from '../../../hooks/useZoomPan.js';
 import { useNodeTypes } from '../../../hooks/useNodeTypes.js';
 import { useConfigOptions } from '../../../hooks/useConfigOptions.js';
@@ -12,6 +12,8 @@ import { PORT_INSET, INPUT_Y, portCenterY, nodeHeight } from './nodeGeometry.js'
 import FlowEdge, { DraftEdge, EdgeLabel } from './FlowEdge.jsx';
 import { routeEdges, placeLabels, roundedPath, elbow } from './edgeRouting.js';
 import { nodeStyle, CATEGORY_VISUALS } from './nodeStyle.js';
+import { summaryLineCount } from './nodeSubtitle.js';
+import { autoLayout } from './autoLayout.js';
 import { shouldReportViewport } from './viewportSync.js';
 
 // Human-readable Condition operators for the canvas summary (display only —
@@ -26,10 +28,10 @@ const OPERATOR_LABELS = {
 
 // ── Port position relative to node top-left (canvas coords) ──────────────────
 
-function portPosition(node, portKey, allPorts) {
+function portPosition(node, portKey, allPorts, summaryLines) {
   // Anchor to the exact rendered dot centre (see nodeGeometry + ConnectionDot).
   const x = node.x + NODE_WIDTH - PORT_INSET;
-  const y = node.y + portCenterY(allPorts.indexOf(portKey));
+  const y = node.y + portCenterY(allPorts.indexOf(portKey), summaryLines);
   return { x, y };
 }
 
@@ -150,6 +152,7 @@ export default function FlowCanvas({
   onSetEntry,
   onUndo,
   onRedo,
+  onArrange,
   savedViewport,
   onViewportChange,
 }) {
@@ -185,6 +188,17 @@ export default function FlowCanvas({
       schedule: id => scheduleName(scheduleOptions, id),
     };
   }, [ensOptions, ersOptions, displayNames, scheduleOptions]);
+
+  // Summary lines per card (0–2): the card is only as tall as its text, so the
+  // line anchors must use the same count FlowNode renders with.
+  const summaryLinesFor = useCallback(
+    (node) => summaryLineCount(node, byType[node.type], summaryResolvers),
+    [byType, summaryResolvers]
+  );
+  const heightOf = useCallback(
+    (node) => nodeHeight(portKeysFor(node).length, summaryLinesFor(node)),
+    [portKeysFor, summaryLinesFor]
+  );
 
   // Friendly wire label for an edge, mirroring the port-dot labels. Menu wires
   // use the Menu exit names without the destination (the wire already shows it).
@@ -410,7 +424,7 @@ export default function FlowCanvas({
     const node = nodes[nodeId];
     if (!node) return;
     const allPorts = portKeysFor(node);
-    const { x, y } = portPosition(node, portKey, allPorts);
+    const { x, y } = portPosition(node, portKey, allPorts, summaryLinesFor(node));
     setDraft({ fromNode: nodeId, fromPort: portKey, x, y });
 
     const onMove = (e) => {
@@ -432,12 +446,12 @@ export default function FlowCanvas({
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup',   onUp);
-  }, [nodes, toCanvas, onConnect, portKeysFor]);
+  }, [nodes, toCanvas, onConnect, portKeysFor, summaryLinesFor]);
 
   function getPortPos(nodeId, portKey) {
     const node = nodes[nodeId];
     if (!node) return { x: 0, y: 0 };
-    return portPosition(node, portKey, portKeysFor(node));
+    return portPosition(node, portKey, portKeysFor(node), summaryLinesFor(node));
   }
 
   // ── Fit view ──────────────────────────────────────────────────────────────
@@ -449,17 +463,17 @@ export default function FlowCanvas({
   const accentOf = useCallback((node) => nodeStyle(byType[node?.type] || {}).accent, [byType]);
   const routeInput = useMemo(() => {
     const boxes = Object.values(nodes).map(n => ({
-      id: n.id, x: n.x, y: n.y, w: NODE_WIDTH, h: nodeHeight(portKeysFor(n).length),
+      id: n.id, x: n.x, y: n.y, w: NODE_WIDTH, h: heightOf(n),
     }));
     const specs = [];
     for (const edge of edges) {
       const from = nodes[edge.from], to = nodes[edge.to];
       if (!from || !to) continue;
       const keys = portKeysFor(from);
-      specs.push({ id: edge.id, from: portPosition(from, edge.fromPort, keys), to: inputPosition(to), target: edge.to, source: edge.from });
+      specs.push({ id: edge.id, from: portPosition(from, edge.fromPort, keys, summaryLinesFor(from)), to: inputPosition(to), target: edge.to, source: edge.from });
     }
     return { boxes, specs };
-  }, [nodes, edges, portKeysFor]);
+  }, [nodes, edges, portKeysFor, summaryLinesFor, heightOf]);
 
   // Small flows re-route on every drag frame (a few ms). On a big flow, while a
   // node is being dragged only its own lines take a quick right-angled path and
@@ -497,7 +511,7 @@ export default function FlowCanvas({
     const minX = Math.min(...xs) - 40;
     const minY = Math.min(...ys) - 40;
     const maxX = Math.max(...xs) + NODE_WIDTH  + 60;
-    const maxY = Math.max(...nodeList.map(n => n.y + nodeHeight(portKeysFor(n).length))) + 40;
+    const maxY = Math.max(...nodeList.map(n => n.y + heightOf(n))) + 40;
     const el   = canvasRef.current;
     if (!el) return;
     const { width, height } = el.getBoundingClientRect();
@@ -505,7 +519,63 @@ export default function FlowCanvas({
     const x = (width  - (maxX - minX) * scale) / 2 - minX * scale;
     const y = (height - (maxY - minY) * scale) / 2 - minY * scale;
     setTransform({ x, y, scale });
-  }, [nodeList, setTransform, reset]);
+  }, [nodeList, setTransform, reset, heightOf]);
+
+  // ── Keep the selected step in view ─────────────────────────────────────
+  // Opening the settings panel narrows the canvas, which used to hide the very
+  // step that was just clicked. When the selection changes or the canvas is
+  // resized, pan just enough to bring the selected card back on screen.
+  const [canvasSize, setCanvasSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setCanvasSize(prev => (prev.w === width && prev.h === height) ? prev : { w: width, h: height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    const node = selected && nodes[selected];
+    if (!node || !canvasSize.w) return;
+    if (draggingIdRef.current) return;           // never fight a drag
+    const { x: tx, y: ty, scale } = transformRef.current;
+    const M = 24;
+    const left = node.x * scale + tx, top = node.y * scale + ty;
+    const right = left + NODE_WIDTH * scale, bottom = top + Math.min(heightOf(node), 260) * scale;
+    let dx = 0, dy = 0;
+    if (right > canvasSize.w - M) dx = canvasSize.w - M - right;
+    if (left + dx < M) dx = M - left;
+    if (bottom > canvasSize.h - M) dy = canvasSize.h - M - bottom;
+    if (top + dy < M) dy = M - top;
+    if (dx || dy) pan(dx, dy);
+  // Only on a new selection or a canvas resize, not on every node edit.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, canvasSize.w, canvasSize.h]);
+
+  // ── Tidy up: compact left-to-right layout (positions only, undoable) ─────
+  const pendingFitRef = useRef(false);
+  const handleArrange = useCallback(() => {
+    if (!onArrange || nodeList.length === 0) return;
+    const positions = autoLayout({
+      nodes, edges, entryNodeId,
+      portOrder: (n) => portKeysFor(n),
+      portOffset: (n, key) => portCenterY(portKeysFor(n).indexOf(key), summaryLinesFor(n)),
+      inputOffset: INPUT_Y,
+      heightOf,
+      width: NODE_WIDTH,
+    });
+    pendingFitRef.current = true;
+    onArrange(positions);
+  }, [onArrange, nodeList.length, nodes, edges, entryNodeId, portKeysFor, summaryLinesFor, heightOf]);
+
+  // Fit the view once the arranged positions have rendered.
+  useEffect(() => {
+    if (!pendingFitRef.current) return;
+    pendingFitRef.current = false;
+    handleFitView();
+  }, [nodes, handleFitView]);
 
   // ── Zoom buttons ──────────────────────────────────────────────────────────
 
@@ -823,6 +893,17 @@ export default function FlowCanvas({
         >
           <Maximize2 size={13} />
         </button>
+        {onArrange && (
+          <button
+            className="btn-ghost p-2 bg-surface-panel border border-surface-border rounded-lg shadow"
+            title="Tidy up: line the steps up left to right, close together (Ctrl+Z undoes)"
+            aria-label="Tidy up layout"
+            onClick={handleArrange}
+            disabled={nodeList.length === 0}
+          >
+            <LayoutGrid size={13} />
+          </button>
+        )}
         <button
           className={`btn-ghost p-2 border rounded-lg shadow ${snapGrid ? 'bg-indigo-900 border-indigo-600 text-indigo-300' : 'bg-surface-panel border-surface-border'}`}
           title="Snap to grid (G)"
@@ -838,12 +919,12 @@ export default function FlowCanvas({
         {nodeList.length} node{nodeList.length !== 1 ? 's' : ''} · {edges.length} edge{edges.length !== 1 ? 's' : ''} · {Math.round(transform.scale * 100)}%
       </div>
 
-      {/* Keyboard hint */}
-      <div className="absolute top-3 right-4 text-[9px] text-text-muted
+      {/* Keyboard hint (hidden on a narrow canvas, where it covered the flow) */}
+      {canvasSize.w >= 1000 && <div className="absolute top-3 right-4 text-[9px] text-text-muted
                       bg-surface-panel/80 border border-surface-border rounded-lg px-2.5 py-1.5 z-10
                       pointer-events-none opacity-50 leading-relaxed">
-        <span>Del · Ctrl+Z/Y · Ctrl+C/V/D · Arrows · G snap · F fit · Right-click node: menu · Dbl-click edge: disconnect</span>
-      </div>
+        <span>Del · Ctrl+Z/Y · Ctrl+C/V/D · Arrows · G snap · F fit · Tidy-up button: compact layout · Right-click node: menu · Dbl-click edge: disconnect</span>
+      </div>}
 
       {/* ── Right-click context menu ────────────────────────────────────────── */}
       {contextMenu && (

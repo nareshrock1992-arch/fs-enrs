@@ -15,14 +15,18 @@ import BindNumbersModal  from '../../components/ivr/panels/BindNumbersModal.jsx'
 import ValidationErrorPanel from '../../components/ivr/panels/ValidationErrorPanel.jsx';
 import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
 
-const PALETTE_WIDTH  = 188;
+const PALETTE_WIDTH_DEFAULT = 188;
+const PALETTE_WIDTH_MIN     = 150;
+const PALETTE_WIDTH_MAX     = 360;
+const PALETTE_WIDTH_KEY     = 'ivr.paletteWidth';
+const CANVAS_MIN_WIDTH      = 360;   // resizing a side panel never squeezes the canvas below this
 // Property panel width. Default is sized for the most field-heavy node type
 // (rest_api: long labels like "invalid_response", auth fields, JSON textareas)
 // so it never starts truncated; simpler nodes (gather/say/hangup) just get a
 // little more whitespace. User-resizable within [MIN, MAX], persisted per-viewer.
 const PROPERTY_WIDTH_DEFAULT = 320;
 const PROPERTY_WIDTH_MIN     = 240;
-const PROPERTY_WIDTH_MAX     = 600;
+const PROPERTY_WIDTH_MAX     = 960;
 const PROPERTY_WIDTH_KEY     = 'ivr.propertyPanelWidth';
 
 export default function IvrBuilder() {
@@ -71,35 +75,42 @@ export default function IvrBuilder() {
     navigate('/ivr');
   }, [graph.layoutDirty, graph.dirty, navigate]);
 
-  // Resizable property-panel width (persisted per-viewer; safe defaults).
-  const [propWidth, setPropWidth] = useState(() => {
-    try {
-      const v = Number(localStorage.getItem(PROPERTY_WIDTH_KEY));
-      if (Number.isFinite(v) && v >= PROPERTY_WIDTH_MIN && v <= PROPERTY_WIDTH_MAX) return v;
-    } catch { /* ignore */ }
-    return PROPERTY_WIDTH_DEFAULT;
-  });
-  useEffect(() => {
-    try { localStorage.setItem(PROPERTY_WIDTH_KEY, String(propWidth)); } catch { /* ignore */ }
-  }, [propWidth]);
-  const startPropResize = useCallback((e) => {
+  // Resizable side panels (persisted per-viewer; safe defaults). Drag the
+  // edge to resize, double-click it to go back to the default width. A panel
+  // never grows so wide that the canvas drops below CANVAS_MIN_WIDTH.
+  const [propWidth, setPropWidth] = usePersistedWidth(PROPERTY_WIDTH_KEY, PROPERTY_WIDTH_DEFAULT, PROPERTY_WIDTH_MIN, PROPERTY_WIDTH_MAX);
+  const [paletteWidth, setPaletteWidth] = usePersistedWidth(PALETTE_WIDTH_KEY, PALETTE_WIDTH_DEFAULT, PALETTE_WIDTH_MIN, PALETTE_WIDTH_MAX);
+  const layoutRef = useRef(null);
+  const sizesRef = useRef({});
+  sizesRef.current = { propWidth, paletteWidth };
+  const startResize = useCallback((which) => (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
-    const startW = propWidth;
+    const { propWidth: startProp, paletteWidth: startPal } = sizesRef.current;
+    const total = layoutRef.current?.getBoundingClientRect().width || window.innerWidth;
     const onMove = (ev) => {
-      // Panel is right-anchored: dragging LEFT (smaller clientX) widens it.
-      const next = Math.min(PROPERTY_WIDTH_MAX, Math.max(PROPERTY_WIDTH_MIN, startW + (startX - ev.clientX)));
-      setPropWidth(next);
+      const { propWidth: pw, paletteWidth: lw } = sizesRef.current;
+      if (which === 'inspector') {
+        // Right-anchored: dragging LEFT widens it.
+        const room = total - CANVAS_MIN_WIDTH - (paletteOpenRef.current ? lw : 0);
+        setPropWidth(clamp(startProp + (startX - ev.clientX), PROPERTY_WIDTH_MIN, Math.min(PROPERTY_WIDTH_MAX, room)));
+      } else {
+        const room = total - CANVAS_MIN_WIDTH - (inspectorShownRef.current ? pw : 0);
+        setPaletteWidth(clamp(startPal + (ev.clientX - startX), PALETTE_WIDTH_MIN, Math.min(PALETTE_WIDTH_MAX, room)));
+      }
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       document.body.style.userSelect = '';
+      document.body.style.cursor = '';
     };
     document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
-  }, [propWidth]);
+  }, [setPropWidth, setPaletteWidth]);
 
   // Collapsible panels — canvas-first layout. Persisted per-viewer.
   const [paletteOpen, setPaletteOpen] = useState(() => {
@@ -112,6 +123,17 @@ export default function IvrBuilder() {
   useEffect(() => { try { localStorage.setItem('ivr.inspectorOpen', inspectorOpen ? '1' : '0'); } catch {} }, [inspectorOpen]);
   // Selecting a node re-opens the inspector (drawer behaviour).
   useEffect(() => { if (graph.selected) setInspectorOpen(true); }, [graph.selected]);
+  // Clicking a node ALWAYS shows its settings — also when it was already the
+  // selected node and the inspector had been closed (the effect above does not
+  // fire then, so that click looked like it did nothing).
+  const setSelected = graph.setSelected;
+  const handleSelect = useCallback((id) => {
+    setSelected(id);
+    if (id) setInspectorOpen(true);
+  }, [setSelected]);
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
+  const inspectorShownRef = useRef(false);
 
   // Responsive: auto-collapse the palette on medium/narrow viewports so the
   // canvas stays dominant. One-way nudge — the user can always re-open it, and
@@ -177,6 +199,7 @@ export default function IvrBuilder() {
   }, [uuid, graph]);
 
   const selectedNode = graph.selected ? graph.nodes[graph.selected] : null;
+  inspectorShownRef.current = !!(selectedNode && inspectorOpen);
 
   const totalErrors = Object.values(graph.errors).flat().length;
 
@@ -286,13 +309,16 @@ export default function IvrBuilder() {
       )}
 
       {/* Main canvas-first layout — side panels collapse; canvas expands */}
-      <div className="flex flex-1 min-h-0 relative">
+      <div ref={layoutRef} className="flex flex-1 min-h-0 relative">
 
         {/* Left — Node Palette (collapsible) */}
         {paletteOpen && (
-          <div style={{ width: PALETTE_WIDTH, minWidth: PALETTE_WIDTH }}
-               className="flex flex-col border-r border-surface-border bg-surface-panel overflow-hidden">
+          <div style={{ width: paletteWidth, minWidth: paletteWidth }}
+               className="relative flex flex-col border-r border-surface-border bg-surface-panel overflow-hidden">
             <NodePalette onAdd={handlePaletteAdd} onCollapse={() => setPaletteOpen(false)} />
+            <ResizeHandle side="right"
+                          onPointerDown={startResize('palette')}
+                          onDoubleClick={() => setPaletteWidth(PALETTE_WIDTH_DEFAULT)} />
           </div>
         )}
 
@@ -305,7 +331,7 @@ export default function IvrBuilder() {
             errors={graph.errors}
             warnings={graph.nodeWarnings}
             selected={graph.selected}
-            onSelect={graph.setSelected}
+            onSelect={handleSelect}
             onMoveNode={graph.moveNode}
             onDeleteNode={graph.deleteNode}
             onConnect={graph.connect}
@@ -315,6 +341,7 @@ export default function IvrBuilder() {
             onSetEntry={graph.setEntry}
             onUndo={graph.undo}
             onRedo={graph.redo}
+            onArrange={graph.arrangeNodes}
             savedViewport={graph.viewport}
             onViewportChange={graph.moveViewport}
           />
@@ -353,11 +380,9 @@ export default function IvrBuilder() {
           <div style={{ width: propWidth, minWidth: propWidth }}
                className="relative flex flex-col border-l border-surface-border bg-surface-panel overflow-hidden">
             {/* Drag handle on the left edge — drag left to widen */}
-            <div
-              onPointerDown={startPropResize}
-              title="Drag to resize"
-              className="absolute left-0 top-0 h-full w-1.5 z-10 cursor-col-resize hover:bg-primary/40 active:bg-primary/60"
-            />
+            <ResizeHandle side="left"
+                          onPointerDown={startResize('inspector')}
+                          onDoubleClick={() => setPropWidth(PROPERTY_WIDTH_DEFAULT)} />
             <PropertyPanel
               node={selectedNode}
               errors={graph.errors}
@@ -408,6 +433,45 @@ export default function IvrBuilder() {
           onChanged={handleBindChanged}
         />
       )}
+    </div>
+  );
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(Math.max(lo, hi), v));
+}
+
+// Width that survives reloads (per browser). Out-of-range stored values fall
+// back to the default.
+function usePersistedWidth(key, def, min, max) {
+  const [w, setW] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem(key));
+      if (Number.isFinite(v) && v >= min && v <= max) return v;
+    } catch { /* ignore */ }
+    return def;
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, String(Math.round(w))); } catch { /* ignore */ }
+  }, [key, w]);
+  return [w, setW];
+}
+
+// A wide, easy-to-grab resize edge with a visible grip on hover.
+function ResizeHandle({ side, onPointerDown, onDoubleClick }) {
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      title="Drag to resize · double-click to reset"
+      onPointerDown={onPointerDown}
+      onDoubleClick={onDoubleClick}
+      className={`group absolute top-0 h-full w-2.5 z-20 cursor-col-resize ${side === 'left' ? '-left-1' : '-right-1'}`}
+    >
+      <span className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-surface-border
+                       group-hover:w-[3px] group-hover:bg-primary/50 group-active:bg-primary/70 transition-all" />
+      <span className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-8 w-1.5 rounded-full
+                       bg-text-muted/30 group-hover:bg-primary/70" />
     </div>
   );
 }
