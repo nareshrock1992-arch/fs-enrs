@@ -17,7 +17,19 @@
 set -e
 
 echo "[entrypoint] Running database migrations ..."
-node src/db/migrate.js
+if ! node src/db/migrate.js; then
+  echo "[entrypoint] =================================================================="
+  echo "[entrypoint] DATABASE UPDATE FAILED. The ENRS backend did not start."
+  echo "[entrypoint] Updates that finished before the failing one stay applied."
+  echo "[entrypoint] In the Docker release a backup taken just before this start is in"
+  echo "[entrypoint]   deploy/backups/postgres/auto/<date>-${DB_NAME:-fs_enrs}.dump"
+  echo "[entrypoint] (unless PRESTART_BACKUP=off). If the reason above is not a temporary"
+  echo "[entrypoint] connection problem: stop the platform, go back to the previous release"
+  echo "[entrypoint] (UPGRADE-EXISTING-SERVER.md 'Go back') and send this log to support."
+  echo "[entrypoint] Restore steps: deploy/BACKUP_GUIDE.md."
+  echo "[entrypoint] =================================================================="
+  exit 1
+fi
 
 echo "[entrypoint] Running initial admin bootstrap ..."
 node src/db/seed-initial-admin.js
