@@ -149,6 +149,9 @@ export const api = {
   dashChart:   (p) => request('GET', `/dashboard/chart?period=${p || 'week'}`),
 
   // Tenants (SUPER_ADMIN only)
+  // OPS-10 — read-only system health (computed by fs-cc; super admins).
+  systemHealth: (fresh = false) => request('GET', `/system-health${fresh ? '?fresh=1' : ''}`),
+
   audit: {
     list: (q) => request('GET', `/audit?${qs(q || {})}`),
   },
