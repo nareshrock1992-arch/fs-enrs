@@ -57,6 +57,7 @@ export const NAV = [
       { label: 'Users',              to: '/users',             adminOnly: true },
       { label: 'Tenants',            to: '/tenants',           superAdminOnly: true },
       { label: 'Audit Log',          to: '/audit',             superAdminOnly: true },
+      { label: 'System Health',      to: '/system-health',     superAdminOnly: true },
       { label: 'General Settings',   to: '/settings',          adminOnly: true },
       { label: 'Telephony Gateways', to: '/settings/gateways', adminOnly: true },
       { label: 'Phone Registrations', to: '/settings/phone-registrations', adminOnly: true },

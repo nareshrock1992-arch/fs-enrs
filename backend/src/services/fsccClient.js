@@ -48,13 +48,13 @@ export function fsccConfigured() {
   return base !== '' && key !== '';
 }
 
-async function call(method, path, body) {
+async function call(method, path, body, timeoutMs = FSCC_TIMEOUT_MS) {
   const { base, key } = settings();
   if (!base || !key) throw new FsccUnavailableError('not_configured');
 
   // One 3 s budget for the whole exchange (connect, headers and body).
   const ctrl  = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), FSCC_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     let res;
     try {
@@ -115,4 +115,16 @@ export async function scheduleStatus(id) {
 /** Replace all fs-enrs usage rows in fs-cc: items [{ schedule_id, kind: 'ivr'|'ens', ref_id, ref_name }]. */
 export async function putUsage(items) {
   return call('PUT', '/internal/v1/schedule-usage/enrs', { items: Array.isArray(items) ? items : [] });
+}
+
+/**
+ * OPS-10 — the read-only system health fs-cc computes (server, FreeSWITCH, services,
+ * setup checks), shown on the fs-enrs System health page. fs-cc runs its checks in
+ * parallel under 3 s each, so this call gets a longer budget.
+ */
+export const SYSTEM_HEALTH_TIMEOUT_MS = 8000;
+export async function systemHealth({ fresh = false } = {}) {
+  const data = await call('GET', `/internal/v1/system-health${fresh ? '?fresh=1' : ''}`, undefined, SYSTEM_HEALTH_TIMEOUT_MS);
+  if (!data || !Array.isArray(data.checks) || !data.summary) throw new FsccUnavailableError('bad_response');
+  return data;
 }
