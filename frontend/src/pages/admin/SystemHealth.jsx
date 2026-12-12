@@ -30,6 +30,15 @@ export function uptimeText(sec) {
   if (h) return `${h} h ${m} min`;
   return `${m} min`;
 }
+/** Plain words for a failed load; the server answers 503 FSCC_UNAVAILABLE when fs-cc cannot be reached. */
+export function loadErrorText(e) {
+  if (e?.data?.error === 'FSCC_UNAVAILABLE') {
+    const why = { not_configured: 'the link to it is not set up (FSCC_BASE_URL and FSCC_INTERNAL_API_KEY)', timeout: 'it did not answer in time', network: 'it could not be reached' }[e.data.reason] || 'it answered with an error';
+    return `The contact center server runs these checks, and ${why}.`;
+  }
+  return e?.message || 'Could not load system health.';
+}
+
 export function bannerText(summary, checks = []) {
   const bad = summary?.bad || 0, warn = summary?.warn || 0;
   const callsDown = checks.some((c) => c.id === 'fs-running' && c.status === 'bad');
@@ -38,10 +47,10 @@ export function bannerText(summary, checks = []) {
   return { tone: 'ok', title: 'Everything looks fine', sub: 'All checks passed.' };
 }
 
-function Bar({ value, tone }) {
+function Bar({ value, tone, label }) {
   const color = value >= 90 ? 'bg-status-danger' : value >= 80 ? 'bg-status-warning' : tone || 'bg-status-success';
   return (
-    <div className="h-1.5 rounded-full bg-surface-hover overflow-hidden" role="meter" aria-valuenow={value} aria-valuemin={0} aria-valuemax={100}>
+    <div className="h-1.5 rounded-full bg-surface-hover overflow-hidden" role="meter" aria-label={label} aria-valuenow={value} aria-valuemin={0} aria-valuemax={100}>
       <div className={`h-full ${color}`} style={{ width: `${Math.min(100, Math.max(0, value))}%` }} />
     </div>
   );
@@ -60,7 +69,7 @@ function Metric({ label, value, children }) {
 function ServerCard({ server, fs, checks }) {
   if (!server) return null;
   const memP = pct(server.memory.used, server.memory.total);
-  const disks = server.disks.filter((d) => !d.missing);
+  const disks = server.disks.filter((d) => !d.missing && (d.sameAs || d.total > 0));
   const svc = checks.filter((c) => c.group === 'services' && c.status !== 'off');
   const svcUp = svc.filter((c) => c.status === 'ok').length;
   return (
@@ -71,11 +80,11 @@ function ServerCard({ server, fs, checks }) {
       </div>
       <div className="grid grid-cols-2 lg:grid-cols-[1fr_1fr_1.6fr_1fr] divide-x divide-surface-border/60">
         <Metric label={`Processor (${server.cores} cores)`} value={server.cpuPercent == null ? '?' : `${server.cpuPercent}%`}>
-          <Bar value={server.cpuPercent || 0} />
+          {server.cpuPercent != null && <Bar value={server.cpuPercent} label="Processor" />}
           <div className="text-xs text-text-secondary mt-1">Load {server.load.join(' · ')}</div>
         </Metric>
         <Metric label="Memory" value={`${gb(server.memory.used)} of ${gb(server.memory.total)}`}>
-          <Bar value={memP} />
+          <Bar value={memP} label="Memory" />
           <div className="text-xs text-text-secondary mt-1">{memP}% used</div>
         </Metric>
         <Metric label="Disk">
@@ -86,7 +95,7 @@ function ServerCard({ server, fs, checks }) {
                 <div key={d.label} className="grid grid-cols-[6.5rem_1fr_auto] items-center gap-2 text-xs text-text-secondary">
                   <span className="truncate" title={d.path}>{d.label}</span>
                   {d.sameAs ? <span className="col-span-2 text-text-muted">same disk as {d.sameAs}</span> : (
-                    <><Bar value={used} /><span>{used}% · {gb(d.free)} free</span></>
+                    <><Bar value={used} label={`Disk ${d.label}`} /><span>{used}% · {gb(d.free)} free</span></>
                   )}
                 </div>
               );
@@ -107,7 +116,7 @@ function ServerCard({ server, fs, checks }) {
           {fs?.maxCalls != null && <div className="text-xs text-text-secondary">Limit {fs.maxCalls} · peak {fs.peak}</div>}
         </Metric>
         <Metric label="FreeSWITCH load">
-          <div className="text-sm font-semibold text-text-primary">{fs?.idleCpu != null ? `Lowest idle processor ${Math.round(fs.idleCpu)}%` : '?'}</div>
+          <div className="text-sm font-semibold text-text-primary">{fs?.idleCpu != null ? `Processor idle now ${Math.round(fs.idleCpu)}%` : '?'}</div>
           {fs?.callsPerSec != null && <div className="text-xs text-text-secondary">New calls per second: {fs.callsPerSec}</div>}
         </Metric>
         <Metric label="Services">
@@ -152,7 +161,7 @@ export default function SystemHealth({ load = defaultLoad }) {
   const refresh = useCallback(async (fresh = false) => {
     setBusy(true);
     try { const d = await load(fresh); if (alive.current) { setData(d); setError(null); } }
-    catch (e) { if (alive.current) setError(e?.response?.data?.error || e?.message || 'Could not load system health'); }
+    catch (e) { if (alive.current) setError(loadErrorText(e)); }
     finally { if (alive.current) setBusy(false); }
   }, [load]);
 
@@ -160,7 +169,10 @@ export default function SystemHealth({ load = defaultLoad }) {
     alive.current = true;
     refresh();
     const t = setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
-    return () => { alive.current = false; clearInterval(t); };
+    // Back on the tab after a while: refresh at once instead of showing old numbers.
+    const onVisible = () => { if (!document.hidden) refresh(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { alive.current = false; clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [refresh]);
 
   const download = () => {
@@ -196,7 +208,7 @@ export default function SystemHealth({ load = defaultLoad }) {
 
       {error && (
         <div role="alert" className="card mb-4 px-4 py-3 border-l-4 border-l-status-danger text-sm text-text-primary">
-          Could not load system health: {error}. The contact center server answers these checks; it may be down or not connected to this server.
+          {error}
         </div>
       )}
       {!data && !error && <div className="text-sm text-text-muted">Checking… (up to 5 seconds)</div>}

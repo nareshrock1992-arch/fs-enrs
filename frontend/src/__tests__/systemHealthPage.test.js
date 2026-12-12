@@ -3,7 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { visibleNav } from '../auth/permissions.js';
 import { NAV } from '../components/layout/navigation.js';
-import { bannerText, uptimeText } from '../pages/admin/SystemHealth.jsx';
+import { bannerText, uptimeText, loadErrorText } from '../pages/admin/SystemHealth.jsx';
 
 const links = (role) => visibleNav(NAV, { role }).flatMap((n) => (n.children ? n.children : [n])).map((c) => c.to);
 
@@ -24,5 +24,15 @@ describe('wording (same as the fs-cc page)', () => {
   });
   it('uptime', () => {
     expect(uptimeText(6 * 86400 + 7200)).toBe('6 days 2 h');
+  });
+});
+
+describe('load error wording', () => {
+  it('fs-cc unreachable → plain sentence per reason', () => {
+    const e = (reason) => Object.assign(new Error('FSCC_UNAVAILABLE'), { status: 503, data: { error: 'FSCC_UNAVAILABLE', reason } });
+    expect(loadErrorText(e('timeout'))).toBe('The contact center server runs these checks, and it did not answer in time.');
+    expect(loadErrorText(e('not_configured'))).toMatch(/link to it is not set up/);
+    expect(loadErrorText(e('http_500'))).toMatch(/answered with an error/);
+    expect(loadErrorText(new Error('Could not reach the server. Try again.'))).toBe('Could not reach the server. Try again.');
   });
 });
