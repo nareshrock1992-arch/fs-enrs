@@ -28,6 +28,9 @@ import { query } from '../db/pool.js';
 import { extractAudioMetadata, extractWaveformPeaks } from './mediaLibraryController.js';
 import { fsPathService } from '../services/freeSwitchPathService.js';
 import { effectiveTenantId } from '../middleware/tenantScope.js';
+import { logger } from '../infrastructure/logger.js';
+
+const log = logger.forModule('recordings');
 
 const MIME_MAP = {
   '.wav': 'audio/wav', '.mp3': 'audio/mpeg',
@@ -296,6 +299,89 @@ export const deleteRecording = asyncHandler(async (req, res) => {
   res.status(204).end();
 });
 
+// ── Which recording files belong to fs-enrs ──────────────────────────────────
+//
+// FreeSWITCH fires RECORD_STOP / start-recording for EVERY recording on the
+// server, including other applications sharing it (the contact center writes
+// <recordings_dir>/cc/<uuid>.wav). fs-enrs only owns files inside these module
+// folders under the recording directory. The boot scan uses the same list.
+// `type` is the boot-scan type for files found in the folder.
+export const RECORDING_MODULE_DIRS = Object.freeze([
+  Object.freeze({ folder: 'ers',    type: 'ERS'    }),
+  Object.freeze({ folder: 'ens',    type: 'ENS'    }),
+  Object.freeze({ folder: 'ivr',    type: 'IVR'    }),
+  Object.freeze({ folder: 'manual', type: 'MANUAL' }),
+  // Legacy directory — operator recordings before the refactor
+  Object.freeze({ folder: 'conf',   type: 'MANUAL' }),
+]);
+
+/**
+ * Module folder ('ers' | 'ens' | 'ivr' | 'manual' | 'conf') of a recording file
+ * that belongs to fs-enrs, or null for any other path (other apps, `..`,
+ * relative paths, files directly in the recording directory).
+ */
+export function enrsRecordingFolder(recPath, base = fsPathService.getRecordingDir()) {
+  if (typeof recPath !== 'string' || !recPath || typeof base !== 'string' || !base) return null;
+  if (!path.posix.isAbsolute(recPath) || recPath.split('/').includes('..')) return null;
+  const rel = path.posix.relative(path.posix.normalize(base), path.posix.normalize(recPath));
+  if (!rel || rel.startsWith('..') || path.posix.isAbsolute(rel)) return null;
+  const parts = rel.split('/');
+  if (parts.length < 2) return null;
+  return RECORDING_MODULE_DIRS.some(d => d.folder === parts[0]) ? parts[0] : null;
+}
+
+// Type given by the ESL recording events — unchanged from before (legacy conf/ was 'ERS' there).
+const EVENT_TYPE_BY_FOLDER = { ers: 'ERS', ens: 'ENS', ivr: 'IVR', manual: 'MANUAL', conf: 'ERS' };
+
+/**
+ * Recording type to register for a FreeSWITCH recording event, or null when the
+ * file is not an fs-enrs recording and must be ignored.
+ *   1. inside an fs-enrs module folder → type by folder
+ *   2. a conference recording fs-enrs already knows: confName set AND either a
+ *      row exists for this path (ERS auto-recording to a custom
+ *      recording_directory, registered by conferenceManager) or the room is an
+ *      ACTIVE ERS incident (Lua record_session to a custom recording_directory)
+ */
+export async function enrsRecordingType({ recPath, confName }) {
+  const folder = enrsRecordingFolder(recPath);
+  if (folder) return EVENT_TYPE_BY_FOLDER[folder];
+  if (!confName || typeof recPath !== 'string' || !recPath || recPath.split('/').includes('..')) return null;
+
+  const { rows: [known] } = await query(
+    `SELECT recording_type FROM recordings
+     WHERE recording_path = $1 AND deleted_at IS NULL LIMIT 1`,
+    [recPath]
+  ).catch(() => ({ rows: [] }));
+  if (known) return known.recording_type;
+
+  const { rows: [incident] } = await query(
+    `SELECT 1 FROM ers_incidents
+     WHERE conference_room = $1 AND status = 'ACTIVE' AND deleted_at IS NULL LIMIT 1`,
+    [confName]
+  ).catch(() => ({ rows: [] }));
+  return incident ? 'ERS' : null;
+}
+
+/**
+ * RECORD_STOP (Lua record_session or conference record finished): register the
+ * file and close it. Recordings of other applications are ignored.
+ * Returns the registered type, or null when ignored.
+ */
+export async function registerRecordStop({ recPath, confName }) {
+  if (!recPath) return null;
+  const type = await enrsRecordingType({ recPath, confName });
+  if (!type) {
+    log.debug({}, 'RECORD_STOP ignored — not an fs-enrs recording');
+    return null;
+  }
+  console.log(`[recordings] RECORD_STOP — type=${type} path="${recPath}" conf="${confName}"`);
+  await upsertRecordingStart({ type, confName: confName || null, recPath, createdBy: 'system' });
+  // closeRecording via the stop-recording ESL event handles ESL conference recordings.
+  // For Lua record_session we call it here since no stop-recording event fires for them.
+  closeRecording({ confName: confName || null, recPath });
+  return type;
+}
+
 // ── Internal: upsert from ESL start-recording event OR module registration ────
 //
 // Called from:
@@ -452,14 +538,9 @@ export async function scanRecordingDirectory() {
   const base = fsPathService.getRecordingDir();
   const AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.gsm']);
 
-  const MODULE_DIRS = [
-    { dir: path.posix.join(base, 'ers'),    type: 'ERS'    },
-    { dir: path.posix.join(base, 'ens'),    type: 'ENS'    },
-    { dir: path.posix.join(base, 'ivr'),    type: 'IVR'    },
-    { dir: path.posix.join(base, 'manual'), type: 'MANUAL' },
-    // Legacy directory — operator recordings before the refactor
-    { dir: path.posix.join(base, 'conf'),   type: 'MANUAL' },
-  ];
+  const MODULE_DIRS = RECORDING_MODULE_DIRS.map(({ folder, type }) => ({
+    dir: path.posix.join(base, folder), type,
+  }));
 
   const { rows: [firstTenant] } = await query(
     `SELECT id FROM tenants WHERE deleted_at IS NULL ORDER BY id LIMIT 1`

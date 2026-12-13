@@ -961,26 +961,28 @@ async function handleEvent(evt) {
       // Infer recording type from path so ERS and MANUAL recordings are correctly
       // separated even when both come through the same ESL event handler.
       const finalPath = conf?.recordingPath || recPath;
+      // Conference recordings of other applications on the same FreeSWITCH are
+      // ignored (enrsRecordingType: module folder, or a conference fs-enrs knows).
       if (finalPath) {
-        const recType = finalPath.includes('/ers/')    ? 'ERS'
-                      : finalPath.includes('/ens/')    ? 'ENS'
-                      : finalPath.includes('/ivr/')    ? 'IVR'
-                      : finalPath.includes('/manual/') ? 'MANUAL'
-                      : 'ERS'; // legacy conf/ → treat as ERS for backward compat
-        import('../controllers/recordingController.js').then(({ upsertRecordingStart }) => {
+        import('../controllers/recordingController.js').then(async ({ upsertRecordingStart, enrsRecordingType }) => {
+          const recType = await enrsRecordingType({ recPath: finalPath, confName });
+          if (!recType) {
+            logger.debug({ module: 'eslService' }, 'start-recording ignored — not an fs-enrs recording');
+            return;
+          }
           upsertRecordingStart({ type: recType, confName, recPath: finalPath, createdBy: 'system' });
-        }).catch(err => console.error('[esl] upsertRecordingStart import failed:', err.message));
-        // Sync recording_path onto the active ERS incident so the monitoring UI
-        // and reports can link directly to the recording without a JOIN on recordings.
-        if (recType === 'ERS') {
-          import('../db/pool.js').then(({ query: dbQuery }) => {
-            dbQuery(
-              `UPDATE ers_incidents SET recording_path = $1
-               WHERE conference_room = $2 AND status = 'ACTIVE' AND deleted_at IS NULL`,
-              [finalPath, confName]
-            ).catch(err => console.error('[esl] ers_incidents recording_path sync failed:', err.message));
-          }).catch(() => {});
-        }
+          // Sync recording_path onto the active ERS incident so the monitoring UI
+          // and reports can link directly to the recording without a JOIN on recordings.
+          if (recType === 'ERS') {
+            import('../db/pool.js').then(({ query: dbQuery }) => {
+              dbQuery(
+                `UPDATE ers_incidents SET recording_path = $1
+                 WHERE conference_room = $2 AND status = 'ACTIVE' AND deleted_at IS NULL`,
+                [finalPath, confName]
+              ).catch(err => console.error('[esl] ers_incidents recording_path sync failed:', err.message));
+            }).catch(() => {});
+          }
+        }).catch(err => console.error('[esl] start-recording registration failed:', err.message));
       }
 
     } else if (action === 'energy-level') {
@@ -1141,25 +1143,16 @@ async function handleEvent(evt) {
   // FreeSWITCH fires RECORD_STOP for both record_session (Lua) and conference record (ESL).
   // For ESL conference recordings, upsertRecordingStart was already called from the
   // start-recording event handler; ON CONFLICT DO NOTHING prevents duplicates.
+  // Recordings of other applications on the same FreeSWITCH (e.g. contact-center
+  // cc/ recordings) are ignored — see registerRecordStop / enrsRecordingType.
   if (name === 'RECORD_STOP') {
     const recPath  = evt.getHeader('Record-File-Path') || evt.getHeader('variable_record_file_path');
     const confName = evt.getHeader('variable_conference_name') || evt.getHeader('Conference-Name');
-    console.log(`[esl] RECORD_STOP — path="${recPath}" conf="${confName}"`);
     if (recPath) {
-      const recType = recPath.includes('/ers/')    ? 'ERS'
-                    : recPath.includes('/ens/')    ? 'ENS'
-                    : recPath.includes('/ivr/')    ? 'IVR'
-                    : recPath.includes('/manual/') ? 'MANUAL'
-                    : 'ERS';
-      import('../controllers/recordingController.js').then(({ upsertRecordingStart, closeRecording }) => {
-        upsertRecordingStart({ type: recType, confName: confName || null, recPath, createdBy: 'system' })
-          .then(row => {
-            // closeRecording via the stop-recording ESL event handles ESL conference recordings.
-            // For Lua record_session we call it here since no stop-recording event fires for them.
-            closeRecording({ confName: confName || null, recPath });
-          })
-          .catch(err => console.error('[esl] RECORD_STOP registration failed:', err.message));
-      }).catch(() => {});
+      import('../controllers/recordingController.js').then(({ registerRecordStop }) =>
+        registerRecordStop({ recPath, confName: confName || null })
+          .catch(err => console.error('[esl] RECORD_STOP registration failed:', err.message))
+      ).catch(() => {});
     }
     return;
   }
