@@ -33,7 +33,7 @@ vi.mock('../../services/gatewayDeployment.js', () => ({ deployGateway }));
 const { default: request } = await import('supertest');
 const { default: bcrypt }  = await import('bcryptjs');
 const { default: server }  = await import('../../../server.js');
-const { query }            = await import('../../db/pool.js');
+const { query, pool }      = await import('../../db/pool.js');
 
 const TS = Date.now();
 const auth = (t) => ({ Authorization: `Bearer ${t}` });
@@ -361,6 +361,57 @@ describe('GW-4b: a stale edit form never undoes another admin\'s default (G20)',
     expect(res.status).toBe(200);
     expect(res.body.is_default_outbound).toBe(false);
     expect(await defaults()).toEqual({ [c1]: false, [c2]: false });
+  });
+});
+
+describe('GW-4c: a "false" racing another admin\'s "make default" keeps the new default (G20)', () => {
+  let t, d1, d2;
+  beforeAll(async () => {
+    t = (await query(`INSERT INTO tenants (name, code, is_active) VALUES ($1,$2,true) RETURNING id`,
+      [`GW-race-${TS}`, `gw-race-${TS}`])).rows[0].id;
+    d1 = await makeGateway(t, `gw4c_d1_${TS}`, { is_default_outbound: true });
+    d2 = await makeGateway(t, `gw4c_d2_${TS}`);
+  });
+  afterAll(async () => {
+    await query(`DELETE FROM sip_gateways WHERE tenant_id = $1`, [t]);
+    await query(`DELETE FROM tenants WHERE id = $1`, [t]);
+  });
+
+  it('the request reads "not default", waits on the row lock, the other admin commits d2 as default → d2 stays default', async () => {
+    const other = await pool.connect();   // "admin Y", holding d2's row lock
+    try {
+      await other.query('BEGIN');
+      await other.query(`SELECT id FROM sip_gateways WHERE id = $1 FOR UPDATE`, [d2]);
+
+      // "admin X": an old-style edit form that re-sends false for d2 (it was not the default when opened)
+      const pending = request(server).put(`/api/v1/gateways/${d2}?tenant_id=${t}`).set(auth(tok.super))
+        .send({ name: `gw4c_d2_${TS}`, host: '10.0.0.91', is_default_outbound: false });
+      const xDone = pending.then(r => r);   // starts the request
+
+      // wait until X's transaction is blocked on d2's row lock (its first, unlocked read is done)
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        const { rows: [w] } = await query(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND query ILIKE '%FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE%'`);
+        waiting = w.n > 0;
+        if (!waiting) await new Promise(r => setTimeout(r, 50));
+      }
+      expect(waiting, 'request should be waiting on the row lock').toBe(true);
+
+      // Y makes d2 the default and commits while X waits
+      await other.query(`UPDATE sip_gateways SET is_default_outbound = (id = $2) WHERE tenant_id = $1`, [t, d2]);
+      await other.query('COMMIT');
+
+      const x = await xDone;
+      expect(x.status).toBe(200);
+      expect(x.body.host).toBe('10.0.0.91');
+      const { rows } = await query(`SELECT id, is_default_outbound FROM sip_gateways WHERE id = ANY($1)`, [[d1, d2]]);
+      expect(Object.fromEntries(rows.map(r => [r.id, r.is_default_outbound]))).toEqual({ [d1]: false, [d2]: true });
+    } finally {
+      await other.query('ROLLBACK').catch(() => {});
+      other.release();
+    }
   });
 });
 
