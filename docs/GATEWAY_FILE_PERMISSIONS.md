@@ -13,6 +13,13 @@ Rules for every command below:
 - Never world-write (`0777`, `o+w`). FS-ENRS refuses a world-writable folder.
 - Do not change existing files in the folder.
 
+**Other files in the folder (D-1):** before it reloads a running gateway, FS-ENRS reads the other `*.xml` files in
+this folder (read only, at most 1 MB each) to make sure no customer file defines a gateway of the same name. If one
+of them cannot be read by the backend user, is larger than 1 MB, or is a link, FS-ENRS refuses to redeploy an edited
+gateway that is running ("A file in the SIP profile folder cannot be checked"). First deploys still work, and calls
+are not affected. Keep every file in the folder readable by the backend user, for example through the group in §2;
+replace a linked file with a regular file, or ask for a gateway name no other file uses.
+
 **Upgrading from an earlier FS-ENRS version:** if the folder was once opened to every user (`chmod 777` or `o+w`) to
 make deploys work, FS-ENRS now refuses it. Remove the world-write (`sudo chmod o-w "$DIR"`) and do §2 instead.
 Calls are not affected while deploys are refused.

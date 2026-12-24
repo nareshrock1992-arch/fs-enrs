@@ -27,6 +27,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fsConfig } from '../config/fsConfig.js';
 import { ENRS_GATEWAY_MARKER } from './fsServerService.js';
+import { sameGatewayContent } from '../utils/gatewayXmlGenerator.js';
 
 export const GATEWAY_FILE_MODE = 0o640;
 export const MAX_EXISTING_FILE_BYTES = 1024 * 1024;     // a gateway file is a few hundred bytes
@@ -90,9 +91,10 @@ export async function checkProfileFolder(dir) {
 /**
  * Is the existing file at `filePath` one FS-ENRS wrote? 'ours' | 'not_ours' | 'unreadable' | 'gone'.
  * Checked through a handle that never follows a link, reads at most MAX_EXISTING_FILE_BYTES and
- * never blocks on a special file.
+ * never blocks on a special file. When it is ours, its text is left in `seen.text` (D-1: the
+ * deploy re-registers a gateway only when its file changed).
  */
-async function existingFileOwner(filePath, lst) {
+async function existingFileOwner(filePath, lst, seen = {}) {
   if (!lst.isFile() || lst.size > MAX_EXISTING_FILE_BYTES) return 'not_ours';
   let fh;
   try {
@@ -114,7 +116,72 @@ async function existingFileOwner(filePath, lst) {
       if (bytesRead === 0) break;
       total += bytesRead;
     }
-    return buf.subarray(0, total).toString('utf8').includes(ENRS_GATEWAY_MARKER) ? 'ours' : 'not_ours';
+    const text = buf.subarray(0, total).toString('utf8');
+    if (!text.includes(ENRS_GATEWAY_MARKER)) return 'not_ours';
+    seen.text = text;
+    return 'ours';
+  } catch {
+    return 'unreadable';
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * D-1: does another file in the profile folder define a gateway with this name (a customer's, or
+ * a stock file)? Read-only: *.xml files only (no hidden or temp files); a regular file is read
+ * through a handle that never follows a link, at most MAX_EXISTING_FILE_BYTES.
+ * Returns 'defined' (a <gateway name="..."> of this name), 'unchecked' (only with `strict`: an
+ * entry that cannot be checked — a link, which FreeSWITCH's include would follow, another
+ * non-regular entry, a file too large or unreadable, or an unreadable folder), or false.
+ * `strict` is used when the gateway is running, so the deploy would remove it; otherwise
+ * entries that cannot be checked are skipped (nothing is removed then; they must not block
+ * every first deploy).
+ */
+export async function otherFileDefinesGateway(dir, name, ownBase, { strict = true } = {}) {
+  const re = new RegExp(`<gateway\\s+name\\s*=\\s*["']${name}["']`, 'i');   // name: [A-Za-z0-9_-] only
+  const unchecked = () => (strict ? 'unchecked' : null);
+  let entries;
+  try { entries = await fs.readdir(dir); } catch { return unchecked() || false; }
+  for (const e of entries) {
+    if (e === ownBase || e.startsWith('.') || !e.endsWith('.xml')) continue;
+    const p = path.posix.join(dir, e);
+    let lst;
+    try { lst = await fs.lstat(p); } catch { continue; }            // gone meanwhile
+    if (!lst.isFile() || lst.size > MAX_EXISTING_FILE_BYTES) { if (unchecked()) return unchecked(); continue; }
+    const seen = {};
+    const r = await readBounded(p, seen);
+    if (r === 'gone') continue;
+    if (r !== 'read') { if (unchecked()) return unchecked(); continue; }
+    if (re.test(seen.text)) return 'defined';
+  }
+  return false;
+}
+
+/** Bounded, no-follow read of a regular file into seen.text: 'read' | 'too_big' | 'not_file' | 'gone' | 'unreadable'. */
+async function readBounded(filePath, seen) {
+  let fh;
+  try {
+    fh = await fs.open(filePath, FS.O_RDONLY | NOFOLLOW | NONBLOCK);
+  } catch (err) {
+    if (err.code === 'ENOENT') return 'gone';
+    if (err.code === 'ELOOP') return 'not_file';
+    return 'unreadable';
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) return 'not_file';
+    if (st.size > MAX_EXISTING_FILE_BYTES) return 'too_big';
+    const buf = Buffer.alloc(Math.min(st.size, MAX_EXISTING_FILE_BYTES) + 1);
+    let total = 0;
+    for (;;) {
+      if (total === buf.length) return 'too_big';
+      const { bytesRead } = await fh.read(buf, total, buf.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    seen.text = buf.subarray(0, total).toString('utf8');
+    return 'read';
   } catch {
     return 'unreadable';
   } finally {
@@ -148,8 +215,13 @@ async function sweepStaleTemps(dir) {
 /**
  * Writes `xml` to `filePath` (a file directly inside the profile folder). Throws a 409 refusal
  * (with httpBody) when the folder is not ready or the target is not an FS-ENRS file.
+ * Returns { filePath, changed, existed }: existed = an FS-ENRS file with this name was already
+ * there; changed is false only when it had this content (apart from its "Generated:" time) —
+ * it is still rewritten, so its mode and group are put right.
+ * opts.requireExisting = { code, message }: refuse (writing nothing) unless an FS-ENRS file with
+ * this name is already there (D-1: the deploy only replaces a running gateway that FS-ENRS wrote).
  */
-export async function writeGatewayFile(filePath, xml) {
+export async function writeGatewayFile(filePath, xml, opts = {}) {
   const dir = path.posix.dirname(filePath);
   const base = path.posix.basename(filePath);
   const folder = await checkProfileFolder(dir);
@@ -160,9 +232,10 @@ export async function writeGatewayFile(filePath, xml) {
   // Never replace or change a file FS-ENRS did not write (same name as a customer's gateway).
   let existing = null;
   let owner = null;
+  const seen = {};
   try { existing = await fs.lstat(filePath); } catch (err) { if (err.code !== 'ENOENT') owner = 'unreadable'; }
   if (existing || owner) {
-    owner = owner || await existingFileOwner(filePath, existing);
+    owner = owner || await existingFileOwner(filePath, existing, seen);
     if (owner === 'gone') existing = null;
     else if (owner === 'not_ours') {
       throw refuse('FILE_NOT_OURS',
@@ -174,6 +247,8 @@ export async function writeGatewayFile(filePath, xml) {
         'It was left unchanged. Ask the server operator about that file, or delete this gateway and add it again with a different name.');
     }
   }
+
+  if (opts.requireExisting && !existing) throw refuse(opts.requireExisting.code, opts.requireExisting.message);
 
   await sweepStaleTemps(dir);
 
@@ -217,5 +292,5 @@ export async function writeGatewayFile(filePath, xml) {
     if (created) await fs.unlink(tmp).catch(() => {});
     throw err;
   }
-  return filePath;
+  return { filePath, existed: Boolean(existing), changed: !(existing && seen.text != null && sameGatewayContent(seen.text, xml)) };
 }

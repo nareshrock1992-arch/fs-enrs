@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statS
 import { tmpdir } from 'os';
 import path from 'path';
 
-const { writeGatewayFile, checkProfileFolder, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
+const { writeGatewayFile, checkProfileFolder, otherFileDefinesGateway, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
 const { fsConfig } = await import('../../config/fsConfig.js');
 const { ENRS_GATEWAY_MARKER } = await import('../../services/fsServerService.js');
 
@@ -38,6 +38,76 @@ afterEach(() => {
 afterAll(() => { fsConfig.fsGid = savedGid; });
 
 const tmpLeft = () => readdirSync(dir).filter(n => n.endsWith('.tmp'));
+
+describe('reports whether the content changed (D-1: re-register only an edited gateway)', () => {
+  it('new file: changed; same content again: not changed but still rewritten 0640; new content: changed', async () => {
+    expect(await writeGatewayFile(`${dir}/gw.xml`, XML)).toEqual({ filePath: `${dir}/gw.xml`, changed: true, existed: false });
+    chmodSync(`${dir}/gw.xml`, 0o644);                    // an older, too-open copy
+    expect((await writeGatewayFile(`${dir}/gw.xml`, XML)).changed).toBe(false);
+    expect(snap(`${dir}/gw.xml`).mode).toBe(GATEWAY_FILE_MODE);
+    expect((await writeGatewayFile(`${dir}/gw.xml`, XML.replace('SECRET', 'NEW'))).changed).toBe(true);
+    expect(readFileSync(`${dir}/gw.xml`, 'utf8')).toContain('NEW');
+  });
+
+  it('requireExisting: refused and nothing written when no FS-ENRS file is there; allowed when one is', async () => {
+    const need = { requireExisting: { code: 'GATEWAY_NAME_IN_USE', message: 'not ours' } };
+    await expect(writeGatewayFile(`${dir}/gw.xml`, XML, need)).rejects.toMatchObject({ status: 409, httpBody: { code: 'GATEWAY_NAME_IN_USE' } });
+    expect(existsSync(`${dir}/gw.xml`)).toBe(false);
+    expect(tmpLeft()).toEqual([]);
+    await writeGatewayFile(`${dir}/gw.xml`, XML);
+    expect(await writeGatewayFile(`${dir}/gw.xml`, XML.replace('SECRET', 'NEW'), need)).toMatchObject({ existed: true, changed: true });
+  });
+
+  it('only the "Generated:" time differs: not changed (real generator output)', async () => {
+    const { generateGatewayXml } = await import('../../utils/gatewayXmlGenerator.js');
+    const gw = { name: 'gw', host: '10.0.0.1', port: 5060, username: 'u', password: 'p', register: true };
+    const first = generateGatewayXml(gw);
+    await writeGatewayFile(`${dir}/gw.xml`, first);
+    const later = first.replace(/Generated: [^\n]*/, 'Generated: 2099-01-01T00:00:00.000Z');
+    expect(later).not.toBe(first);
+    expect((await writeGatewayFile(`${dir}/gw.xml`, later)).changed).toBe(false);
+    expect((await writeGatewayFile(`${dir}/gw.xml`, generateGatewayXml({ ...gw, host: '10.0.0.2' }))).changed).toBe(true);
+  });
+});
+
+describe('otherFileDefinesGateway (security SF-1): another file in the folder defines the name', () => {
+  it('finds it in another *.xml file (any case, single or double quotes), never in our own file', async () => {
+    writeFileSync(`${dir}/gw.xml`, XML);
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);
+    writeFileSync(`${dir}/carrier.xml`, "<include>\n  <gateway  name='GW'>\n</gateway></include>");
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('defined');
+    expect(await otherFileDefinesGateway(dir, 'gw2', 'gw2.xml')).toBe(false);   // a longer name is not a match
+  });
+
+  it('ignores non-xml, hidden and temp files; a link is "unchecked" when strict, skipped otherwise; read only (security SF-A)', async () => {
+    writeFileSync(`${dir}/notes.txt`, '<gateway name="gw">');
+    writeFileSync(`${dir}/.gw.xml.1.tmp`, '<gateway name="gw">');
+    const before = snap(`${dir}/example.xml`);
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);
+    if (!isRoot) {
+      writeFileSync(`${root}/outside.xml`, '<gateway name="gw">');
+      symlinkSync(`${root}/outside.xml`, `${dir}/link.xml`);
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');   // FreeSWITCH would follow it
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe(false);
+      expect(readFileSync(`${root}/outside.xml`, 'utf8')).toBe('<gateway name="gw">');
+    }
+    expect(snap(`${dir}/example.xml`)).toEqual(before);
+  });
+
+  it('a file too large to check, or a folder that cannot be read, counts as "defined" (the safe side)', async () => {
+    writeFileSync(`${dir}/big.xml`, 'x'.repeat(MAX_EXISTING_FILE_BYTES + 1));
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+    expect(await otherFileDefinesGateway(`${root}/missing`, 'gw', 'gw.xml')).toBe('unchecked');
+  });
+
+  it('not strict (the gateway is not running): a file that cannot be checked is skipped, a real match still counts', async () => {
+    writeFileSync(`${dir}/big.xml`, 'x'.repeat(MAX_EXISTING_FILE_BYTES + 1));
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe(false);
+    expect(await otherFileDefinesGateway(`${root}/missing`, 'gw', 'gw.xml', { strict: false })).toBe(false);
+    writeFileSync(`${dir}/carrier.xml`, '<gateway name="gw">');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe('defined');
+  });
+});
 
 describe('gateway file mode and group (F3, condition 3)', () => {
   it('writes 0640 even with a permissive umask, and leaves no temp file', async () => {

@@ -32,7 +32,10 @@ process.env.FS_SCRIPT_DIR      = path.join(scratch, 'scripts').replace(/\\/g, '/
 process.env.FS_SOUND_DIR       = path.join(scratch, 'sounds').replace(/\\/g, '/');
 process.env.FS_RECORDING_DIR   = path.join(scratch, 'recordings').replace(/\\/g, '/');
 
-const eslCommand = vi.fn(async (cmd) => (cmd.startsWith('sofia status gateway ') ? `Name ${cmd.split(' ').pop()} REGED` : '+OK'));
+// A stand-in for FreeSWITCH that behaves like the real one, incl. D-1 (rescan ignores a loaded gateway).
+const { createFakeSofia } = await import('../fixtures/fakeSofia.js');
+const sofia = createFakeSofia(path.join(profiles, 'external'));
+const eslCommand = vi.fn((cmd) => sofia.command(cmd));
 vi.mock('../../services/eslService.js', async (importOriginal) => ({ ...(await importOriginal()), eslCommand }));
 
 const { default: request } = await import('supertest');
@@ -251,6 +254,43 @@ describe('SRV-5: adoption', () => {
     expect(statSync(fileOf(gw.name)).mode & 0o777).toBe(0o640);
   });
 
+  it('D-1: an edited gateway is really applied in FreeSWITCH (removed, then loaded again)', async () => {
+    expect(sofia.loaded.get(gw.name)?.proxy).toMatch(/:5060$/);
+    await query(`UPDATE sip_gateways SET host = '10.9.9.9', port = 5099 WHERE id = $1`, [gw.id]);
+    eslCommand.mockClear();
+    const dep = await deploy(gw.id);
+    expect(dep.status).toBe(200);
+    expect(dep.body).toMatchObject({ status: 'success', verified: true, verify_message: null });
+    expect(sofia.loaded.get(gw.name)).toMatchObject({ proxy: '10.9.9.9:5099', realm: '10.9.9.9' });
+    const cmds = eslCommand.mock.calls.map(c => c[0]);
+    expect(cmds).toContain(`sofia profile external killgw ${gw.name}`);
+    expect(cmds.indexOf(`sofia profile external killgw ${gw.name}`)).toBeLessThan(cmds.indexOf('sofia profile external rescan'));
+    expect(cmds.some(c => /profile external (restart|stop)/.test(c))).toBe(false);   // never the whole profile
+  });
+
+  it('D-1: deploying an unchanged gateway does not drop its registration', async () => {
+    eslCommand.mockClear();
+    const dep = await deploy(gw.id);
+    expect(dep.body.status).toBe('success');
+    expect(eslCommand.mock.calls.map(c => c[0]).some(c => c.includes('killgw'))).toBe(false);
+  });
+
+  it('D-1: "_all_" (FreeSWITCH: every gateway) cannot be created, and an old row with it is never deployed', async () => {
+    const created = await request(server).post(`/api/v1/gateways?tenant_id=${tenant}`).set(auth(tok.super))
+      .send({ name: '_All_', host: '10.0.0.7' });
+    expect(created.status).toBe(400);
+    const { rows: [bad] } = await query(
+      `INSERT INTO sip_gateways (tenant_id, name, host, is_active) VALUES ($1, '_all_', '10.0.0.7', true) RETURNING id`, [tenant]);
+    try {
+      eslCommand.mockClear();
+      const res = await deploy(bad.id);
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('GATEWAY_NAME_NOT_ALLOWED');
+      expect(eslCommand.mock.calls.map(c => c[0]).some(c => c.includes('killgw'))).toBe(false);
+      expect(existsSync(fileOf('_all_'))).toBe(false);
+    } finally { await query('DELETE FROM sip_gateways WHERE id = $1', [bad.id]); }
+  });
+
   it('the server status shows the profile folder check (read-only)', async () => {
     const res = await request(server).get('/api/v1/freeswitch-server').set(auth(tok.super));
     expect(res.body.profile_folder).toMatchObject({ exists: true, ready: true, writable: true, world_writable: false });
@@ -270,8 +310,12 @@ describe('SRV-5: adoption', () => {
   });
 
   it('a deploy whose FreeSWITCH reload fails is recorded as failed, with the reason', async () => {
-    eslCommand.mockRejectedValueOnce(new Error('ESL not connected'));
-    const res = await deploy(gw.id);
+    eslCommand.mockImplementation(async (cmd) => {
+      if (cmd === 'reloadxml') throw new Error('ESL not connected');
+      return sofia.command(cmd);
+    });
+    let res;
+    try { res = await deploy(gw.id); } finally { eslCommand.mockImplementation((cmd) => sofia.command(cmd)); }
     expect(res.status).toBe(422);
     expect(res.body.status).toBe('failed');
     const row = await gwRow(gw.id);

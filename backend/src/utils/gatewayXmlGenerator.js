@@ -19,6 +19,15 @@ function escapeXml(s) {
 }
 
 /**
+ * Same gateway file apart from its "Generated: <time>" line? (D-1: an unchanged gateway is not
+ * re-registered on deploy.)
+ */
+export function sameGatewayContent(a, b) {
+  const body = (x) => String(x).replace(/^ {2}Generated: [^\n]*\n/m, '');
+  return body(a) === body(b);
+}
+
+/**
  * @param {{name, host, port, username, password, register, caller_id_in_from}} gw
  */
 export function generateGatewayXml(gw) {

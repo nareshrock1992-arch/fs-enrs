@@ -56,7 +56,36 @@ FreeSWITCH XML editing:
    the IVR dialplan deployment uses (`services/gatewayDeployment.js`).
    The deploy button reports **Live** only after independently confirming
    via `sofia status gateway <name>` that FreeSWITCH picked it up — not
-   just that the file was written.
+   just that the file was written — and that FreeSWITCH is running the
+   saved host, port, username and register setting.
+
+   **Deploying an edited gateway** (D-1): a rescan alone does not refresh a
+   gateway FreeSWITCH has already loaded, so FS-ENRS removes that one gateway
+   (`sofia profile external killgw <name>`), waits for it to go, and loads it
+   again. For a registering gateway it first waits about 3 seconds, so the old
+   gateway's un-REGISTER reaches the provider before the new REGISTER (with
+   the same contact, a late un-REGISTER could cancel the new registration and
+   leave inbound calls silently dead). In total the gateway is away for about
+   4 to 5 seconds: new outbound
+   **and inbound** calls on **that trunk** can fail during that time; calls
+   already up stay up, and other gateways are not touched. The external
+   profile is never restarted. Deploying a gateway whose file did not change
+   does not re-register it. Avoid pressing Deploy repeatedly: many REGISTERs
+   in a row can trip a provider's flood limit.
+
+   The deploy refuses, and changes nothing, when:
+   - the name is `_all_` (FreeSWITCH reads it as "every gateway");
+   - FreeSWITCH already runs a gateway with this name that FS-ENRS did not
+     write (in another SIP profile, without an FS-ENRS file, or also defined
+     in another file of the profile folder), or another
+     gateway in FS-ENRS (also in another tenant) has the same name —
+     gateway names must be unique on the FreeSWITCH server;
+   - an ENS campaign (queued, running or paused) still has calls to place
+     through the gateway — deploy after it finishes (ERS calls are not
+     checked: avoid deploying a trunk edit during an emergency);
+   - the same gateway is being deployed already.
+
+   Keep gateway names unique on the FreeSWITCH server.
 
 3. **Confirm registration** (if `register` is checked) from the
    FreeSWITCH console directly, the same way you'd verify any gateway:

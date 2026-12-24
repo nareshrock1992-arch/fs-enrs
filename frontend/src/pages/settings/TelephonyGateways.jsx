@@ -64,15 +64,25 @@ export default function TelephonyGateways() {
     try { await api.gateways.remove(r.id); load(); } catch (e) { notify(e.message); }
   }
 
+  // D-1: the plain message first; a FreeSWITCH that could not load the file is not "deployed".
+  function deployFailure(result) {
+    if (result.reload_error) return `Saved, but FreeSWITCH could not load it: ${result.reload_error}`;
+    return `Deployed but verification failed: ${result.verify_message || 'FreeSWITCH did not confirm the gateway.'}`;
+  }
+
   async function deploy(r) {
     setDeploying(r.id);
     try {
       const result = await api.gateways.deploy(r.id);
-      notify(result.status === 'success'
-        ? `Deployed and verified — ${r.name} is registering with SIPCommunication.`
-        : `Deployed but verification failed: ${result.verify_detail || result.reload_error || 'unknown error'}`);
+      if (result.status === 'success') notify(`Deployed and verified — ${r.name} is registering with SIPCommunication.`, 'success');
+      else notify(deployFailure(result));
       load();
-    } catch (e) { notify(e.message); } finally { setDeploying(null); }
+    } catch (e) {
+      // A failed FreeSWITCH reload comes back as 422 with the deploy result; refusals (409) carry a plain error.
+      const failed = e.data?.status === 'failed';
+      notify(failed ? deployFailure(e.data) : e.message);
+      if (failed) load();
+    } finally { setDeploying(null); }
   }
 
   return (
