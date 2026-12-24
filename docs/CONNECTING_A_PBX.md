@@ -30,9 +30,28 @@ FreeSWITCH XML editing:
 
 1. **Add Gateway.** Fill in:
    - **Name** — becomes the FreeSWITCH gateway name
-     (`sofia/gateway/<name>/...`). Must be unique per tenant, alphanumeric/
-     underscore/hyphen. Cannot be changed after creation (it's the file
-     name on disk too).
+     (`sofia/gateway/<name>/...`). Must be unique on the FreeSWITCH server
+     across all tenants, upper and lower case counting as the same
+     (`Trunk1` = `trunk1`); letters, digits, underscore, hyphen. A name your
+     tenant used for a deleted gateway can be used again by your tenant; a
+     deleted gateway of another tenant keeps its name until its file is
+     removed from FreeSWITCH. Cannot be changed after creation (it's the
+     file name on disk too).
+
+     **Limitation until automatic gateway clean-up is available:** deleting
+     a gateway does not yet remove it from FreeSWITCH. If you delete a
+     gateway that was deployed and add a new one with the same name, the
+     new gateway is saved but its deploy is refused
+     (`PREVIOUS_GATEWAY_STILL_ON_SERVER`) — FS-ENRS will not overwrite the
+     old gateway's file on the server. Until then: to change a trunk,
+     **edit** the gateway instead of deleting and re-adding it, or give the
+     new gateway a different name. Removing the old file by hand on the
+     server does **not** unblock the deploy (only the clean-up records the
+     removal). A gateway re-created and deployed before this version keeps
+     working: it already owns its file.
+
+     A gateway cannot be deleted while it is being deployed
+     (`GATEWAY_DEPLOY_RUNNING`): wait a few seconds and delete it again.
    - **Type** — Avaya Aura / Cisco UC / Generic SIP / Other. Informational
      today (affects labeling, not behavior) — if a specific vendor needs
      non-standard gateway parameters in the future, this is the field
@@ -138,15 +157,16 @@ FreeSWITCH XML editing:
      the directory (user) configuration, and gateways loaded through
      `mod_xml_curl` — keep FS-ENRS gateway names out of those;
    - another gateway in FS-ENRS (also in another tenant) has the same name —
-     gateway names must be unique on the FreeSWITCH server (a check when a
-     gateway is created is a separate owner decision);
+     since migration 055 this is refused already when the gateway is added;
+   - a deleted gateway with the same name is still set up on FreeSWITCH
+     (`PREVIOUS_GATEWAY_STILL_ON_SERVER`, see the limitation above);
    - an ENS campaign (queued, running or paused) still has calls to place
      through the gateway — deploy after it finishes (ERS calls are not
      checked: avoid deploying a trunk edit during an emergency);
    - the same gateway is being deployed already, or another gateway change
      did not finish within 20 seconds (or 3 deploys were already waiting).
 
-   Keep gateway names unique on the FreeSWITCH server.
+   Gateway names are unique on the FreeSWITCH server (enforced since migration 055).
 
 3. **Confirm registration** (if `register` is checked) from the
    FreeSWITCH console directly, the same way you'd verify any gateway:

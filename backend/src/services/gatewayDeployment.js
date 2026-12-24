@@ -183,13 +183,35 @@ async function recordRefusal(tq, gatewayId, r) {
   );
 }
 
+// Migration 055, rule R-8 (owner decision 2026-12-24): a deleted gateway that was deployed keeps its
+// FreeSWITCH name until the D-2 clean-up has confirmed its file is gone (runtime_released_at). Its file
+// has the same path as a re-created gateway of the same name (external/<name>.xml), so deploying the new
+// gateway would silently replace the old one's running file. Refused instead, before any file is written
+// and before FreeSWITCH is asked anything. The new gateway stays saved.
+// Review fix H1: only a deleted gateway that was deployed AFTER this gateway's last deploy can own the
+// file. A gateway re-created and deployed before migration 055 already owns its file (the old silent
+// overwrite happened then); its redeploys are not refused, and nothing changes owner now.
+async function previousGatewayRefusal(gw, tq) {
+  const { rows: [held] } = await tq(
+    `SELECT id FROM sip_gateways
+      WHERE name_key = lower($1::text COLLATE "C") AND id <> $2
+        AND deleted_at IS NOT NULL AND last_deployed_at IS NOT NULL AND runtime_released_at IS NULL
+        AND last_deployed_at >= COALESCE((SELECT g.last_deployed_at FROM sip_gateways g WHERE g.id = $2), '-infinity'::timestamptz)
+      LIMIT 1`,
+    [gw.name, gw.id]);
+  if (held?.id == null) return null;
+  return { code: 'PREVIOUS_GATEWAY_STILL_ON_SERVER', message:
+    `A deleted gateway named "${gw.name}" is still set up on FreeSWITCH. It must be removed from the server first; ` +
+    'deploy again after that. Until automatic clean-up is available, edit the existing gateway instead of deleting and adding it again, or use a different name.' };
+}
+
 async function deployLocked(gw) {
   const gatewayId = gw.id;
   // M-1 first: until the server is set up (and on model A, the profile approved), FreeSWITCH is
   // not even asked. Checked again under the lock below, before the file is written.
   const early = await withTransaction(async (tq) => {
     await tq(`SELECT pg_advisory_xact_lock_shared(${SERVER_LOCK_SQL})`);
-    const r = await deployRefusal(gw, DEPLOY_PROFILE, tq);
+    const r = await deployRefusal(gw, DEPLOY_PROFILE, tq) || await previousGatewayRefusal(gw, tq);
     if (r) await recordRefusal(tq, gatewayId, r);
     return r;
   });
@@ -226,8 +248,9 @@ async function deployLocked(gw) {
     let r = await deployRefusal(gw, DEPLOY_PROFILE, tq);
     if (!r) {
       // D-1: gateway names are global in FreeSWITCH; two gateways with one name share one file.
+      // Migration 055 enforces this in the database; the check stays as defence in depth.
       const { rows: [other] } = await tq(
-        `SELECT id FROM sip_gateways WHERE lower(name) = lower($1) AND id <> $2 AND deleted_at IS NULL LIMIT 1`,
+        `SELECT id FROM sip_gateways WHERE name_key = lower($1::text COLLATE "C") AND id <> $2 AND deleted_at IS NULL LIMIT 1`,
         [gw.name, gatewayId]);
       if (other?.id != null) {
         r = { code: 'GATEWAY_NAME_IN_USE', message:
@@ -235,6 +258,8 @@ async function deployLocked(gw) {
           'Gateway names must be unique on the server. Add this gateway again with a different name.' };
       }
     }
+    // R-8 again under the server lock, right before the file is written (checked first above).
+    if (!r) r = await previousGatewayRefusal(gw, tq);
     if (!r && before?.loaded && before.profile != null && before.profile !== DEPLOY_PROFILE) {
       r = { code: 'GATEWAY_NAME_IN_USE', message:
         `FreeSWITCH already runs a gateway named "${gw.name}" in the SIP profile "${before.profile}", which FS-ENRS does not manage. ` +
@@ -274,6 +299,13 @@ async function deployLocked(gw) {
       }
     }
     if (!r) {
+      // Review fix M1 (migration 055): "a file may exist" is last_deployed_at IS NOT NULL — the holding set
+      // that keeps the name reserved once the gateway is deleted. It is recorded and committed BEFORE the
+      // file is written (own connection, not this transaction), so a crash or restart between the write
+      // and the final update can never leave a file on the server that no gateway reserves.
+      const stamped = gw.last_deployed_at == null ? (await query(
+        `UPDATE sip_gateways SET last_deployed_at = now() WHERE id = $1 AND last_deployed_at IS NULL RETURNING last_deployed_at::text AS mark`,
+        [gatewayId])).rows[0]?.mark ?? null : null;   // text, not a JS Date: keeps the microseconds for the exact match below
       try {
         // 0640, FreeSWITCH group, never touches the folder or another file (0-G1 Stage C, F3/F8).
         // D-1: if FreeSWITCH already runs a gateway with this name, it must be ours (our file is there).
@@ -283,7 +315,11 @@ async function deployLocked(gw) {
             'It was left unchanged and no file was written. Add this gateway again with a different name, or ask the server operator about that gateway.',
         } } : {});
       } catch (err) {
-        if (!err.httpBody) throw err;
+        if (!err.httpBody) throw err;            // unexpected: a file may exist, so the mark stays
+        // The writer refused and wrote nothing: the mark set just above is taken back.
+        if (stamped) {
+          await query(`UPDATE sip_gateways SET last_deployed_at = NULL WHERE id = $1 AND last_deployed_at = $2::timestamptz`, [gatewayId, stamped]);
+        }
         r = { code: err.httpBody.code, message: err.httpBody.error };
       }
     }
