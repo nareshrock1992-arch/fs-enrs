@@ -71,7 +71,8 @@ All FS paths are read by `backend/src/config/fsConfig.js`. Defaults match a Debi
 | `FS_SCRIPT_DIR` | `/usr/share/freeswitch/scripts` | Lua scripts directory |
 | `FS_RECORDING_DIR` | `/var/lib/freeswitch/recordings` | Recording root |
 | `FS_SOUND_DIR` | `/usr/share/freeswitch/sounds` | Audio prompts root |
-| `FS_SIP_PROFILE_DIR` | `/etc/freeswitch/sip_profiles` | SIP gateway XML directory |
+| `FS_SIP_PROFILE_DIR` | `/etc/freeswitch/sip_profiles` | SIP gateway XML directory. Gateway files go into its `external/` folder, written `0640`; the operator prepares that folder once — see [GATEWAY_FILE_PERMISSIONS.md](GATEWAY_FILE_PERMISSIONS.md) |
+| `FS_GID` | (unset) | Number of the FreeSWITCH group when FreeSWITCH runs as a normal user; gateway and IVR files get this group. See [GATEWAY_FILE_PERMISSIONS.md](GATEWAY_FILE_PERMISSIONS.md) |
 
 ---
 

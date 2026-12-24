@@ -3,12 +3,12 @@
  * permissions or other files (audit F3, owner decision F8 option (a), conditions 1–5).
  * Real files in a temp folder; no FreeSWITCH, no database.
  */
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync, utimesSync, lutimesSync, promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 
-const { writeGatewayFile, checkProfileFolder, GATEWAY_FILE_MODE } = await import('../../services/gatewayFileWriter.js');
+const { writeGatewayFile, checkProfileFolder, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
 const { fsConfig } = await import('../../config/fsConfig.js');
 const { ENRS_GATEWAY_MARKER } = await import('../../services/fsServerService.js');
 
@@ -29,6 +29,7 @@ beforeEach(() => {
   savedUmask = process.umask();
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   fsConfig.fsGid = savedGid;
   process.umask(savedUmask);
   try { chmodSync(dir, 0o755); } catch { /* removed by a test */ }
@@ -121,7 +122,7 @@ describe('profile folder preflight (conditions 2, 6)', () => {
     chmodSync(dir, 0o777);
     const err = await writeGatewayFile(`${dir}/gw.xml`, XML).catch(e => e);
     expect(err.httpBody.code).toBe('PROFILE_FOLDER_NOT_READY');
-    expect(err.httpBody.error).toMatch(/every user/);
+    expect(err.httpBody.error).toMatch(/every user/i);
     expect(snap(dir).mode).toBe(0o777);
     expect(existsSync(`${dir}/gw.xml`)).toBe(false);
   });
@@ -133,5 +134,135 @@ describe('profile folder preflight (conditions 2, 6)', () => {
     expect(info).toMatchObject({ exists: true, ready: true, writable: true, setgid: true, world_writable: false,
       group_matches_fs_gid: true, mode: '02775' });
     expect(snap(dir)).toEqual(before);
+  });
+});
+
+describe('review fixes on 1e55af8', () => {
+  it('group and mode are set through the open file, never by name (no path chown/chmod)', async () => {
+    fsConfig.fsGid = process.getgid();
+    const chown = vi.spyOn(fsp, 'chown');
+    const chmod = vi.spyOn(fsp, 'chmod');
+    await writeGatewayFile(`${dir}/gw.xml`, XML);
+    expect(chown).not.toHaveBeenCalled();
+    expect(chmod).not.toHaveBeenCalled();
+    expect(snap(`${dir}/gw.xml`)).toMatchObject({ mode: 0o640, gid: process.getgid() });
+  });
+
+  it('a same-named file over the size limit is not read and not replaced', async () => {
+    writeFileSync(`${dir}/big.xml`, ENRS_GATEWAY_MARKER + 'x'.repeat(MAX_EXISTING_FILE_BYTES));
+    const before = snap(`${dir}/big.xml`);
+    await expect(writeGatewayFile(`${dir}/big.xml`, XML)).rejects.toMatchObject({ httpBody: { code: 'FILE_NOT_OURS' } });
+    expect(snap(`${dir}/big.xml`)).toEqual(before);
+  });
+
+  it.skipIf(isRoot)('a same-named file FS-ENRS cannot read is a clean refusal (not a server error), left unchanged', async () => {
+    writeFileSync(`${dir}/locked.xml`, XML); chmodSync(`${dir}/locked.xml`, 0o000);
+    const err = await writeGatewayFile(`${dir}/locked.xml`, XML).catch(e => e);
+    expect(err).toMatchObject({ status: 409, httpBody: { code: 'FILE_NOT_OURS' } });
+    expect(err.httpBody.error).toMatch(/cannot check who wrote it/);
+    expect(snap(`${dir}/locked.xml`).mode).toBe(0o000);
+    chmodSync(`${dir}/locked.xml`, 0o600);
+    expect(tmpLeft()).toEqual([]);
+  });
+
+  it('an older FS-ENRS file FS-ENRS may not replace is a clean refusal; old file and folder unchanged, no temp left', async () => {
+    await writeGatewayFile(`${dir}/gw.xml`, XML);
+    const before = snap(`${dir}/gw.xml`);
+    vi.spyOn(fsp, 'rename').mockRejectedValueOnce(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+    await expect(writeGatewayFile(`${dir}/gw.xml`, XML.replace('SECRET', 'NEW'))).rejects.toMatchObject({
+      status: 409, httpBody: { code: 'FILE_NOT_REPLACEABLE' } });
+    expect(snap(`${dir}/gw.xml`)).toEqual(before);
+    expect(readFileSync(`${dir}/gw.xml`, 'utf8')).toContain('SECRET');
+    expect(tmpLeft()).toEqual([]);
+  });
+
+  it('a read-only mount is reported as such, with the right fix', async () => {
+    vi.spyOn(fsp, 'access').mockRejectedValueOnce(Object.assign(new Error('read-only file system'), { code: 'EROFS' }));
+    const info = await checkProfileFolder(dir);
+    expect(info).toMatchObject({ ready: false, writable: false, read_only_mount: true });
+    expect(info.problem).toMatch(/mounted read-only/);
+  });
+
+  it.skipIf(isRoot)('the group refusal is in plain words: no setting names or error codes', async () => {
+    fsConfig.fsGid = 0;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const err = await writeGatewayFile(`${dir}/gw.xml`, XML).catch(e => e);
+    expect(err.httpBody.code).toBe('FS_GROUP_NOT_APPLIED');
+    expect(err.httpBody.error).not.toMatch(/FS_GID|EPERM|errno/);
+    expect(err.httpBody.error).toMatch(/server operator/);
+    expect(warn.mock.calls.join(' ')).toMatch(/EPERM/);   // the detail stays in the server log
+  });
+
+  it('every folder refusal says who must act', async () => {
+    chmodSync(dir, 0o777);
+    expect((await checkProfileFolder(dir)).problem).toMatch(/server operator/);
+    chmodSync(dir, 0o2775);
+    rmSync(dir, { recursive: true, force: true });
+    expect((await checkProfileFolder(dir)).problem).toMatch(/server operator/);
+  });
+
+  it('old gateway temp files left by a crash are removed (also of other gateways); recent ones, links, folders and other names are kept', async () => {
+    const old = `${dir}/.gw.xml.123.aaaaaaaaaaaa.tmp`;
+    const recent = `${dir}/.gw.xml.124.bbbbbbbbbbbb.tmp`;
+    const otherGw = `${dir}/.deleted_gw.xml.125.cccccccccccc.tmp`;
+    const notOurs = `${dir}/.gw.xml.backup.tmp`;
+    const link = `${dir}/.gw.xml.126.dddddddddddd.tmp`;
+    const folder = `${dir}/.gw.xml.127.eeeeeeeeeeee.tmp`;
+    for (const f of [old, recent, otherGw, notOurs]) writeFileSync(f, 'x', { mode: 0o600 });
+    symlinkSync(`${dir}/example.xml`, link);
+    mkdirSync(folder);
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+    for (const f of [old, otherGw, notOurs, folder]) utimesSync(f, past, past);
+    lutimesSync(link, past, past);                 // the link itself is old (not its target)
+    await writeGatewayFile(`${dir}/gw.xml`, XML);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(otherGw)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+    expect(existsSync(notOurs)).toBe(true);
+    expect(existsSync(link)).toBe(true);
+    expect(existsSync(folder)).toBe(true);
+    expect(readFileSync(`${dir}/example.xml`, 'utf8')).toBe('<include/>');
+  });
+
+  it('the group and mode calls really go to the open file (FileHandle)', async () => {
+    fsConfig.fsGid = process.getgid();
+    const probe = await fsp.open(`${dir}/probe`, 'w'); const FH = Object.getPrototypeOf(probe); await probe.close();
+    const chown = vi.spyOn(FH, 'chown');
+    const chmod = vi.spyOn(FH, 'chmod');
+    await writeGatewayFile(`${dir}/gw.xml`, XML);
+    expect(chown).toHaveBeenCalledWith(expect.any(Number), process.getgid());
+    expect(chmod).toHaveBeenCalledWith(0o640);
+    rmSync(`${dir}/probe`);
+  });
+
+  it('if closing the temp file also fails, the first refusal is kept', async () => {
+    fsConfig.fsGid = process.getgid();
+    const probe = await fsp.open(`${dir}/probe`, 'w'); const FH = Object.getPrototypeOf(probe); await probe.close();
+    rmSync(`${dir}/probe`);
+    vi.spyOn(FH, 'chown').mockRejectedValueOnce(Object.assign(new Error('nope'), { code: 'EPERM' }));
+    const realOpen = fsp.open.bind(fsp);
+    vi.spyOn(fsp, 'open').mockImplementationOnce(async (...args) => {   // the temp file's open
+      const fh = await realOpen(...args);
+      const realClose = fh.close.bind(fh);
+      fh.close = async () => { await realClose(); throw new Error('close failed'); };
+      return fh;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(writeGatewayFile(`${dir}/gw.xml`, XML)).rejects.toMatchObject({ status: 409, httpBody: { code: 'FS_GROUP_NOT_APPLIED' } });
+    expect(tmpLeft()).toEqual([]);
+    expect(existsSync(`${dir}/gw.xml`)).toBe(false);
+  });
+
+  it('a same-named file that grows past the limit after the size check is not read in full and not replaced', async () => {
+    writeFileSync(`${dir}/grow.xml`, 'x'.repeat(MAX_EXISTING_FILE_BYTES) + ENRS_GATEWAY_MARKER);   // marker beyond the cap
+    const before = snap(`${dir}/grow.xml`);
+    const small = (st) => Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: 10 });   // the size seen at check time
+    const realLstat = fsp.lstat.bind(fsp);
+    vi.spyOn(fsp, 'lstat').mockImplementationOnce(async (p) => small(await realLstat(p)));
+    const probe = await fsp.open(`${dir}/probe`, 'w'); const FH = Object.getPrototypeOf(probe); await probe.close(); rmSync(`${dir}/probe`);
+    const realStat = FH.stat;
+    vi.spyOn(FH, 'stat').mockImplementationOnce(async function () { return small(await realStat.call(this)); });
+    await expect(writeGatewayFile(`${dir}/grow.xml`, XML)).rejects.toMatchObject({ httpBody: { code: 'FILE_NOT_OURS' } });
+    expect(snap(`${dir}/grow.xml`)).toEqual(before);
   });
 });
