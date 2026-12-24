@@ -318,6 +318,52 @@ describe('GW-4: default outbound gateway is per tenant (G20)', () => {
   });
 });
 
+describe('GW-4b: a stale edit form never undoes another admin\'s default (G20)', () => {
+  let t, c1, c2;
+  beforeAll(async () => {
+    t = (await query(`INSERT INTO tenants (name, code, is_active) VALUES ($1,$2,true) RETURNING id`,
+      [`GW-stale-${TS}`, `gw-stale-${TS}`])).rows[0].id;
+    c1 = await makeGateway(t, `gw4b_c1_${TS}`, { is_default_outbound: true });
+    c2 = await makeGateway(t, `gw4b_c2_${TS}`);
+  });
+  afterAll(async () => {
+    await query(`DELETE FROM sip_gateways WHERE tenant_id = $1`, [t]);
+    await query(`DELETE FROM tenants WHERE id = $1`, [t]);
+  });
+  const defaults = async () => Object.fromEntries((await query(
+    `SELECT id, is_default_outbound FROM sip_gateways WHERE id = ANY($1)`, [[c1, c2]])).rows
+    .map(r => [r.id, r.is_default_outbound]));
+  const editForm = (name, host, isDefault) => ({ name, type: 'generic_sip', host, port: 5060, sip_domain: null,
+    username: '', password: '', register: true, caller_id_in_from: false, is_default_outbound: isDefault, is_active: true });
+
+  it('the form (as the screen now sends it) leaves out an unchanged flag; another admin\'s new default stays', async () => {
+    // admin X opens c2 (not default) ...; meanwhile SUPER_ADMIN makes c2 the default
+    const y = await request(server).put(`/api/v1/gateways/${c2}?tenant_id=${t}`).set(auth(tok.super)).send({ is_default_outbound: true });
+    expect(y.status).toBe(200);
+    // ... X saves a host change; the unchanged flag is not sent (gatewayPayload)
+    const { is_default_outbound, ...formWithoutFlag } = editForm(`gw4b_c2_${TS}`, '10.0.0.77', false);
+    expect(is_default_outbound).toBe(false);
+    const x = await request(server).put(`/api/v1/gateways/${c2}?tenant_id=${t}`).set(auth(tok.super)).send(formWithoutFlag);
+    expect(x.status).toBe(200);
+    expect(await defaults()).toEqual({ [c1]: false, [c2]: true });
+  });
+
+  it('an old-style form that re-sends "false" for a gateway that is not the default changes nothing', async () => {
+    const res = await request(server).put(`/api/v1/gateways/${c1}?tenant_id=${t}`).set(auth(tok.super))
+      .send(editForm(`gw4b_c1_${TS}`, '10.0.0.78', false));
+    expect(res.status).toBe(200);
+    expect(await defaults()).toEqual({ [c1]: false, [c2]: true });
+  });
+
+  it('switching the current default off on purpose still works', async () => {
+    const res = await request(server).put(`/api/v1/gateways/${c2}?tenant_id=${t}`).set(auth(tok.super))
+      .send({ is_default_outbound: false });
+    expect(res.status).toBe(200);
+    expect(res.body.is_default_outbound).toBe(false);
+    expect(await defaults()).toEqual({ [c1]: false, [c2]: false });
+  });
+});
+
 describe('GW-5: an inactive gateway is not deployed (G16)', () => {
   it('returns 409 GATEWAY_INACTIVE and never calls the deploy service', async () => {
     const gw = await makeGateway(tenantA, `gw5_${TS}`, { is_active: false });

@@ -125,9 +125,16 @@ export const updateGateway = asyncHandler(async (req, res) => {
     }
 
     const { rows: [locked] } = await tq(
-      `SELECT id FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [current.id]
+      `SELECT id, is_default_outbound FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      [current.id]
     );
     if (!locked) return null;   // deleted meanwhile
+
+    // "Not default" is written only as a real switch-off: the gateway was the default when
+    // this request read it and still is now (under the row lock). Otherwise a stale form's
+    // "false" could undo another admin's "make default" and leave the tenant without one.
+    const switchesOff = d.is_default_outbound === false
+      && current.is_default_outbound === true && locked.is_default_outbound === true;
 
     if (makesDefault && current.tenant_id !== null) {
       await tq(
@@ -154,9 +161,10 @@ export const updateGateway = asyncHandler(async (req, res) => {
        RETURNING ${PUBLIC_COLUMNS}`,
       [current.id, d.type, d.host, d.port, d.username,
        d.password, d.register, d.caller_id_in_from, d.sip_domain,
-       // true only when this request makes it the default (under the tenant lock); a re-sent
-       // "true" keeps the stored value, so it can never undo a parallel change of the default
-       makesDefault ? true : (d.is_default_outbound === false ? false : null),
+       // true only when this request makes it the default (under the tenant lock); false only
+       // for a real switch-off; anything else keeps the stored value, so a re-sent or stale
+       // flag can never undo a parallel change of the default
+       makesDefault ? true : (switchesOff ? false : null),
        d.is_active]
     );
     return row;

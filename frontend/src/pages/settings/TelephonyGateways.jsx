@@ -7,6 +7,7 @@ import PageHeader from '../../components/ui/PageHeader.jsx';
 import Modal from '../../components/ui/Modal.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
+import { gatewayPayload } from './gatewayForm.js';
 
 const EMPTY = {
   name: '', type: 'generic_sip', host: '', port: 5060,
@@ -39,13 +40,7 @@ export default function TelephonyGateways() {
   async function handleSave() {
     setSaving(true); setError('');
     try {
-      const payload = {
-        ...form,
-        port: Number(form.port) || 5060,
-        // Trim whitespace; send null (not '') so the backend stores NULL for
-        // gateways that rely on the FS_SIP_DOMAIN global fallback instead.
-        sip_domain: form.sip_domain.trim() || null,
-      };
+      const payload = gatewayPayload(form, modal);
       if (!modal.id) await api.gateways.create(payload);
       else           await api.gateways.update(modal.id, payload);
       setModal(null); load();
