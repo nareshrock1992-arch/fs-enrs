@@ -153,7 +153,7 @@ export const updateGateway = asyncHandler(async (req, res) => {
          password            = COALESCE($6,  password),
          register            = COALESCE($7,  register),
          caller_id_in_from   = COALESCE($8,  caller_id_in_from),
-         sip_domain          = $9,
+         sip_domain          = CASE WHEN $12::boolean THEN $9 ELSE sip_domain END,
          is_default_outbound = COALESCE($10, is_default_outbound),
          is_active           = COALESCE($11, is_active),
          updated_at          = now()
@@ -165,7 +165,10 @@ export const updateGateway = asyncHandler(async (req, res) => {
        // for a real switch-off; anything else keeps the stored value, so a re-sent or stale
        // flag can never undo a parallel change of the default
        makesDefault ? true : (switchesOff ? false : null),
-       d.is_active]
+       d.is_active,
+       // the SIP domain changes only when the request sends the field; "" or null clears it,
+       // a request without it keeps the stored domain (0-G1, F5 / G21)
+       Object.prototype.hasOwnProperty.call(req.body ?? {}, 'sip_domain')]
     );
     return row;
   });

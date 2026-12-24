@@ -341,7 +341,36 @@ describe('error logs never contain query-string credentials', () => {
     await request(a).get('/boom?%74oken=ENCODED.SECRET&%73ig=ENCSIG');
     const logged = spy.mock.calls.map(c => c.join(' ')).join('\n');
     expect(logged).not.toMatch(/ENCODED\.SECRET|ENCSIG|HASHVALUE/);
-    expect(logged).toMatch(/<redacted-hash>/);
+    expect(logged).toMatch(/Params\s*: \[text\(\d+\), int\]/);
+    spy.mockRestore();
+  });
+  it('SQL parameter values and row values in PG details never reach the log (0-G1 F2)', async () => {
+    const a = express();
+    a.get('/boom', () => {
+      const e = new Error('duplicate key value violates unique constraint');
+      e.code = '23505';
+      e.detail = 'Key (tenant_id, name)=(7, gw-PRIVATE-NAME) already exists.';
+      e._sql = 'INSERT INTO sip_gateways (tenant_id, name, password, pin, at) VALUES ($1,$2,$3,$4,$5)';
+      e._params = [7, 'gw-PRIVATE-NAME', 'SIP-PASSWORD-VALUE', '4711', null];
+      throw e;
+    });
+    a.get('/boom2', () => {
+      const e = new Error('new row violates check constraint');
+      e.code = '23514';
+      e.detail = 'Failing row contains (5, 1, gw, generic_sip, h, 5060, u, ROW-PASSWORD-VALUE).';
+      e._sql = 'UPDATE sip_gateways SET password = $1'; e._params = ['ROW-PASSWORD-VALUE', { token: 'JSON-TOKEN' }, true, 1.5];
+      throw e;
+    });
+    a.use(errorHandler);
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await request(a).get('/boom');
+    await request(a).get('/boom2');
+    const logged = spy.mock.calls.map(c => c.join(' ')).join('\n');
+    expect(logged).not.toMatch(/SIP-PASSWORD-VALUE|4711|PRIVATE-NAME|ROW-PASSWORD-VALUE|JSON-TOKEN/);
+    expect(logged).toMatch(/Params\s*: \[int, text\(15\), text\(18\), text\(4\), null\]/);
+    expect(logged).toMatch(/Params\s*: \[text\(18\), json, bool, num\]/);
+    expect(logged).toMatch(/Key \(tenant_id, name\)=\(<values hidden>\) already exists/);
+    expect(logged).toMatch(/Failing row contains \(<values hidden>\)/);
     spy.mockRestore();
   });
 });

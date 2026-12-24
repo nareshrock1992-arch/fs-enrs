@@ -170,6 +170,23 @@ describe('GW-2: the password is never returned (G4b)', () => {
   });
 });
 
+describe('GW-2b: the SIP password never reaches the backend log (0-G1 F2)', () => {
+  it('a duplicate gateway name (database error) is refused without logging the password', async () => {
+    const name = `gw2b_${TS}`;
+    await makeGateway(tenantA, name);
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await request(server).post('/api/v1/gateways').set(auth(tok.adminA))
+        .send({ name, host: '10.0.0.66', username: 'trunk-user', password: `LOGGED-PW-${TS}` });
+      expect(res.status).toBe(409);
+      const logged = spy.mock.calls.map(c => c.join(' ')).join('\n');
+      expect(logged).toMatch(/UNHANDLED ERROR/);
+      expect(logged).not.toContain(`LOGGED-PW-${TS}`);
+      expect(logged).not.toContain('trunk-user');
+    } finally { spy.mockRestore(); }
+  });
+});
+
 describe('GW-3: the gateway name is fixed after create (G19)', () => {
   let gw;
   const name = `gw3_${TS}`;
@@ -379,6 +396,7 @@ describe('GW-4c: a "false" racing another admin\'s "make default" keeps the new 
 
   it('the request reads "not default", waits on the row lock, the other admin commits d2 as default → d2 stays default', async () => {
     const other = await pool.connect();   // "admin Y", holding d2's row lock
+    let xDone = null;
     try {
       await other.query('BEGIN');
       await other.query(`SELECT id FROM sip_gateways WHERE id = $1 FOR UPDATE`, [d2]);
@@ -386,14 +404,14 @@ describe('GW-4c: a "false" racing another admin\'s "make default" keeps the new 
       // "admin X": an old-style edit form that re-sends false for d2 (it was not the default when opened)
       const pending = request(server).put(`/api/v1/gateways/${d2}?tenant_id=${t}`).set(auth(tok.super))
         .send({ name: `gw4c_d2_${TS}`, host: '10.0.0.91', is_default_outbound: false });
-      const xDone = pending.then(r => r);   // starts the request
+      xDone = pending.then(r => r);   // starts the request
 
       // wait until X's transaction is blocked on d2's row lock (its first, unlocked read is done)
       let waiting = false;
       for (let i = 0; i < 100 && !waiting; i++) {
         const { rows: [w] } = await query(
           `SELECT count(*)::int AS n FROM pg_stat_activity
-           WHERE wait_event_type = 'Lock' AND query ILIKE '%FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE%'`);
+           WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE%'`);
         waiting = w.n > 0;
         if (!waiting) await new Promise(r => setTimeout(r, 50));
       }
@@ -411,7 +429,35 @@ describe('GW-4c: a "false" racing another admin\'s "make default" keeps the new 
     } finally {
       await other.query('ROLLBACK').catch(() => {});
       other.release();
+      // never leave the request running into the next test or afterAll's cleanup
+      if (xDone) await xDone.catch(() => {});
     }
+  });
+});
+
+describe('GW-7: a partial update keeps the SIP domain (0-G1 F5, G21)', () => {
+  let g;
+  beforeAll(async () => {
+    g = await makeGateway(tenantA, `gw7_${TS}`);
+    await query(`UPDATE sip_gateways SET sip_domain = 'sip.keep.example' WHERE id = $1`, [g]);
+  });
+  it('an update without sip_domain keeps the stored domain', async () => {
+    const res = await request(server).put(`/api/v1/gateways/${g}`).set(auth(tok.adminA)).send({ host: '10.0.0.70' });
+    expect(res.status).toBe(200);
+    expect(res.body.sip_domain).toBe('sip.keep.example');
+    expect((await gwRow(g)).host).toBe('10.0.0.70');
+  });
+  it('a new sip_domain replaces it', async () => {
+    const res = await request(server).put(`/api/v1/gateways/${g}`).set(auth(tok.adminA)).send({ sip_domain: 'sip.new.example' });
+    expect(res.status).toBe(200);
+    expect((await gwRow(g)).sip_domain).toBe('sip.new.example');
+  });
+  it('an empty or null sip_domain clears it (the edit form sends "" or null for an empty box)', async () => {
+    expect((await request(server).put(`/api/v1/gateways/${g}`).set(auth(tok.adminA)).send({ sip_domain: '' })).status).toBe(200);
+    expect((await gwRow(g)).sip_domain).toBeNull();
+    await query(`UPDATE sip_gateways SET sip_domain = 'x.example' WHERE id = $1`, [g]);
+    expect((await request(server).put(`/api/v1/gateways/${g}`).set(auth(tok.adminA)).send({ sip_domain: null })).status).toBe(200);
+    expect((await gwRow(g)).sip_domain).toBeNull();
   });
 });
 

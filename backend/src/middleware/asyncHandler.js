@@ -17,7 +17,7 @@ export const asyncHandler = fn => (req, res, next) =>
 //   ║  PG Column : tenant_id
 //   ║  PG Detail : (none)
 //   ║  SQL       : SELECT COUNT(*)::INT AS n FROM ers_incidents WHERE ...
-//   ║  Params    : [1]
+//   ║  Params    : [int]
 //   ║  Stack     :
 //   ║    at dashboardController.js:38
 //   ║    at asyncHandler.js:2
@@ -36,6 +36,28 @@ const PG_CODE_NAMES = {
   '40001': 'serialization_failure',
   '40P01': 'deadlock_detected',
 };
+
+// SQL parameter VALUES are never logged — only their kind and length — because they can be
+// passwords (e.g. a SIP gateway password), PINs, tokens or personal data (0-G1, F2).
+function describeParam(v) {
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'num';
+  if (typeof v === 'boolean') return 'bool';
+  if (typeof v === 'bigint') return 'int';
+  if (v instanceof Date) return 'date';
+  if (Buffer.isBuffer(v)) return `bytes(${v.length})`;
+  if (Array.isArray(v)) return `array(${v.length})`;
+  if (typeof v === 'object') return 'json';
+  return `text(${String(v).length})`;
+}
+
+// PostgreSQL repeats row/key values in err.detail ("Failing row contains (…)",
+// "Key (a, b)=(x, y) already exists"). Keep the column names, hide the values.
+function safeDetail(detail) {
+  return String(detail)
+    .replace(/(Failing row contains )\([\s\S]*\)/, '$1(<values hidden>)')
+    .replace(/(Key \([\s\S]*?\))=\([\s\S]*\)/, '$1=(<values hidden>)');
+}
 
 function logError(err, req) {
   const method = req?.method  || 'UNKNOWN';
@@ -58,7 +80,7 @@ function logError(err, req) {
     lines.push(`║  PG Code   : ${err.code}  (${codeName})`);
     if (err.table)    lines.push(`║  PG Table  : ${err.table}`);
     if (err.column)   lines.push(`║  PG Column : ${err.column}`);
-    if (err.detail)   lines.push(`║  PG Detail : ${err.detail}`);
+    if (err.detail)   lines.push(`║  PG Detail : ${safeDetail(err.detail)}`);
     if (err.hint)     lines.push(`║  PG Hint   : ${err.hint}`);
     if (err.where)    lines.push(`║  PG Where  : ${err.where}`);
   }
@@ -69,9 +91,8 @@ function logError(err, req) {
     lines.push(`║  SQL       : ${sqlPreview.length > 400 ? sqlPreview.slice(0, 400) + '…' : sqlPreview}`);
   }
   if (err._params !== undefined) {
-    // password / refresh-token hashes (bcrypt "$2a$…") must not reach the logs
-    const safe = (err._params ?? []).map(v => (typeof v === 'string' && /^\$2[aby]\$/.test(v) ? '<redacted-hash>' : v));
-    lines.push(`║  Params    : ${JSON.stringify(safe)}`);
+    // kinds only, never values (see describeParam)
+    lines.push(`║  Params    : [${(err._params ?? []).map(describeParam).join(', ')}]`);
   }
 
   // Stack trace — show first 8 frames, skip node_modules
