@@ -24,6 +24,7 @@ let db;                  // answers of the (mocked) database
 const eslCommand = vi.fn((cmd) => sofia.command(cmd));
 const updates = [];
 const writes = [];
+const events = [];       // order of the M1 mark, the file write and taking the mark back
 
 function sqlAnswer(sql, params) {
   if (/^\s*SELECT \* FROM sip_gateways/.test(sql)) return { rows: [row] };
@@ -34,8 +35,19 @@ function sqlAnswer(sql, params) {
   }
   if (/pg_try_advisory_xact_lock/.test(sql)) return { rows: [{ ok: db.lockFree }] };
   if (/lock_timeout|pg_advisory_xact_lock\(/.test(sql)) db.blockingLock = sql;   // never: a waiting deploy holds no connection
-  if (/FROM sip_gateways WHERE lower\(name\)/.test(sql)) return { rows: db.sameName ? [{ id: 99 }] : [] };
+  if (/deleted_at IS NOT NULL AND last_deployed_at IS NOT NULL AND runtime_released_at IS NULL/.test(sql)) {   // R-8 (055)
+    db.previousCalls += 1; db.previousParams = params; db.previousSql = sql;
+    const held = typeof db.previousHeld === 'function' ? db.previousHeld(db.previousCalls) : db.previousHeld;
+    return { rows: held ? [{ id: 98 }] : [] };
+  }
+  if (/FROM sip_gateways WHERE name_key = lower\(\$1::text COLLATE "C"\)/.test(sql)) return { rows: db.sameName ? [{ id: 99 }] : [] };
   if (/FROM ens_campaigns c/.test(sql)) return { rows: db.campaign ? [{ campaign_id: 5 }] : [] };
+  if (/SET last_deployed_at = now\(\) WHERE id = \$1 AND last_deployed_at IS NULL RETURNING last_deployed_at::text AS mark/.test(sql)) {   // M1 mark
+    events.push('mark'); return { rows: [{ mark: 'MARK' }] };
+  }
+  if (/SET last_deployed_at = NULL WHERE id = \$1 AND last_deployed_at = \$2::timestamptz/.test(sql)) {           // M1 taken back
+    events.push(`unmark:${params[1]}`); return { rows: [] };
+  }
   if (/^\s*UPDATE sip_gateways/.test(sql)) {
     updates.push(params);
     if (params[1] === 'success' && row) row.deployed_checksum = params[3];     // kept, as the database does
@@ -55,7 +67,7 @@ vi.mock('../../services/gatewayFileWriter.js', () => ({
       throw Object.assign(new Error(opts.requireExisting.message),
         { status: 409, httpBody: { error: opts.requireExisting.message, code: opts.requireExisting.code } });
     }
-    writes.push(target);
+    writes.push(target); events.push('write');
     writeFileSync(target, xml);     // what FreeSWITCH would read
     return { filePath, ...writeResult };
   }),
@@ -102,9 +114,9 @@ beforeEach(() => {
   rmSync(ext, { recursive: true, force: true }); mkdirSync(ext, { recursive: true });
   sofia = createFakeSofia(ext);
   eslCommand.mockReset(); eslCommand.mockImplementation((cmd) => sofia.command(cmd));
-  updates.length = 0; writes.length = 0;
+  updates.length = 0; writes.length = 0; events.length = 0;
   row = { ...base }; writeResult = { changed: true, existed: true };
-  db = { lockFree: true, sameName: false, campaign: false, profilePolls: 0, profileBusyPolls: 0 };
+  db = { lockFree: true, sameName: false, campaign: false, profilePolls: 0, profileBusyPolls: 0, previousHeld: false, previousCalls: 0 };
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -662,5 +674,103 @@ describe('fix round 2: FreeSWITCH must answer before anything is written; a fail
     });
     expect((await runWithTimers(deployGateway(7))).status).toBe('failed');
     expect(at['external rescan'] - at['killgw zz_gw']).toBeGreaterThanOrEqual(UNREGISTER_SETTLE_MS);
+  });
+});
+
+// T24 — migration 055, rule R-8 (owner decision 2026-12-24): while a deleted gateway of the same name still holds it
+// (deployed, not released by D-2), the deploy is refused before any FreeSWITCH command and before any file write.
+describe('T24: R-8 — a deleted gateway still on the server blocks the deploy of its re-created name', () => {
+  const R8 = { status: 409, httpBody: { code: 'PREVIOUS_GATEWAY_STILL_ON_SERVER' } };
+
+  it('refused before FreeSWITCH is asked anything: no command, no file, refusal recorded', async () => {
+    await loadInto(sofia, base);
+    db.previousHeld = true;
+    row = { ...base, host: '10.0.0.3' };
+    const err = await deployGateway(7).catch(e => e);
+    expect(err).toMatchObject(R8);
+    expect(err.httpBody.error).toMatch(/A deleted gateway named "zz_gw" is still set up on FreeSWITCH/);
+    expect(eslCommand).not.toHaveBeenCalled();                       // not even "sofia status"
+    expect(writes).toEqual([]);
+    expect(sofia.loaded.get('zz_gw').proxy).toBe('10.0.0.1:5060');   // the old gateway keeps running
+    expect(updates.at(-1)).toEqual([7, err.httpBody.error]);          // deploy_state 'refused' + message
+    expect(db.previousParams).toEqual(['zz_gw', 7]);                  // by name key, excluding the gateway itself
+  });
+
+  it('checked again under the server lock right before the write: no write, no reload, no removal', async () => {
+    await loadInto(sofia, base);
+    db.previousHeld = (n) => n >= 2;                                  // appears between the two checks
+    row = { ...base, host: '10.0.0.3' };
+    await expect(deployGateway(7)).rejects.toMatchObject(R8);
+    expect(writes).toEqual([]);
+    const sent = eslCommand.mock.calls.map(c => c[0]);
+    expect(sent.every(c => c.startsWith('sofia status'))).toBe(true);  // only the read-only question
+    expect(killed()).toBe(false);
+  });
+
+  it('a repeated deploy is refused the same way; once released (D-2) the deploy proceeds normally', async () => {
+    db.previousHeld = true;
+    await expect(deployGateway(7)).rejects.toMatchObject(R8);
+    await expect(deployGateway(7)).rejects.toMatchObject(R8);         // locks were let go: not "busy"
+    db.previousHeld = false;
+    writeResult = { changed: true, existed: false };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+  });
+
+  it('an active gateway of the same name still gives GATEWAY_NAME_IN_USE (unchanged)', async () => {
+    await loadInto(sofia, base);
+    db.sameName = true;
+    await expect(deployGateway(7)).rejects.toMatchObject({ httpBody: { code: 'GATEWAY_NAME_IN_USE' } });
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('T24 (review fixes): R-8 query, FreeSWITCH down, and the M1 "file may exist" mark', () => {
+  const R8 = { status: 409, httpBody: { code: 'PREVIOUS_GATEWAY_STILL_ON_SERVER' } };
+
+  it('the R-8 query excludes the gateway itself and only counts a deleted gateway deployed at or after this one (H1)', async () => {
+    db.previousHeld = true;
+    await expect(deployGateway(7)).rejects.toMatchObject(R8);
+    expect(db.previousSql).toMatch(/id <> \$2/);
+    expect(db.previousSql).toMatch(/last_deployed_at >= COALESCE\(\(SELECT g\.last_deployed_at FROM sip_gateways g WHERE g\.id = \$2\), '-infinity'::timestamptz\)/);
+    expect(db.previousSql).toMatch(/runtime_released_at IS NULL/);
+  });
+
+  it('FreeSWITCH not answering does not matter: R-8 answers first and nothing is sent', async () => {
+    db.previousHeld = true;
+    eslCommand.mockImplementation(async () => { throw new Error('ESL not connected'); });
+    await expect(deployGateway(7)).rejects.toMatchObject(R8);
+    expect(eslCommand).not.toHaveBeenCalled();
+  });
+
+  it('M1: a first deploy marks the gateway (committed) before the file is written', async () => {
+    row = { ...base, last_deployed_at: null };
+    writeResult = { changed: true, existed: false };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(events).toEqual(['mark', 'write']);
+  });
+
+  it('M1: a gateway deployed before is not marked again', async () => {
+    row = { ...base, last_deployed_at: '2026-12-01T00:00:00Z' };
+    writeResult = { changed: true, existed: false };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(events).toEqual(['write']);
+  });
+
+  it('M1: when the file writer refuses (nothing written) the mark is taken back', async () => {
+    row = { ...base, last_deployed_at: null };
+    const { writeGatewayFile } = await import('../../services/gatewayFileWriter.js');
+    writeGatewayFile.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('folder'), { status: 409, httpBody: { error: 'folder not ready', code: 'PROFILE_FOLDER_NOT_READY' } });
+    });
+    await expect(deployGateway(7)).rejects.toMatchObject({ status: 409, httpBody: { code: 'PROFILE_FOLDER_NOT_READY' } });
+    expect(events).toEqual(['mark', 'unmark:MARK']);
+  });
+
+  it('M1: an unexpected writer error keeps the mark (a file may exist)', async () => {
+    row = { ...base, last_deployed_at: null };
+    const { writeGatewayFile } = await import('../../services/gatewayFileWriter.js');
+    writeGatewayFile.mockImplementationOnce(async () => { throw new Error('EIO'); });
+    await expect(deployGateway(7)).rejects.toThrow('EIO');
+    expect(events).toEqual(['mark']);
   });
 });

@@ -39,6 +39,20 @@ const lockTenantGateways = (tq, tenantId) => tq(
 const apiError = (status, code, message, extra = {}) =>
   Object.assign(new Error(message), { status, httpBody: { error: message, code, ...extra } });
 
+// Migration 055 (owner decision 5): a gateway name is a FreeSWITCH runtime name, one per server across
+// all tenants (case-insensitive). The database is the authority; this check only gives a clear answer.
+// The answer never says which tenant holds the name.
+const NAME_TAKEN_MESSAGE =
+  'This gateway name is already used on this FreeSWITCH server. Choose another name.';
+const nameTaken = () => apiError(409, 'GATEWAY_NAME_TAKEN', NAME_TAKEN_MESSAGE);
+const NAME_CONSTRAINTS = new Set([
+  'sip_gateways_runtime_name_unique',   // 23505: another active gateway has this name
+  'sip_gateways_runtime_name_owner',    // 23P01: another tenant holds this name (active or deleted but deployed)
+  'sip_gateways_active_name_unique',    // 23505: same tenant, same name (046)
+]);
+export const isNameConflict = (err) =>
+  (err?.code === '23505' || err?.code === '23P01') && NAME_CONSTRAINTS.has(err?.constraint);
+
 // GET /api/v1/gateways
 export const listGateways = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
@@ -64,17 +78,35 @@ export const createGateway = asyncHandler(async (req, res) => {
       await tq(`UPDATE sip_gateways SET is_default_outbound = false
                 WHERE tenant_id = $1 AND is_default_outbound = true AND deleted_at IS NULL`, [tenantId]);
     }
-    const { rows: [row] } = await tq(
-      `INSERT INTO sip_gateways
-         (tenant_id, name, type, host, port, username, password, register,
-          caller_id_in_from, sip_domain, is_default_outbound, is_active)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-       RETURNING ${PUBLIC_COLUMNS}`,
-      [tenantId, d.name, d.type, d.host, d.port, d.username, d.password,
-       d.register, d.caller_id_in_from, d.sip_domain ?? null,
-       d.is_default_outbound, d.is_active]
+    // Held = an active gateway of any tenant, or another tenant's deleted gateway whose file may still
+    // run on FreeSWITCH (deployed, not yet released by D-2). The tenant's own deleted gateways do not
+    // block re-creating the name.
+    const { rows: [held] } = await tq(
+      `SELECT 1 FROM sip_gateways
+        WHERE name_key = lower($1::text COLLATE "C")
+          AND (deleted_at IS NULL
+               OR (tenant_id IS DISTINCT FROM $2 AND last_deployed_at IS NOT NULL AND runtime_released_at IS NULL))
+        LIMIT 1`,
+      [d.name, tenantId]
     );
-    return row;
+    if (held) throw nameTaken();
+    try {
+      const { rows: [row] } = await tq(
+        `INSERT INTO sip_gateways
+           (tenant_id, name, type, host, port, username, password, register,
+            caller_id_in_from, sip_domain, is_default_outbound, is_active)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         RETURNING ${PUBLIC_COLUMNS}`,
+        [tenantId, d.name, d.type, d.host, d.port, d.username, d.password,
+         d.register, d.caller_id_in_from, d.sip_domain ?? null,
+         d.is_default_outbound, d.is_active]
+      );
+      return row;
+    } catch (err) {
+      // A parallel create won the name between the check and the INSERT: the database refused it.
+      if (isNameConflict(err)) throw nameTaken();
+      throw err;
+    }
   });
 
   res.status(201).json(gw);
@@ -179,14 +211,33 @@ export const updateGateway = asyncHandler(async (req, res) => {
 });
 
 // DELETE /api/v1/gateways/:id
+//
+// Review fix M2 (migration 055): a gateway is not deleted while it is being deployed. The deploy holds
+// the per-name try-lock until FreeSWITCH has been reloaded and the result recorded; deleting in between
+// could leave a written file that its deleted row does not reserve. A try-lock: never waits.
 export const deleteGateway = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
-  const { rowCount } = await query(
-    `UPDATE sip_gateways SET deleted_at = now(), is_active = false
-     WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
-    [req.params.id, tenantId]
-  );
-  if (!rowCount) return res.status(404).json({ error: 'Gateway not found' });
+  const deleted = await withTransaction(async tq => {
+    const { rows: [gw] } = await tq(
+      `SELECT id, name FROM sip_gateways
+       WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
+      [req.params.id, tenantId]
+    );
+    if (!gw) return false;
+    const { rows: [lock] } = await tq(
+      `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1))) AS ok`, [gw.name]);
+    if (!lock?.ok) {
+      throw apiError(409, 'GATEWAY_DEPLOY_RUNNING',
+        `Gateway "${gw.name}" is being deployed right now. Nothing was deleted. Wait a few seconds and try again.`);
+    }
+    const { rowCount } = await tq(
+      `UPDATE sip_gateways SET deleted_at = now(), is_active = false
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [gw.id]
+    );
+    return rowCount > 0;
+  });
+  if (!deleted) return res.status(404).json({ error: 'Gateway not found' });
   res.status(204).end();
 });
 

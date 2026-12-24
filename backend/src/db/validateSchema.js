@@ -33,10 +33,11 @@ const REQUIRED = {
     'status', 'started_at', 'ended_at', 'tenant_id', 'created_at', 'updated_at',
     'deleted_at',
   ],
-  // Migration 054 (0-G1 gateway safety): new code must not run without it.
+  // Migrations 054 (0-G1 gateway safety) and 055 (global gateway names): new code must not run without them.
   sip_gateways: [
     'id', 'tenant_id', 'name', 'host', 'password', 'is_active', 'is_default_outbound', 'deleted_at',
     'sip_profile', 'deploy_state', 'deploy_message', 'deployed_file', 'deployed_checksum', 'config_version',
+    'name_key', 'runtime_released_at',
   ],
   freeswitch_servers: [
     'id', 'name', 'deployment_model', 'connection_mode', 'adopted_at', 'deleted_at',

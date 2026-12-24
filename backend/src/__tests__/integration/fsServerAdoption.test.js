@@ -255,6 +255,151 @@ describe('SRV-5: adoption', () => {
     expect(statSync(fileOf(gw.name)).mode & 0o777).toBe(0o640);
   });
 
+  // T21 — migration 055, rule R-8 (owner decision 2026-12-24): a deleted, deployed gateway keeps its FreeSWITCH name and
+  // file until D-2 has removed the file; a re-created gateway of the same tenant is saved but never deployed over it.
+  // The D-2 rule R-1 ("no ACTIVE DEPLOYED row of that name") is checked with the query D-2 is to use.
+  const OWNER_SQL = `SELECT count(*)::int AS n FROM sip_gateways
+                      WHERE name_key = lower($1::text COLLATE "C") AND deleted_at IS NULL AND last_deployed_at IS NOT NULL`;
+  const T21_FS_COMMANDS = /^(reloadxml|sofia profile .* (killgw|rescan))/;
+
+  it('T21: a re-created gateway is saved, its deploy refused; the old file and running gateway are untouched until D-2', async () => {
+    const r1 = await makeGateway(`srv_t21_${TS}`);
+    expect((await deploy(r1.id)).body).toMatchObject({ status: 'success', verified: true });
+    const file = fileOf(r1.name);
+    const before = readFileSync(file, 'utf8');
+    expect((await request(server).delete(`/api/v1/gateways/${r1.id}`).set(auth(tok.admin))).status).toBe(204);
+
+    // the same tenant adds the name again: allowed (database level)
+    const r2 = await request(server).post('/api/v1/gateways').set(auth(tok.admin)).send({ name: r1.name, host: '10.0.0.77' });
+    expect(r2.status).toBe(201);
+    // another tenant cannot take the name (active row and reserved deleted row)
+    const { rows: [{ id: other }] } = await query(
+      `INSERT INTO tenants (name, code, is_active) VALUES ($1,$2,true) RETURNING id`, [`SRV-T21-${TS}`, `srv-t21-${TS}`]);
+    try {
+      const code = await query(`INSERT INTO sip_gateways (tenant_id, name, host) VALUES ($1,$2,'10.0.0.8')`, [other, r1.name.toUpperCase()])
+        .then(() => null, (e) => e.code);
+      expect(['23505', '23P01']).toContain(code);
+    } finally { await query(`DELETE FROM tenants WHERE id = $1`, [other]); }
+
+    eslCommand.mockClear();
+    for (let i = 0; i < 2; i++) {                                    // a repeated deploy is refused the same way
+      const res = await deploy(r2.body.id);
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('PREVIOUS_GATEWAY_STILL_ON_SERVER');
+      expect(res.body.error).toContain(`A deleted gateway named "${r1.name}" is still set up on FreeSWITCH`);
+    }
+    expect(eslCommand).not.toHaveBeenCalled();                      // no reloadxml, killgw, rescan — not even a status question
+    expect(readFileSync(file, 'utf8')).toBe(before);                // no overwrite
+    expect(sofia.loaded.get(r1.name).proxy).toMatch(/^10\.0\.0\.5:/); // FreeSWITCH still runs the old settings
+    const old = await gwRow(r1.id);
+    expect(old.deleted_at).not.toBeNull();
+    expect(old.runtime_released_at).toBeNull();                     // reservation kept
+    const fresh = await gwRow(r2.body.id);
+    expect(fresh).toMatchObject({ deploy_state: 'refused', last_deployed_at: null });
+
+    // R-1: the saved but never-deployed gateway does not block the clean-up
+    expect((await query(OWNER_SQL, [r1.name])).rows[0].n).toBe(0);
+
+    // simulated D-2: file removed, FreeSWITCH no longer runs the gateway, only then the release
+    rmSync(file);
+    sofia.loaded.delete(r1.name);
+    await query(`UPDATE sip_gateways SET runtime_released_at = now() WHERE id = $1`, [r1.id]);
+    const ok = await deploy(r2.body.id);
+    expect(ok.body).toMatchObject({ status: 'success', verified: true });
+    expect(readFileSync(file, 'utf8')).toContain('10.0.0.77');
+    expect(sofia.loaded.get(r1.name).proxy).toMatch(/^10\.0\.0\.77:/);
+    expect((await query(OWNER_SQL, [r1.name])).rows[0].n).toBe(1);  // now the new gateway owns the file
+  });
+
+  it('T21 failure cases: a legacy deleted gateway without checksum and two reserved rows still guard; FreeSWITCH is not asked', async () => {
+    const name = `srv_t21b_${TS}`;
+    await query(`INSERT INTO sip_gateways (tenant_id, name, host, is_active, last_deployed_at, deployed_checksum, deleted_at)
+                 VALUES ($1,$2,'10.0.0.5',false,now(),NULL,now()), ($1,$2,'10.0.0.6',false,now(),NULL,now())`, [tenant, name]);
+    const r2 = await makeGateway(name);
+    eslCommand.mockClear();
+    const res = await deploy(r2.id);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('PREVIOUS_GATEWAY_STILL_ON_SERVER');
+    expect(eslCommand.mock.calls.map(c => c[0]).filter(c => T21_FS_COMMANDS.test(c))).toEqual([]);
+    expect(eslCommand).not.toHaveBeenCalled();
+    expect(existsSync(fileOf(name))).toBe(false);
+    // releasing only one of the two reserved rows is not enough
+    await query(`UPDATE sip_gateways SET runtime_released_at = now() WHERE id = (SELECT min(id) FROM sip_gateways WHERE name = $1 AND deleted_at IS NOT NULL)`, [name]);
+    expect((await deploy(r2.id)).body.code).toBe('PREVIOUS_GATEWAY_STILL_ON_SERVER');
+  });
+
+  it('T21 legacy pair (review fix H1): a gateway re-created and deployed BEFORE 055 owns its file; its redeploy works, the old row stays reserved', async () => {
+    const name = `srv_t21l_${TS}`;
+    const { rows: [old] } = await query(
+      `INSERT INTO sip_gateways (tenant_id, name, host, is_active, last_deployed_at, deleted_at)
+       VALUES ($1,$2,'10.0.0.5',false, now() - interval '2 hours', now() - interval '90 minutes') RETURNING id`, [tenant, name]);
+    const { rows: [r2] } = await query(
+      `INSERT INTO sip_gateways (tenant_id, name, host, password, is_active, last_deployed_at)
+       VALUES ($1,$2,'10.0.0.66',$3,true, now() - interval '1 hour') RETURNING *`, [tenant, name, `pw-${TS}`]);
+    writeFileSync(fileOf(name), generateGatewayXml(r2));                 // what the old silent overwrite left behind
+    const res = await deploy(r2.id);
+    expect(res.body).toMatchObject({ status: 'success', verified: true });
+    expect(readFileSync(fileOf(name), 'utf8')).toContain('10.0.0.66');
+    expect((await gwRow(old.id)).runtime_released_at).toBeNull();        // still reserved, nothing released
+    // the other way round (the deleted one deployed later) is still refused
+    const name2 = `srv_t21m_${TS}`;
+    const { rows: [r2b] } = await query(
+      `INSERT INTO sip_gateways (tenant_id, name, host, is_active, last_deployed_at)
+       VALUES ($1,$2,'10.0.0.67',true, now() - interval '3 hours') RETURNING id`, [tenant, name2]);
+    await query(`UPDATE sip_gateways SET is_active = false WHERE id = $1`, [r2b.id]);
+    await query(`INSERT INTO sip_gateways (tenant_id, name, host, is_active, last_deployed_at, deleted_at)
+                 VALUES ($1,$2,'10.0.0.5',false, now() - interval '1 hour', now())`, [tenant, name2]);
+    await query(`UPDATE sip_gateways SET is_active = true WHERE id = $1`, [r2b.id]);
+    eslCommand.mockClear();
+    expect((await deploy(r2b.id)).body.code).toBe('PREVIOUS_GATEWAY_STILL_ON_SERVER');
+    expect(eslCommand).not.toHaveBeenCalled();
+  });
+
+  it('M1 on a real database: during a first deploy the gateway is already marked when FreeSWITCH is reloaded', async () => {
+    const r = await makeGateway(`srv_m1_${TS}`);
+    let seen = 'not checked';
+    eslCommand.mockImplementation(async (cmd) => {
+      if (cmd === 'reloadxml') seen = (await gwRow(r.id)).last_deployed_at;   // file written, final update not yet run
+      return sofia.command(cmd);
+    });
+    let res;
+    try { res = await deploy(r.id); } finally { eslCommand.mockImplementation((cmd) => sofia.command(cmd)); }
+    expect(res.body).toMatchObject({ status: 'success', verified: true });
+    expect(seen).toBeInstanceOf(Date);
+  });
+
+  it('T21 concurrency: while D-2 (simulated) holds the name lock, a deploy is refused at once as busy; afterwards it is not busy', async () => {
+    const r = await makeGateway(`srv_t21c_${TS}`);
+    const cleanup = await pool.connect();
+    try {
+      await cleanup.query('BEGIN');
+      await cleanup.query(`SELECT pg_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1)))`, [r.name]);
+      const t0 = Date.now();
+      const busy = await deploy(r.id);
+      expect(busy.status).toBe(409);
+      expect(busy.body.code).toBe('GATEWAY_DEPLOY_RUNNING');
+      expect(Date.now() - t0).toBeLessThan(5000);                         // try-lock: no waiting, no deadlock
+      expect(existsSync(fileOf(r.name))).toBe(false);
+      await cleanup.query('COMMIT');
+    } finally { await cleanup.query('ROLLBACK').catch(() => {}); cleanup.release(); }
+    expect((await deploy(r.id)).body).toMatchObject({ status: 'success', verified: true });
+    expect((await gwRow(r.id)).last_deployed_at).not.toBeNull();
+  });
+
+  it('T24: R-8 does not fire for a deleted never-deployed gateway, nor for a released one', async () => {
+    const never = `srv_t24a_${TS}`;
+    const g0 = await makeGateway(never);
+    await query(`UPDATE sip_gateways SET deleted_at = now(), is_active = false WHERE id = $1`, [g0.id]);   // never deployed
+    const g1 = await makeGateway(never);
+    expect((await deploy(g1.id)).body).toMatchObject({ status: 'success', verified: true });
+
+    const released = `srv_t24b_${TS}`;
+    await query(`INSERT INTO sip_gateways (tenant_id, name, host, is_active, last_deployed_at, deleted_at, runtime_released_at)
+                 VALUES ($1,$2,'10.0.0.5',false,now(),now(),now())`, [tenant, released]);
+    const g2 = await makeGateway(released);
+    expect((await deploy(g2.id)).body).toMatchObject({ status: 'success', verified: true });
+  });
+
   it('D-1: an edited gateway is really applied in FreeSWITCH (removed, then loaded again)', async () => {
     expect(sofia.loaded.get(gw.name)?.proxy).toMatch(/:5060$/);
     await query(`UPDATE sip_gateways SET host = '10.9.9.9', port = 5099 WHERE id = $1`, [gw.id]);
@@ -424,6 +569,8 @@ describe('SRV-5: adoption', () => {
       const later = await deploy(g.id);                       // FreeSWITCH answers again
       expect(later.status).toBe(409);
       expect(later.body.code).toBe('GATEWAY_NAME_IN_USE');
+      // review fix round 2 (M1): the writer refused and wrote nothing, so the "a file may exist" mark is taken back
+      expect((await gwRow(g.id)).last_deployed_at).toBeNull();
       expect(eslCommand.mock.calls.map(c => c[0]).some(c => c.includes('killgw'))).toBe(false);
       expect(sofia.loaded.get(g.name).username).toBe('theirs');
     } finally { sofia.loaded.delete(g.name); }
