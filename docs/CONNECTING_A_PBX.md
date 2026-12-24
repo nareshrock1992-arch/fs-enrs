@@ -57,33 +57,94 @@ FreeSWITCH XML editing:
    The deploy button reports **Live** only after independently confirming
    via `sofia status gateway <name>` that FreeSWITCH picked it up — not
    just that the file was written — and that FreeSWITCH is running the
-   saved host, port, username and register setting.
+   saved host, port, username, realm, register setting and SIP profile.
 
    **Deploying an edited gateway** (D-1): a rescan alone does not refresh a
-   gateway FreeSWITCH has already loaded, so FS-ENRS removes that one gateway
-   (`sofia profile external killgw <name>`), waits for it to go, and loads it
-   again. For a registering gateway it first waits about 3 seconds, so the old
-   gateway's un-REGISTER reaches the provider before the new REGISTER (with
-   the same contact, a late un-REGISTER could cancel the new registration and
-   leave inbound calls silently dead). In total the gateway is away for about
-   4 to 5 seconds: new outbound
-   **and inbound** calls on **that trunk** can fail during that time; calls
-   already up stay up, and other gateways are not touched. The external
-   profile is never restarted. Deploying a gateway whose file did not change
-   does not re-register it. Avoid pressing Deploy repeatedly: many REGISTERs
-   in a row can trip a provider's flood limit.
+   gateway FreeSWITCH has already loaded. So FS-ENRS, in this order:
+   1. asks FreeSWITCH whether it runs a gateway with this name (`sofia status
+      gateway <name>`, asked at most twice). If FreeSWITCH does not answer,
+      the deploy is refused and nothing is written ("FS-ENRS could not ask
+      FreeSWITCH whether it runs a gateway named …"): without the answer
+      FS-ENRS cannot tell whose a running gateway is, or whether a change
+      would really be applied;
+   2. writes the file and asks FreeSWITCH to read its XML (`reloadxml`). If
+      FreeSWITCH reports an error in any XML file on the server, the deploy
+      stops and fails: the running gateway is left exactly as it is
+      ("FreeSWITCH could not read its configuration"). FreeSWITCH reports
+      this as `+OK [<error>]`; only `+OK [Success]` counts. FreeSWITCH's own
+      error line goes to the backend log for the operator. The saved settings
+      stay in the file; the next deploy that succeeds applies them;
+   3. removes that one gateway (`sofia profile external killgw <name>`) and
+      waits for it to go;
+   4. for a registering gateway, waits about 3 more seconds, so the old
+      gateway's un-REGISTER reaches the provider before the new REGISTER (with
+      the same contact, a late un-REGISTER could cancel the new registration
+      and leave inbound calls silently dead). These waits are kept also when
+      FreeSWITCH does not confirm the removal;
+   5. loads it again (`sofia profile external rescan`) and checks the live
+      settings.
+
+   The gateway is away for about 3 to 4 seconds (measured on the test
+   FreeSWITCH: deploy about 3.6 s): new outbound **and inbound** calls on
+   **that trunk** can fail during that time; calls already up stay up, and
+   other gateways are not touched. The external profile is never restarted.
+
+   Steps 3 and 4 run only when FreeSWITCH already runs the gateway and FS-ENRS
+   has not confirmed that it runs the gateway's current settings: the file
+   changed, the last deploy did not succeed (for example an XML error
+   elsewhere on the server, or FreeSWITCH did not answer), FreeSWITCH runs
+   other settings than saved, or the gateway is failing to register. FS-ENRS
+   records the settings as confirmed only after a deploy that succeeded, so a
+   gateway deployed by an earlier FS-ENRS version is removed and loaded again
+   once (a registering gateway re-registers), at its next deploy. Otherwise
+   steps 3 and 4 are skipped: the gateway is left alone and keeps its
+   registration. Avoid pressing Deploy repeatedly: many REGISTERs in a row can
+   trip a provider's flood limit.
+
+   **One gateway change at a time:** gateway deploys from FS-ENRS run one
+   after the other on the external SIP profile. A deploy of another gateway
+   waits for its turn — up to 20 seconds, without holding a database
+   connection — so it can never load a gateway in the middle of another
+   one's 3-second wait. At most 3 deploys wait at the same time in one
+   backend; one more is refused straight away. A deploy that still cannot
+   start is refused with nothing changed ("FreeSWITCH is still applying
+   another gateway change"). When its turn comes, the gateway is read again:
+   if it was switched off, deleted or renamed meanwhile, nothing is written.
+   This covers deploys from the gateway screen only. A rescan started
+   elsewhere — the Super Admin Configuration Center when it applies a gateway
+   file, a command at the FreeSWITCH console, or another tool — does not wait
+   its turn: do not run those while a gateway is being deployed.
 
    The deploy refuses, and changes nothing, when:
    - the name is `_all_` (FreeSWITCH reads it as "every gateway");
+   - FreeSWITCH does not answer when asked whether it runs a gateway with
+     this name (step 1);
    - FreeSWITCH already runs a gateway with this name that FS-ENRS did not
-     write (in another SIP profile, without an FS-ENRS file, or also defined
-     in another file of the profile folder), or another
-     gateway in FS-ENRS (also in another tenant) has the same name —
-     gateway names must be unique on the FreeSWITCH server;
+     write: in another SIP profile, or without an FS-ENRS file;
+   - another FreeSWITCH SIP profile file defines a gateway with this name.
+     FS-ENRS reads (never changes) the `*.xml` files of the SIP profiles
+     folder: the profile files themselves (e.g. `external.xml`, with gateways
+     inside `<gateways>`) and the files one folder down (`external/*.xml`,
+     `internal/*.xml`, …), with the name anywhere in the `<gateway>` tag. When
+     FreeSWITCH runs the gateway, a file there that cannot be checked — a
+     link, a special file (such as a pipe), a file over 1 MB or not readable
+     by FS-ENRS, a folder it cannot read, or more than 10,000 to check — also
+     stops the deploy ("cannot be checked"); for a gateway FreeSWITCH does not
+     run yet the deploy goes ahead and the backend log lists what could not be
+     checked. The backend log also names the file behind a refusal (the
+     message on the screen names no server file). Files starting with "." are
+     not looked at (FreeSWITCH does not load them). Not checked: includes that
+     point outside these folders or deeper than one folder down, gateways in
+     the directory (user) configuration, and gateways loaded through
+     `mod_xml_curl` — keep FS-ENRS gateway names out of those;
+   - another gateway in FS-ENRS (also in another tenant) has the same name —
+     gateway names must be unique on the FreeSWITCH server (a check when a
+     gateway is created is a separate owner decision);
    - an ENS campaign (queued, running or paused) still has calls to place
      through the gateway — deploy after it finishes (ERS calls are not
      checked: avoid deploying a trunk edit during an emergency);
-   - the same gateway is being deployed already.
+   - the same gateway is being deployed already, or another gateway change
+     did not finish within 20 seconds (or 3 deploys were already waiting).
 
    Keep gateway names unique on the FreeSWITCH server.
 

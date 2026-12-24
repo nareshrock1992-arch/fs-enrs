@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { createHash } from 'crypto';
 import { createFakeSofia } from '../fixtures/fakeSofia.js';
 import { generateGatewayXml } from '../../utils/gatewayXmlGenerator.js';
 
@@ -26,10 +27,20 @@ const writes = [];
 
 function sqlAnswer(sql, params) {
   if (/^\s*SELECT \* FROM sip_gateways/.test(sql)) return { rows: [row] };
+  if (/pg_try_advisory_xact_lock\(hashtext\('fs-enrs:gateway-reload'\)/.test(sql)) {
+    db.profilePolls += 1;
+    if (db.profileBusy || db.profilePolls <= db.profileBusyPolls) { db.onProfileBusy?.(db.profilePolls); return { rows: [{ ok: false }] }; }
+    db.profileLocked = params[0]; return { rows: [{ ok: true }] };
+  }
   if (/pg_try_advisory_xact_lock/.test(sql)) return { rows: [{ ok: db.lockFree }] };
+  if (/lock_timeout|pg_advisory_xact_lock\(/.test(sql)) db.blockingLock = sql;   // never: a waiting deploy holds no connection
   if (/FROM sip_gateways WHERE lower\(name\)/.test(sql)) return { rows: db.sameName ? [{ id: 99 }] : [] };
   if (/FROM ens_campaigns c/.test(sql)) return { rows: db.campaign ? [{ campaign_id: 5 }] : [] };
-  if (/^\s*UPDATE sip_gateways/.test(sql)) { updates.push(params); return { rows: [] }; }
+  if (/^\s*UPDATE sip_gateways/.test(sql)) {
+    updates.push(params);
+    if (params[1] === 'success' && row) row.deployed_checksum = params[3];     // kept, as the database does
+    return { rows: [] };
+  }
   return { rows: [] };
 }
 vi.mock('../../db/pool.js', () => ({
@@ -48,17 +59,29 @@ vi.mock('../../services/gatewayFileWriter.js', () => ({
     writeFileSync(target, xml);     // what FreeSWITCH would read
     return { filePath, ...writeResult };
   }),
-  // The real one reads the folder bounded and without following links (gatewayFileWriter tests).
-  otherFileDefinesGateway: vi.fn(async (dir, name, ownBase) => readdirSync(ext)
-    .filter(f => f !== ownBase && f.endsWith('.xml'))
-    .some(f => new RegExp(`<gateway\\s+name="${name}"`, 'i').test(readFileSync(path.join(ext, f), 'utf8'))) && 'defined'),
+  // The real one reads the SIP profiles tree bounded and without following links (gatewayFileWriter
+  // tests). Here: a file named "zz_unreadable.xml" stands for one that cannot be checked.
+  otherFileDefinesGateway: vi.fn(async (dir, name, ownBase, { strict = true, report = {} } = {}) => {
+    const files = readdirSync(ext).filter(f => f !== ownBase && f.endsWith('.xml'));
+    const definer = files.find(f => new RegExp(`<gateway\\b[^>]*\\bname="${name}"`, 'i').test(readFileSync(path.join(ext, f), 'utf8')));
+    if (definer) { report.definedIn = `${dir}/${definer}`; return 'defined'; }
+    if (!files.includes('zz_unreadable.xml')) return false;
+    (report.unchecked ??= []).push(`${dir}/zz_unreadable.xml`);
+    return strict ? 'unchecked' : false;
+  }),
 }));
 vi.mock('../../services/eslService.js', () => ({ eslCommand: (cmd) => eslCommand(cmd) }));
 
-const { deployGateway, parseGatewayStatus, liveMatches, gatewayNameAllowed, UNREGISTER_SETTLE_MS } = await import('../../services/gatewayDeployment.js');
+const { deployGateway, parseGatewayStatus, liveMatches, gatewayNameAllowed, UNREGISTER_SETTLE_MS, GATEWAY_LOAD_WAIT_MS, deployLimits } = await import('../../services/gatewayDeployment.js');
+const { otherFileDefinesGateway } = await import('../../services/gatewayFileWriter.js');
+const { logger } = await import('../../infrastructure/logger.js');
 
 const base = { id: 7, name: 'zz_gw', type: 'generic_sip', host: '10.0.0.1', port: 5060, username: 'u1',
   password: 'pw-not-logged', register: true, caller_id_in_from: false, is_active: true };
+// What FS-ENRS last verified FreeSWITCH runs (fix round 2): base was deployed and verified before.
+// The file's "Generated:" time is not part of it.
+const checksumOf = (gw) => createHash('sha256').update(generateGatewayXml(gw).replace(/^ {2}Generated: [^\n]*\n/m, '')).digest('hex');
+base.deployed_checksum = checksumOf(base);
 
 function loadInto(fake, gw) {
   writeFileSync(path.join(ext, `${gw.name}.xml`), generateGatewayXml(gw));
@@ -81,7 +104,7 @@ beforeEach(() => {
   eslCommand.mockReset(); eslCommand.mockImplementation((cmd) => sofia.command(cmd));
   updates.length = 0; writes.length = 0;
   row = { ...base }; writeResult = { changed: true, existed: true };
-  db = { lockFree: true, sameName: false, campaign: false };
+  db = { lockFree: true, sameName: false, campaign: false, profilePolls: 0, profileBusyPolls: 0 };
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -136,9 +159,12 @@ describe('deployGateway reload (D-1)', () => {
     expect(sofia.loaded.get('zz_gw')).toMatchObject({ proxy: '10.0.0.3:5099', realm: '10.0.0.3' });
     const c = cmds();
     expect(c.indexOf('sofia profile external killgw zz_gw')).toBeGreaterThan(-1);
-    expect(c.indexOf('sofia profile external killgw zz_gw')).toBeLessThan(c.indexOf('reloadxml'));
+    // audit F1: FreeSWITCH reads the XML first; only then is the gateway removed and loaded again
+    expect(c.indexOf('reloadxml')).toBeLessThan(c.indexOf('sofia profile external killgw zz_gw'));
+    expect(c.indexOf('sofia profile external killgw zz_gw')).toBeLessThan(c.indexOf('sofia profile external rescan'));
     expect(c.some(x => /profile external (restart|stop)/.test(x))).toBe(false);
-    expect(updates.at(-1)).toEqual([7, 'success', null]);
+    expect(updates.at(-1).slice(0, 3)).toEqual([7, 'success', null]);
+    expect(updates.at(-1)[3]).toBe(checksumOf(row));    // fix round 2: recorded as what FreeSWITCH was verified to run
   });
 
   it('a registering gateway: the new one is loaded only after the old one had time to UN-REGISTER (review R2-1)', async () => {
@@ -147,7 +173,7 @@ describe('deployGateway reload (D-1)', () => {
     const at = {};
     eslCommand.mockImplementation((cmd) => { at[cmd.split(' ').slice(-2).join(' ')] ??= Date.now(); return sofia.command(cmd); });
     expect((await runWithTimers(deployGateway(7))).status).toBe('success');
-    expect(at['reloadxml'] - at['killgw zz_gw']).toBeGreaterThanOrEqual(UNREGISTER_SETTLE_MS);
+    expect(at['external rescan'] - at['killgw zz_gw']).toBeGreaterThanOrEqual(UNREGISTER_SETTLE_MS);
   });
 
   it('a gateway that does not register is loaded again without that wait', async () => {
@@ -157,7 +183,7 @@ describe('deployGateway reload (D-1)', () => {
     const at = {};
     eslCommand.mockImplementation((cmd) => { at[cmd.split(' ').slice(-2).join(' ')] ??= Date.now(); return sofia.command(cmd); });
     expect((await runWithTimers(deployGateway(7))).status).toBe('success');
-    expect(at['reloadxml'] - at['killgw zz_gw']).toBeLessThan(UNREGISTER_SETTLE_MS);
+    expect(at['external rescan'] - at['killgw zz_gw']).toBeLessThan(UNREGISTER_SETTLE_MS);
   });
 
   it('without the fix FreeSWITCH would keep the old settings (the fake reproduces D-1)', async () => {
@@ -172,6 +198,7 @@ describe('deployGateway reload (D-1)', () => {
     row = { ...base, password: 'new-pw' };
     expect((await runWithTimers(deployGateway(7))).status).toBe('success');
     expect(cmds()).toContain('sofia profile external killgw zz_gw');
+    expect(sofia.loaded.get('zz_gw').password).toBe('new-pw');          // what FreeSWITCH really runs now
   });
 
   it('an unchanged, correctly loaded gateway is not dropped', async () => {
@@ -196,7 +223,8 @@ describe('deployGateway reload (D-1)', () => {
     const res = await runWithTimers(deployGateway(7));
     expect(res).toMatchObject({ status: 'failed', reloaded: true, verified: false });
     expect(res.verify_message).toMatch(/had not finished removing the old gateway "zz_gw", so the new settings are not applied yet\. Deploy again in a minute/);
-    expect(updates.at(-1)).toEqual([7, 'failed', res.verify_message]);
+    expect(updates.at(-1).slice(0, 3)).toEqual([7, 'failed', res.verify_message]);
+    expect(row.deployed_checksum).toBe(checksumOf(base));    // not recorded as applied
     expect(cmds()).toContain('sofia profile external rescan');
   });
 
@@ -220,11 +248,15 @@ describe('deployGateway reload (D-1)', () => {
     expect(res.status).toBe('success');            // FAIL_WAIT is still "register on"
   });
 
-  it('a gateway removed only after the first rescan is loaded by a second rescan', async () => {
+  it('a gateway removed only after the first rescan is loaded by a second rescan, after the un-REGISTER wait', async () => {
     sofia = createFakeSofia(ext, { killDelay: 60 });      // gone after ~60 status checks (> the 10 s removal wait)
     await loadInto(sofia, base);
     row = { ...base, host: '10.0.0.3' };
+    const rescans = [];
+    eslCommand.mockImplementation((cmd) => { if (cmd.endsWith(' rescan')) rescans.push(Date.now()); return sofia.command(cmd); });
     const res = await runWithTimers(deployGateway(7));
+    // the old gateway went only during the first wait: its UN-REGISTER gets the 3 s too (review N1)
+    expect(rescans[1] - rescans[0]).toBeGreaterThanOrEqual(GATEWAY_LOAD_WAIT_MS + UNREGISTER_SETTLE_MS);
     expect(res).toMatchObject({ status: 'success', verified: true });           // QA round 2: no "either" outcome
     expect(cmds().filter(c => c === 'sofia profile external rescan')).toHaveLength(2);
     expect(sofia.loaded.get('zz_gw').proxy).toBe('10.0.0.3:5060');
@@ -241,24 +273,271 @@ describe('deployGateway reload (D-1)', () => {
     expect(cmds().filter(c => c === 'sofia profile external rescan').length).toBe(2);   // tried twice
   });
 
-  it('FreeSWITCH fails after the killgw: the rescan still runs, and the message says the gateway was removed', async () => {
+  it('the killgw times out (FreeSWITCH may still have run it): the rescan still runs, and the message says so', async () => {
     await loadInto(sofia, base);
     row = { ...base, host: '10.0.0.3' };
     eslCommand.mockImplementation(async (cmd) => {
-      if (cmd === 'reloadxml') throw new Error('ESL timeout');
+      if (cmd.includes('killgw')) { await sofia.command(cmd); throw new Error('ESL bgapi timeout'); }
       return sofia.command(cmd);
     });
     const res = await runWithTimers(deployGateway(7));
     expect(res).toMatchObject({ status: 'failed', reloaded: false });
-    expect(res.reload_error).toMatch(/ESL timeout\. The gateway "zz_gw" was removed from FreeSWITCH; deploy again to load it\./);
+    expect(res.reload_error).toBe('FreeSWITCH did not answer during the deploy. The gateway "zz_gw" may have been removed ' +
+      'from FreeSWITCH, so calls through it can fail: deploy again now to load it.');      // plain words, no ESL text
     expect(cmds()).toContain('sofia profile external rescan');
   });
 
-  it('FreeSWITCH not reachable: the file is written, nothing removed, failed with the reason', async () => {
-    eslCommand.mockRejectedValue(new Error('ESL not connected'));
+  it('a status error after the rescan does not fail the deploy: it keeps looking (failure recovery)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };
+    let rescanned = false; let errors = 0;
+    eslCommand.mockImplementation(async (cmd) => {
+      if (cmd.endsWith('rescan')) rescanned = true;
+      if (rescanned && cmd.startsWith('sofia status') && errors < 2) { errors++; throw new Error('ESL bgapi timeout'); }
+      return sofia.command(cmd);
+    });
     const res = await runWithTimers(deployGateway(7));
-    expect(res).toMatchObject({ status: 'failed', reloaded: false, reload_error: 'ESL not connected' });
+    expect(errors).toBe(2);
+    expect(res).toMatchObject({ status: 'success', verified: true });
+  });
+});
+
+describe('audit F1: a failed FreeSWITCH XML reload is never reported as success', () => {
+  it('reloadxml reports an XML error ("+OK [[error near line …]", as FreeSWITCH does): nothing removed, the gateway is kept, failed', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, password: 'new-pw' };                 // password-only: "sofia status" cannot show it
+    writeResult = { changed: true, existed: true };
+    sofia.state.reloadFails = true;
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const res = await runWithTimers(deployGateway(7));
+      expect(res).toMatchObject({ status: 'failed', reloaded: false, verified: false });
+      expect(res.reload_error).toMatch(/could not read its configuration .*The running gateway "zz_gw" was left unchanged\./);
+      expect(JSON.stringify(res)).not.toMatch(/line 147|profiles>/);   // no raw server XML text for the admin, not in verify_detail either
+      expect(warn.mock.calls.find(([meta]) => meta?.reloadxml)?.[0].reloadxml).toMatch(/error near line 147/);   // it is in the server log
+    } finally { warn.mockRestore(); }
     expect(killed()).toBe(false);
+    expect(cmds()).not.toContain('sofia profile external rescan');
+    expect(sofia.loaded.get('zz_gw')).toMatchObject({ proxy: '10.0.0.1:5060', password: 'pw-not-logged' });   // still running, unchanged
+    expect(updates.at(-1).slice(0, 2)).toEqual([7, 'failed']);
+    expect(row.deployed_checksum).toBe(checksumOf(base));   // not recorded as applied
+  });
+
+  it('the same for an edited host (a visible change), and for a new gateway (review L2)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };
+    sofia.state.reloadFails = true;
+    const edited = await runWithTimers(deployGateway(7));
+    expect(edited).toMatchObject({ status: 'failed', reloaded: false });
+    expect(edited.reload_error).toMatch(/The running gateway "zz_gw" was left unchanged\./);
+    expect(killed()).toBe(false);
+    expect(sofia.loaded.get('zz_gw').proxy).toBe('10.0.0.1:5060');
+    sofia.loaded.clear();                                  // a new gateway: FreeSWITCH does not run it
+    writeResult = { changed: true, existed: false };
+    const fresh = await runWithTimers(deployGateway(7));
+    expect(fresh.status).toBe('failed');
+    expect(fresh.reload_error).toMatch(/The gateway "zz_gw" was not loaded\. Ask the server operator to fix the file/);
+    expect(sofia.loaded.has('zz_gw')).toBe(false);
+    expect(killed()).toBe(false);
+  });
+
+  it('without the F1 check a password-only edit would look applied (the fake keeps the previous XML)', async () => {
+    await loadInto(sofia, base);
+    sofia.state.reloadFails = true;
+    await sofia.command('reloadxml');
+    await sofia.command('sofia profile external killgw zz_gw');
+    for (let i = 0; i < 3; i++) await sofia.command('sofia status gateway zz_gw');
+    await sofia.command('sofia profile external rescan');
+    expect(liveMatches(parseGatewayStatus(await sofia.command('sofia status gateway zz_gw'), 'zz_gw'), base)).toBe(true);
+  });
+
+  it('only "+OK [Success]" counts as a good XML reload; "-ERR", empty and other "+OK [..]" answers stop before any change (review L1)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, password: 'new-pw' };
+    for (const answer of ['-ERR [no]\n', '', '+OK\n', '+OK [[error near line 1]]\n', '+OK [Success] and more\n']) {
+      eslCommand.mockReset(); eslCommand.mockImplementation(async (cmd) => (cmd === 'reloadxml' ? answer : sofia.command(cmd)));
+      const res = await runWithTimers(deployGateway(7));
+      expect(res.status, JSON.stringify(answer)).toBe('failed');
+      expect(res.reload_error, JSON.stringify(answer)).toMatch(/could not read its configuration/);
+      expect(killed(), JSON.stringify(answer)).toBe(false);
+    }
+    eslCommand.mockReset(); eslCommand.mockImplementation((cmd) => sofia.command(cmd));
+    expect(await runWithTimers(deployGateway(7))).toMatchObject({ status: 'success', verified: true });
+    expect(sofia.loaded.get('zz_gw').password).toBe('new-pw');
+  });
+
+  it('the deploy after such a failure still re-registers, although the file already holds the edit (fix round 2, H1)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, password: 'new-pw' };
+    sofia.state.reloadFails = true;
+    expect((await runWithTimers(deployGateway(7))).status).toBe('failed');
+    sofia.state.reloadFails = false;                         // the server operator fixed the other file
+    writeResult = { changed: false, existed: true };         // the failed deploy wrote this content already
+    eslCommand.mockClear();
+    expect(await runWithTimers(deployGateway(7))).toMatchObject({ status: 'success', verified: true });
+    expect(cmds()).toContain('sofia profile external killgw zz_gw');
+    expect(sofia.loaded.get('zz_gw').password).toBe('new-pw');
+    expect(row.deployed_checksum).toBe(checksumOf(row));
+    eslCommand.mockClear();                                  // verified now: the next deploy leaves it alone
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(killed()).toBe(false);
+  });
+
+  it('the same after a reload that timed out, for a caller-ID-in-From change (fix round 2, H1)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, caller_id_in_from: true };
+    eslCommand.mockImplementation(async (cmd) => { if (cmd === 'reloadxml') throw new Error('ESL bgapi timeout'); return sofia.command(cmd); });
+    expect((await runWithTimers(deployGateway(7))).status).toBe('failed');
+    eslCommand.mockReset(); eslCommand.mockImplementation((cmd) => sofia.command(cmd));
+    writeResult = { changed: false, existed: true };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(cmds()).toContain('sofia profile external killgw zz_gw');
+    expect(sofia.loaded.get('zz_gw').callerIdInFrom).toBe(true);
+  });
+
+  it('a gateway deployed by an earlier FS-ENRS version (nothing recorded as verified) is re-registered once', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, deployed_checksum: null };
+    writeResult = { changed: false, existed: true };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(killed()).toBe(true);
+    eslCommand.mockClear();
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(killed()).toBe(false);
+  });
+});
+
+describe('audit F3: one gateway reload per SIP profile at a time', () => {
+  it('every deploy takes the external profile lock, and no deploy waits inside the database (fix round 2)', async () => {
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(db.profileLocked).toBe('external');
+    expect(db.blockingLock).toBeUndefined();               // try-locks only: a waiting deploy holds no connection
+    expect(deployLimits.profileWaitMs).toBeLessThanOrEqual(60000);
+    expect(deployLimits.maxWaiting).toBeGreaterThan(0);
+  });
+
+  it('the profile is busy for a while: the deploy waits its turn, then runs', async () => {
+    db.profileBusyPolls = 3;
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(db.profilePolls).toBe(4);
+  });
+
+  it('the profile stays busy longer than the wait: refused with the gateway\'s name, nothing written, FreeSWITCH not asked', async () => {
+    db.profileBusy = true;
+    const err = await runWithTimers(deployGateway(7)).catch(e => e);
+    expect(err).toMatchObject({ status: 409, httpBody: { code: 'GATEWAY_DEPLOY_RUNNING' } });
+    expect(err.httpBody.error).toMatch(/^Gateway "zz_gw" was not deployed: FreeSWITCH is still applying another gateway change\. Nothing was changed\./);
+    expect(db.profilePolls).toBeGreaterThan(deployLimits.profileWaitMs / 500);   // it kept trying during the wait
+    expect(eslCommand).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
+  it('more deploys waiting than allowed: the extra one is refused at once; the waiting one runs and gives its place back', async () => {
+    const saved = deployLimits.maxWaiting;
+    deployLimits.maxWaiting = 1;
+    db.profileBusyPolls = 6;
+    try {
+      vi.useFakeTimers();
+      const t0 = Date.now();
+      const stamp = (p) => p.then(v => ({ v, at: Date.now() }), e => ({ e, at: Date.now() }));
+      const both = Promise.all([stamp(deployGateway(7)), stamp(deployGateway(7))]);
+      await vi.runAllTimersAsync();
+      const results = await both;
+      const refused = results.filter(r => r.e);
+      expect(refused).toHaveLength(1);
+      expect(refused[0].e.httpBody).toMatchObject({ code: 'GATEWAY_DEPLOY_RUNNING' });
+      expect(refused[0].at).toBe(t0);                        // at once, not after the wait
+      expect(results.find(r => r.v).v.status).toBe('success');
+      db.profileBusyPolls = db.profilePolls + 2;           // busy again: a new deploy may wait (the place was given back)
+      expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    } finally { deployLimits.maxWaiting = saved; }
+  });
+
+  it('switched off while it waited: refused when its turn comes, nothing written (G16, security L1)', async () => {
+    db.profileBusyPolls = 2;
+    db.onProfileBusy = () => { row.is_active = false; };
+    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'GATEWAY_INACTIVE' } });
+    expect(writes).toEqual([]);
+    expect(eslCommand).not.toHaveBeenCalled();
+  });
+
+  it('renamed while it waited: refused, nothing written', async () => {
+    db.profileBusyPolls = 1;
+    db.onProfileBusy = () => { row = { ...row, name: 'zz_gw_new' }; };
+    const err = await runWithTimers(deployGateway(7)).catch(e => e);
+    expect(err.httpBody).toMatchObject({ code: 'GATEWAY_DEPLOY_RUNNING' });
+    expect(err.httpBody.error).toMatch(/"zz_gw" was renamed while it waited/);
+    expect(writes).toEqual([]);
+  });
+});
+
+describe('audit F2: the other-file check is strict when a gateway could be removed', () => {
+  it('strict when FreeSWITCH runs the gateway, not strict for one it does not run; when it cannot be asked nothing is checked or written', async () => {
+    const strictOf = () => otherFileDefinesGateway.mock.calls.at(-1)[3].strict;
+    await loadInto(sofia, base);
+    await runWithTimers(deployGateway(7));
+    expect(strictOf()).toBe(true);
+    sofia.loaded.clear();
+    writeResult = { changed: true, existed: false };
+    await runWithTimers(deployGateway(7));
+    expect(strictOf()).toBe(false);
+    otherFileDefinesGateway.mockClear(); writes.length = 0;
+    eslCommand.mockImplementation(async (cmd) => { if (cmd.startsWith('sofia status')) throw new Error('ESL not connected'); return sofia.command(cmd); });
+    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'FREESWITCH_NOT_ANSWERING' } });
+    expect(otherFileDefinesGateway).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
+  it('a running gateway and a file that cannot be checked: refused with its own message, never removed; the server log names the entry', async () => {
+    await loadInto(sofia, base);
+    writeFileSync(path.join(ext, 'zz_unreadable.xml'), '<include/>');
+    row = { ...base, host: '10.0.0.3' };
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const err = await runWithTimers(deployGateway(7)).catch(e => e);
+      expect(err.httpBody).toMatchObject({ code: 'GATEWAY_NAME_IN_USE' });
+      expect(err.httpBody.error).toMatch(/cannot be checked/);
+      expect(err.httpBody.error).not.toMatch(/zz_unreadable/);           // the admin's message names no server file
+      expect(warn.mock.calls.find(([, msg]) => /cannot be checked/.test(msg))?.[0])
+        .toMatchObject({ gateway: 'zz_gw', gatewayId: 7, entry: expect.stringMatching(/zz_unreadable\.xml$/) });
+    } finally { warn.mockRestore(); }
+    expect(killed()).toBe(false);
+    expect(writes).toEqual([]);
+  });
+
+  it('a first deploy (FreeSWITCH does not run it) is not blocked by a file that cannot be checked, but it is logged', async () => {
+    writeFileSync(path.join(ext, 'zz_unreadable.xml'), '<include/>');
+    writeResult = { changed: true, existed: false };
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});      // the platform logger (governance O-2)
+    try {
+      expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+      const logged = warn.mock.calls.filter(([, msg]) => /could not be checked were skipped/.test(msg));
+      expect(logged).toHaveLength(1);
+      expect(logged[0][0]).toMatchObject({ gateway: 'zz_gw', gatewayId: 7, count: 1 });
+      expect(logged[0][0].entries).toEqual([expect.stringMatching(/zz_unreadable\.xml$/)]);
+    } finally { warn.mockRestore(); }
+  });
+
+  it('a gateway defined with other attributes first (<gateway id=… name=…>) counts; the server log names the file', async () => {
+    await loadInto(sofia, base);
+    writeFileSync(path.join(ext, 'carrier.xml'), '<include><gateway id="1" name="zz_gw"/></include>');
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'GATEWAY_NAME_IN_USE' } });
+      expect(warn.mock.calls.find(([, msg]) => /another SIP profile file defines/.test(msg))?.[0].file).toMatch(/carrier\.xml$/);
+    } finally { warn.mockRestore(); }
+    expect(killed()).toBe(false);
+  });
+
+  it('FreeSWITCH not reachable: refused with nothing written and nothing removed (fix round 2, M1)', async () => {
+    eslCommand.mockRejectedValue(new Error('ESL not connected'));
+    const err = await runWithTimers(deployGateway(7)).catch(e => e);
+    expect(err).toMatchObject({ status: 409, httpBody: { code: 'FREESWITCH_NOT_ANSWERING' } });
+    expect(err.httpBody.error).toMatch(/could not ask FreeSWITCH whether it runs a gateway named "zz_gw", so nothing was changed/);
+    expect(err.httpBody.error).not.toMatch(/ESL/);
+    expect(writes).toEqual([]);
+    expect(killed()).toBe(false);
+    expect(updates.at(-1)).toEqual([7, err.httpBody.error]);           // kept on the gateway (refused)
   });
 
   it('the password is never sent to FreeSWITCH commands or put in the result', async () => {
@@ -336,10 +615,10 @@ describe('the deploy never touches a gateway FS-ENRS did not set up (review B1/B
     expect(writes).toEqual([]);
   });
 
-  it('FreeSWITCH cannot be asked and a customer file defines the name: refused, nothing written (review R2-3)', async () => {
+  it('FreeSWITCH cannot be asked and a customer file defines the name: refused, nothing written (review R2-3, fix round 2)', async () => {
     writeFileSync(path.join(ext, 'carrier.xml'), '<include><gateway name="zz_gw"/></include>\n');
     eslCommand.mockImplementation(async () => { throw new Error('ESL not connected'); });
-    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'GATEWAY_NAME_IN_USE' } });
+    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'FREESWITCH_NOT_ANSWERING' } });
     expect(writes).toEqual([]);
   });
 
@@ -348,5 +627,40 @@ describe('the deploy never touches a gateway FS-ENRS did not set up (review B1/B
     await expect(deployGateway(7)).rejects.toMatchObject({ httpBody: { code: 'GATEWAY_DEPLOY_RUNNING' } });
     expect(eslCommand).not.toHaveBeenCalled();
     expect(writes).toEqual([]);
+  });
+});
+
+describe('fix round 2: FreeSWITCH must answer before anything is written; a failed killgw still waits', () => {
+  it('the status question fails twice (later ones would work): refused, nothing written, the running gateway unchanged (M1)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, password: 'new-pw' };
+    let n = 0;
+    eslCommand.mockImplementation(async (cmd) => { if (cmd.startsWith('sofia status') && n++ < 2) throw new Error('ESL bgapi timeout'); return sofia.command(cmd); });
+    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ httpBody: { code: 'FREESWITCH_NOT_ANSWERING' } });
+    expect(writes).toEqual([]);
+    expect(cmds().some(c => c === 'reloadxml' || c.includes('killgw'))).toBe(false);
+    expect(sofia.loaded.get('zz_gw').password).toBe('pw-not-logged');
+  });
+
+  it('one unanswered status question is asked again; the deploy then goes on and applies the edit', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, password: 'new-pw' };
+    let n = 0;
+    eslCommand.mockImplementation(async (cmd) => { if (cmd.startsWith('sofia status') && n++ < 1) throw new Error('ESL bgapi timeout'); return sofia.command(cmd); });
+    expect(await runWithTimers(deployGateway(7))).toMatchObject({ status: 'success', verified: true });
+    expect(sofia.loaded.get('zz_gw').password).toBe('new-pw');
+  });
+
+  it('a killgw that fails: the removal wait and the 3 s un-REGISTER wait still come before the rescan (review R2-1)', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };
+    const at = {};
+    eslCommand.mockImplementation(async (cmd) => {
+      at[cmd.split(' ').slice(-2).join(' ')] ??= Date.now();
+      if (cmd.includes('killgw')) { await sofia.command(cmd); throw new Error('ESL bgapi timeout'); }
+      return sofia.command(cmd);
+    });
+    expect((await runWithTimers(deployGateway(7))).status).toBe('failed');
+    expect(at['external rescan'] - at['killgw zz_gw']).toBeGreaterThanOrEqual(UNREGISTER_SETTLE_MS);
   });
 });

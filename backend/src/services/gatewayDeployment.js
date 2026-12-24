@@ -10,11 +10,12 @@
 
 import path from 'path';
 import { fsPathService } from './freeSwitchPathService.js';
-import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
+import { generateGatewayXml, gatewayContentChecksum } from '../utils/gatewayXmlGenerator.js';
 import { eslCommand } from './eslService.js';
 import { query, withTransaction } from '../db/pool.js';
 import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
 import { writeGatewayFile, otherFileDefinesGateway } from './gatewayFileWriter.js';
+import { logger } from '../infrastructure/logger.js';
 
 // The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
 const DEPLOY_PROFILE = 'external';
@@ -30,6 +31,16 @@ export const GATEWAY_POLL_MS = 250;
 // carrier after the new REGISTER — same Contact — and remove the new binding (FreeSWITCH review R2-1).
 export const UNREGISTER_SETTLE_MS = 3000;
 const STATUS_TIMEOUT_MS = 3000;            // one "sofia status gateway" while polling
+// One gateway reload per SIP profile at a time (audit F3). A deploy of another gateway waits for
+// its turn without holding a database connection — it tries the locks again every GATEWAY_POLL_MS —
+// at most profileWaitMs; at most maxWaiting deploys wait in one backend process, more are refused
+// at once. A crashed backend releases the locks with its database connection. An object so tests
+// can change it.
+export const deployLimits = { profileWaitMs: 20000, maxWaiting: 3 };
+let waitingDeploys = 0;
+const PROFILE_BUSY = Symbol('profile busy');
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const RELOADXML_OK = /^\s*\+OK \[Success\]\s*$/;   // mod_commands: "+OK [%s]" with "Success" or the error
 
 // Names FreeSWITCH gives a meaning of its own: "killgw _all_" removes every gateway of the profile.
 const GATEWAY_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -96,8 +107,10 @@ const CAMPAIGN_USING_GATEWAY_SQL = `
      AND d.gateway_name = $1
    LIMIT 1`;
 
-export async function deployGateway(gatewayId) {
-  const { rows: [gw] } = await query(
+// The gateway row as it is now. Checked before anything is locked and again under the locks, so a
+// gateway switched off, deleted or renamed while its deploy waited is never written (G16).
+async function deployableGateway(gatewayId, q = query) {
+  const { rows: [gw] } = await q(
     `SELECT * FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL`,
     [gatewayId]
   );
@@ -111,19 +124,56 @@ export async function deployGateway(gatewayId) {
     throw conflict('GATEWAY_NAME_NOT_ALLOWED',
       `The name "${gw.name}" cannot be used for a gateway on FreeSWITCH. Add the gateway again with another name.`);
   }
+  return gw;
+}
 
-  // D-1: one deploy of a gateway name at a time (a double click, or two admins): the lock is
-  // held until FreeSWITCH has reloaded and been checked. Another deploy of it is refused.
-  // It keeps one pooled connection for the deploy (about a second; at most ~20 s when FreeSWITCH
-  // is slow) — only admins deploy, one gateway at a time each.
-  return withTransaction(async (lockq) => {
-    const { rows: [lock] } = await lockq(
-      `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1))) AS ok`, [gw.name]);
-    if (!lock?.ok) {
-      throw conflict('GATEWAY_DEPLOY_RUNNING', `Gateway "${gw.name}" is being deployed already. Wait a few seconds and look again.`);
+const profileBusy = (name) => conflict('GATEWAY_DEPLOY_RUNNING',
+  `Gateway "${name}" was not deployed: FreeSWITCH is still applying another gateway change. Nothing was changed. Try again in a minute.`);
+
+export async function deployGateway(gatewayId) {
+  const first = await deployableGateway(gatewayId);
+
+  // D-1: one deploy of a gateway name at a time (a double click, or two admins): refused at once.
+  // Audit F3: and one gateway reload per SIP profile at a time — another gateway's rescan during
+  // this one's removal and 3 s un-REGISTER wait would load it early. Both are try-locks: while the
+  // profile is busy this deploy lets go of everything, so it holds no database connection while it
+  // waits (the pool is shared with the call-handling internal API), and tries again, bounded by
+  // deployLimits. Once it has both locks they are held until FreeSWITCH has reloaded and been
+  // checked (about 1–5 s; longer only when FreeSWITCH is slow, each ESL command being bounded by its
+  // own timeout). Lock order: name, profile, then the shared server lock in deployLocked; Super
+  // Admin server changes take only the server lock.
+  const until = Date.now() + deployLimits.profileWaitMs;
+  let waiting = false;
+  try {
+    for (;;) {
+      const result = await withTransaction(async (lockq) => {
+        const { rows: [lock] } = await lockq(
+          `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1))) AS ok`, [first.name]);
+        if (!lock?.ok) {
+          throw conflict('GATEWAY_DEPLOY_RUNNING', `Gateway "${first.name}" is being deployed already. Wait a few seconds and try again.`);
+        }
+        const { rows: [turn] } = await lockq(
+          `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-reload'), hashtext($1)) AS ok`, [DEPLOY_PROFILE]);
+        if (!turn?.ok) return PROFILE_BUSY;
+        const gw = await deployableGateway(gatewayId, lockq);   // as it is now, not as it was before a wait
+        if (gw.name !== first.name) {
+          throw conflict('GATEWAY_DEPLOY_RUNNING',
+            `Gateway "${first.name}" was renamed while it waited to be deployed. Nothing was changed. Deploy it again.`);
+        }
+        return deployLocked(gw);
+      });
+      if (result !== PROFILE_BUSY) return result;
+      if (!waiting) {
+        if (waitingDeploys >= deployLimits.maxWaiting) throw profileBusy(first.name);
+        waitingDeploys++;
+        waiting = true;
+      }
+      if (Date.now() >= until) throw profileBusy(first.name);
+      await sleep(GATEWAY_POLL_MS);
     }
-    return deployLocked(gw);
-  });
+  } finally {
+    if (waiting) waitingDeploys--;
+  }
 }
 
 async function recordRefusal(tq, gatewayId, r) {
@@ -145,10 +195,21 @@ async function deployLocked(gw) {
   });
   if (early) throw conflict(early.code, early.message);
 
-  // What FreeSWITCH runs under this name now (outside the server lock: ESL can be slow).
-  // null = FreeSWITCH could not be asked: the file is still written, but nothing is removed.
+  // What FreeSWITCH runs under this name now (outside the server lock: ESL can be slow), asked at
+  // most twice. If FreeSWITCH cannot be asked, nothing is written (audit fix round): FS-ENRS could
+  // not tell whether a gateway of this name is running, whose it is, or whether a change that
+  // "sofia status" does not show (a password) would be applied.
   let before = null;
-  try { before = await gatewayStatus(gw.name); } catch { before = null; }
+  for (let i = 0; i < 2 && before === null; i++) {
+    try { before = await gatewayStatus(gw.name); } catch { before = null; }
+  }
+  if (before === null) {
+    const r = { code: 'FREESWITCH_NOT_ANSWERING', message:
+      `FS-ENRS could not ask FreeSWITCH whether it runs a gateway named "${gw.name}", so nothing was changed. ` +
+      'Check that FreeSWITCH is running and connected to FS-ENRS, then deploy again.' };
+    await recordRefusal(query, gatewayId, r);
+    throw conflict(r.code, r.message);
+  }
 
   // M-1 (0-G1 Stage B): nothing is written until a Super Admin has recorded the server and
   // adopted its existing gateway files; on a shared server (model A) the profile needs an
@@ -157,6 +218,7 @@ async function deployLocked(gw) {
   // withdraw the approval or change the server in between. The lock is released before the
   // FreeSWITCH reload, which can take seconds.
   const xml = generateGatewayXml(gw);
+  const checksum = gatewayContentChecksum(xml);   // what FreeSWITCH should run (fix round 2, H1)
   const filePath = gatewayFilePath(gw.name);
   let written = null;
   const refusal = await withTransaction(async (tq) => {
@@ -178,15 +240,30 @@ async function deployLocked(gw) {
         `FreeSWITCH already runs a gateway named "${gw.name}" in the SIP profile "${before.profile}", which FS-ENRS does not manage. ` +
         'It was left unchanged. Add this gateway again with a different name.' };
     }
+    // Where the scan found the name, and what it could not check: for the server log only (the
+    // admin's message names no server file).
+    const scan = { unchecked: [], definedIn: null };
     const other = r ? false : await otherFileDefinesGateway(path.posix.dirname(filePath), gw.name,
-      path.posix.basename(filePath), { strict: before?.loaded !== false });
+      path.posix.basename(filePath), { strict: before.loaded !== false, report: scan });
+    const ids = { module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name };
+    if (other === 'defined') {
+      logger.warn({ ...ids, file: scan.definedIn }, 'Gateway deploy refused: another SIP profile file defines a gateway of this name');
+    } else if (other === 'unchecked') {
+      logger.warn({ ...ids, entry: scan.unchecked[0] }, 'Gateway deploy refused: FreeSWITCH runs this gateway and an entry in the ' +
+        'SIP profiles folder cannot be checked (a link, a special, unreadable or too large file, an unreadable folder, or too many entries)');
+    } else if (scan.unchecked.length) {
+      // Not strict (FreeSWITCH does not run this gateway, so nothing running can be removed): what
+      // could not be checked is skipped, but never silently. A redeploy while it runs is strict.
+      logger.warn({ ...ids, entries: scan.unchecked.slice(0, 5), count: scan.unchecked.length },
+        'Gateway deploy goes on: FreeSWITCH does not run this gateway, so SIP profiles entries that could not be checked were skipped');
+    }
     if (other) {
       // The running gateway may be a customer's defined in another file of this folder: never removed.
       r = { code: 'GATEWAY_NAME_IN_USE', message: other === 'defined'
-        ? `Another file in the SIP profile folder also defines a gateway named "${gw.name}", so FS-ENRS cannot tell which one FreeSWITCH runs. ` +
+        ? `Another FreeSWITCH SIP profile file also defines a gateway named "${gw.name}", so FS-ENRS cannot tell which one FreeSWITCH runs. ` +
           'Nothing was changed. Add this gateway again with a different name, or ask the server operator about the other file.'
-        : `A file in the SIP profile folder cannot be checked, so FS-ENRS cannot be sure the running gateway "${gw.name}" is its own. ` +
-          'Nothing was changed. Ask the server operator to make every file in that folder readable by FS-ENRS (see the gateway file permissions guide).' };
+        : `A file in the FreeSWITCH SIP profiles folder cannot be checked, so FS-ENRS cannot be sure the gateway "${gw.name}" is its own. ` +
+          'Nothing was changed. Ask the server operator to make every file in that folder readable by FS-ENRS and to replace links with regular files (see the gateway file permissions guide).' };
     }
     if (!r && before?.loaded) {
       const { rows: [busy] } = await tq(CAMPAIGN_USING_GATEWAY_SQL, [gw.name]);
@@ -230,28 +307,63 @@ async function deployLocked(gw) {
     // A registering gateway that FreeSWITCH reports as failed is refreshed too: it may still hold a
     // password saved before this fix, which "sofia status" does not show.
     const failing = Boolean(gw.register && /^FAIL/.test(before?.state || ''));
-    const refresh = Boolean(before?.loaded && written.existed && (written.changed || failing || !liveMatches(before, gw)));
+    // Audit fix round: "applied" means what FS-ENRS last verified FreeSWITCH loaded (deployed_checksum,
+    // written only on a verified success), not what the file on disk holds. A deploy that wrote the
+    // file can fail before FreeSWITCH loaded it (an XML error elsewhere, an ESL timeout, a crash);
+    // judging by the file, the next deploy would skip the refresh, and a password or
+    // caller-id-in-from change, which "sofia status" does not show, would be reported as applied.
+    // Gateways deployed by an earlier FS-ENRS version have no checksum: they are refreshed once.
+    const pending = Boolean(written.changed || gw.deployed_checksum !== checksum);
+    const refresh = Boolean(before?.loaded && written.existed && (pending || failing || !liveMatches(before, gw)));
+
+    // Audit F1: FreeSWITCH reads the XML first, before anything is removed. When any XML file on
+    // the server has an error, reloadxml keeps the previous XML and still answers "+OK [<error>]"
+    // (FreeSWITCH 1.10.12 on the 0-G1 test server: "+OK [[error near line 147]: unexpected closing
+    // tag …]"); only "+OK [Success]" means it read the new files. A rescan after a failed reload
+    // would load the previous settings, and a change "sofia status" does not show (a password)
+    // would look applied. So anything else stops here: the running gateway is left as it is.
+    const rx = String((await eslCommand('reloadxml')) ?? '');
+    if (!RELOADXML_OK.test(rx)) {
+      // FreeSWITCH's own error line is for the operator (server log), not for the admin's screen.
+      logger.warn({ module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name,
+        reloadxml: rx.split('\n')[0].slice(0, 200) }, 'Gateway deploy stopped before any change: FreeSWITCH reloadxml reported an error');
+      throw new Error('FreeSWITCH could not read its configuration (an XML file on the FreeSWITCH server has an error). ' +
+        (before.loaded ? `The running gateway "${gw.name}" was left unchanged. ` : `The gateway "${gw.name}" was not loaded. `) +
+        'Ask the server operator to fix the file, then deploy again.');
+    }
+
     let gone = true;
-    let after = null;
+    let after = { loaded: false, raw: '' };
+    const look = async () => {
+      try { after = await gatewayStatus(gw.name); } catch { return false; }   // keep looking until the wait ends
+      return liveMatches(after, gw);
+    };
+    const settle = () => (before?.state !== 'NOREG' ? sleep(UNREGISTER_SETTLE_MS) : null);
+    const goneNow = () => waitFor(async () => {
+      try { return !(await gatewayStatus(gw.name)).loaded; } catch { return false; }
+    }, GATEWAY_REMOVE_WAIT_MS);
+    let settled = !refresh;
     try {
       if (refresh) {
+        removed = true;                                    // also if killgw times out after FreeSWITCH ran it
         await eslCommand(`sofia profile ${DEPLOY_PROFILE} killgw ${gw.name}`);
-        removed = true;
-        gone = await waitFor(async () => {
-          try { return !(await gatewayStatus(gw.name)).loaded; } catch { return false; }
-        }, GATEWAY_REMOVE_WAIT_MS);
-        if (before.state !== 'NOREG') await new Promise(r => setTimeout(r, UNREGISTER_SETTLE_MS));
+        gone = await goneNow();
+        await settle();
+        settled = true;
       }
-      await eslCommand('reloadxml');
     } finally {
-      // After a killgw the rescan always runs, so the gateway is never left removed.
+      // A killgw that failed (timed out) may still have been run by FreeSWITCH: the removal wait and
+      // the 3 s un-REGISTER wait come first here too (review R2-1). Then the rescan always runs, so
+      // the gateway is never left removed.
+      if (!settled) { await goneNow(); await settle(); }
       await eslCommand(`sofia profile ${DEPLOY_PROFILE} rescan`);
     }
-    await waitFor(async () => liveMatches(after = await gatewayStatus(gw.name), gw), GATEWAY_LOAD_WAIT_MS);
+    await waitFor(look, GATEWAY_LOAD_WAIT_MS);
     if (refresh && !after.loaded) {
       gone = true;                                                          // removed late: load it now
+      await settle();
       await eslCommand(`sofia profile ${DEPLOY_PROFILE} rescan`);
-      await waitFor(async () => liveMatches(after = await gatewayStatus(gw.name), gw), GATEWAY_LOAD_WAIT_MS);
+      await waitFor(look, GATEWAY_LOAD_WAIT_MS);
     }
     verifyRaw = after.raw;
     if (refresh && !gone && after.loaded) {
@@ -264,16 +376,21 @@ async function deployLocked(gw) {
     } else if (!after.loaded) {
       verifyMessage = refresh
         ? `FreeSWITCH removed the old gateway "${gw.name}" but did not load the new settings. Check the gateway settings and deploy again.`
-        : 'FreeSWITCH did not report the gateway after the reload.';
+        : 'FreeSWITCH did not report the gateway after the reload. Check the gateway settings and deploy again.';
     } else {
       verifyMessage = `FreeSWITCH is still using the previous settings for gateway "${gw.name}". ` +
         'Try Deploy again; if it keeps failing, ask the server operator to restart the external SIP profile in a quiet period.';
     }
   } catch (err) {
     reloaded = false;
-    reloadError = removed
-      ? `${err.message}. The gateway "${gw.name}" was removed from FreeSWITCH; deploy again to load it.`
-      : err.message;
+    if (removed) {
+      logger.warn({ module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name, err: err.message },
+        'Gateway deploy: FreeSWITCH stopped answering after the gateway was removed');
+      reloadError = `FreeSWITCH did not answer during the deploy. The gateway "${gw.name}" may have been removed from FreeSWITCH, ` +
+        'so calls through it can fail: deploy again now to load it.';
+    } else {
+      reloadError = err.message;
+    }
   }
 
   const status = reloaded && verified ? 'success' : 'failed';
@@ -281,9 +398,10 @@ async function deployLocked(gw) {
     `UPDATE sip_gateways
         SET last_deployed_at = now(), last_deployment_status = $2::text, updated_at = now(),
             deploy_state = CASE WHEN $2::text = 'success' THEN 'deployed' ELSE 'failed' END,
-            deploy_message = CASE WHEN $2::text = 'success' THEN NULL ELSE $3::text END
+            deploy_message = CASE WHEN $2::text = 'success' THEN NULL ELSE $3::text END,
+            deployed_checksum = CASE WHEN $2::text = 'success' THEN $4::text ELSE deployed_checksum END
       WHERE id = $1`,
-    [gatewayId, status, reloadError || verifyMessage]
+    [gatewayId, status, reloadError || verifyMessage, checksum]
   );
 
   return {

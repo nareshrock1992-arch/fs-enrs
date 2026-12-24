@@ -13,12 +13,20 @@ Rules for every command below:
 - Never world-write (`0777`, `o+w`). FS-ENRS refuses a world-writable folder.
 - Do not change existing files in the folder.
 
-**Other files in the folder (D-1):** before it reloads a running gateway, FS-ENRS reads the other `*.xml` files in
-this folder (read only, at most 1 MB each) to make sure no customer file defines a gateway of the same name. If one
-of them cannot be read by the backend user, is larger than 1 MB, or is a link, FS-ENRS refuses to redeploy an edited
-gateway that is running ("A file in the SIP profile folder cannot be checked"). First deploys still work, and calls
-are not affected. Keep every file in the folder readable by the backend user, for example through the group in §2;
-replace a linked file with a regular file, or ask for a gateway name no other file uses.
+**Other SIP profile files (D-1):** on every deploy FS-ENRS reads (read only, at most 1 MB each, never through a link)
+the `*.xml` files of the SIP profiles folder — the profile files such as `external.xml` and the files one folder down
+such as `external/*.xml` — to make sure no other file defines a gateway of the same name. When FreeSWITCH runs that
+gateway, anything there that cannot be checked stops the deploy with nothing changed ("A file in the FreeSWITCH SIP
+profiles folder cannot be checked"): a link (to a file or to a profile folder), a special file (such as a pipe), a
+file over 1 MB or not readable by the backend user, a folder it cannot read, or more than 10,000 entries to check
+(the names at the top of the folder plus the `*.xml` files one folder down). The backend log (a warning) names the
+entry. A gateway that FreeSWITCH does not run yet can still be deployed (nothing running can be removed); the backend
+log then lists what could not be checked ("… could not be checked were skipped"). If FreeSWITCH does not answer at
+all, nothing is written. Calls are not affected. So: keep every file and folder there readable by the backend user
+(for example through the group in §2), replace links with regular files, and use gateway names no other file uses.
+Names starting with "." are not read (FreeSWITCH does not load them). Not read: includes that point outside these
+folders or deeper, gateways in the directory configuration, and `mod_xml_curl` — keep FS-ENRS gateway names out of
+those.
 
 **Upgrading from an earlier FS-ENRS version:** if the folder was once opened to every user (`chmod 777` or `o+w`) to
 make deploys work, FS-ENRS now refuses it. Remove the world-write (`sudo chmod o-w "$DIR"`) and do §2 instead.

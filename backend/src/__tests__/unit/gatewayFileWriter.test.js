@@ -8,7 +8,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statS
 import { tmpdir } from 'os';
 import path from 'path';
 
-const { writeGatewayFile, checkProfileFolder, otherFileDefinesGateway, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
+const { writeGatewayFile, checkProfileFolder, otherFileDefinesGateway, definesGateway, scanLimits, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
+const { logger } = await import('../../infrastructure/logger.js');
 const { fsConfig } = await import('../../config/fsConfig.js');
 const { ENRS_GATEWAY_MARKER } = await import('../../services/fsServerService.js');
 
@@ -70,7 +71,10 @@ describe('reports whether the content changed (D-1: re-register only an edited g
   });
 });
 
-describe('otherFileDefinesGateway (security SF-1): another file in the folder defines the name', () => {
+describe('otherFileDefinesGateway (SF-1, SF-A, audit F2): another SIP profile file defines the name', () => {
+  // dir = <root>/external; <root> stands for sip_profiles
+  const outside = () => posix(mkdtempSync(path.join(tmpdir(), 'gwout-')));
+
   it('finds it in another *.xml file (any case, single or double quotes), never in our own file', async () => {
     writeFileSync(`${dir}/gw.xml`, XML);
     expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);
@@ -79,33 +83,104 @@ describe('otherFileDefinesGateway (security SF-1): another file in the folder de
     expect(await otherFileDefinesGateway(dir, 'gw2', 'gw2.xml')).toBe(false);   // a longer name is not a match
   });
 
-  it('ignores non-xml, hidden and temp files; a link is "unchecked" when strict, skipped otherwise; read only (security SF-A)', async () => {
+  it('finds it inside the profile file itself (external.xml <gateways>) and in another profile folder', async () => {
+    writeFileSync(`${root}/external.xml`, '<profile name="external"><gateways>\n<gateway name="gw"><param name="proxy" value="x"/></gateway>\n</gateways></profile>');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('defined');
+    rmSync(`${root}/external.xml`);
+    mkdirSync(`${root}/internal`);
+    writeFileSync(`${root}/internal/trunk.xml`, '<include><gateway name="gw"/></include>');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('defined');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe('defined');
+  });
+
+  it('finds it when other attributes come first (<gateway id="1" name="gw">), on several lines too', async () => {
+    writeFileSync(`${dir}/carrier.xml`, '<include><gateway id="1"\n   name="gw"></gateway></include>');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('defined');
+    writeFileSync(`${dir}/carrier.xml`, '<include><gateway id="1" name="gw2"/><gateways name="gw"/></include>');
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);       // another name / another element
+  });
+
+  it('ignores non-xml and hidden or temp files (FreeSWITCH does not load them)', async () => {
     writeFileSync(`${dir}/notes.txt`, '<gateway name="gw">');
     writeFileSync(`${dir}/.gw.xml.1.tmp`, '<gateway name="gw">');
-    const before = snap(`${dir}/example.xml`);
+    writeFileSync(`${root}/README`, '<gateway name="gw">');
     expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);
-    if (!isRoot) {
-      writeFileSync(`${root}/outside.xml`, '<gateway name="gw">');
-      symlinkSync(`${root}/outside.xml`, `${dir}/link.xml`);
-      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');   // FreeSWITCH would follow it
-      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe(false);
-      expect(readFileSync(`${root}/outside.xml`, 'utf8')).toBe('<gateway name="gw">');
-    }
-    expect(snap(`${dir}/example.xml`)).toEqual(before);
   });
 
-  it('a file too large to check, or a folder that cannot be read, counts as "defined" (the safe side)', async () => {
+  it('a linked file, a linked profile folder or a special file: "unchecked" when strict, skipped otherwise; links never followed (SF-A)', async () => {
+    const out = outside();
+    try {
+      writeFileSync(`${out}/outside.xml`, '<gateway name="gw">');
+      const before = snap(`${out}/outside.xml`);
+      symlinkSync(`${out}/outside.xml`, `${dir}/link.xml`);
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');   // FreeSWITCH would follow it
+      const report = {};
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false, report })).toBe(false);
+      expect(report.unchecked).toEqual([`${dir}/link.xml`]);
+      rmSync(`${dir}/link.xml`);
+      symlinkSync(out, `${root}/internal`);                                          // a linked profile folder
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe(false);
+      rmSync(`${root}/internal`);
+      mkdirSync(`${dir}/odd.xml`);                                                    // a folder named *.xml
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+      expect(snap(`${out}/outside.xml`)).toEqual(before);
+    } finally { rmSync(out, { recursive: true, force: true }); }
+  });
+
+  it('a file too large or unreadable, or a folder that cannot be read: "unchecked" when strict', async () => {
     writeFileSync(`${dir}/big.xml`, 'x'.repeat(MAX_EXISTING_FILE_BYTES + 1));
     expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
-    expect(await otherFileDefinesGateway(`${root}/missing`, 'gw', 'gw.xml')).toBe('unchecked');
+    rmSync(`${dir}/big.xml`);
+    expect(await otherFileDefinesGateway(`${root}/missing/external`, 'gw', 'gw.xml')).toBe('unchecked');
+    if (!isRoot) {                                     // root reads every file: no unreadable case there
+      writeFileSync(`${dir}/locked.xml`, '<gateway name="gw">'); chmodSync(`${dir}/locked.xml`, 0o000);
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+      chmodSync(`${dir}/locked.xml`, 0o644); rmSync(`${dir}/locked.xml`);
+      mkdirSync(`${root}/internal`); chmodSync(`${root}/internal`, 0o000);
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+      chmodSync(`${root}/internal`, 0o755);
+    }
   });
 
-  it('not strict (the gateway is not running): a file that cannot be checked is skipped, a real match still counts', async () => {
+  it('too many files to check: "unchecked" when strict; only what could define a gateway counts (security L5)', async () => {
+    const saved = scanLimits.maxEntries;
+    scanLimits.maxEntries = 20;
+    try {
+      for (let i = 0; i < 40; i++) writeFileSync(`${dir}/f${i}.txt`, '');      // not *.xml in a profile folder: not counted
+      for (let i = 0; i < 10; i++) writeFileSync(`${dir}/.h${i}.xml`, '');     // hidden: not counted
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe(false);
+      for (let i = 0; i < 20; i++) writeFileSync(`${dir}/c${i}.xml`, '<include/>');
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml')).toBe('unchecked');
+      const report = {};
+      expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false, report })).toBe(false);
+      expect(report.unchecked).toEqual([`${root} (more than 20 entries)`]);
+    } finally { scanLimits.maxEntries = saved; }
+    expect(scanLimits.maxEntries).toBeGreaterThanOrEqual(10000);
+  });
+
+  it('not strict (the gateway is not running): what cannot be checked is skipped but listed (never silently), a real match still counts', async () => {
     writeFileSync(`${dir}/big.xml`, 'x'.repeat(MAX_EXISTING_FILE_BYTES + 1));
-    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe(false);
-    expect(await otherFileDefinesGateway(`${root}/missing`, 'gw', 'gw.xml', { strict: false })).toBe(false);
+    const report = {};
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false, report })).toBe(false);
+    expect(report.unchecked).toEqual([`${dir}/big.xml`]);
+    const report2 = {};
+    expect(await otherFileDefinesGateway(`${root}/missing/external`, 'gw', 'gw.xml', { strict: false, report: report2 })).toBe(false);
+    expect(report2.unchecked).toEqual([`${root}/missing`]);
+    const strictReport = {};
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { report: strictReport })).toBe('unchecked');
+    expect(strictReport.unchecked).toEqual([`${dir}/big.xml`]);                   // strict: the entry that stopped it, for the log
     writeFileSync(`${dir}/carrier.xml`, '<gateway name="gw">');
-    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false })).toBe('defined');
+    const found = {};
+    expect(await otherFileDefinesGateway(dir, 'gw', 'gw.xml', { strict: false, report: found })).toBe('defined');
+    expect(found.definedIn).toBe(`${dir}/carrier.xml`);
+  });
+
+  it('reads only: nothing in the tree changes', async () => {
+    writeFileSync(`${root}/external.xml`, '<profile/>');
+    const before = [snap(`${dir}/example.xml`), snap(`${root}/external.xml`), snap(dir)];
+    await otherFileDefinesGateway(dir, 'gw', 'gw.xml');
+    expect([snap(`${dir}/example.xml`), snap(`${root}/external.xml`), snap(dir)]).toEqual(before);
   });
 });
 
@@ -255,12 +330,12 @@ describe('review fixes on 1e55af8', () => {
 
   it.skipIf(isRoot)('the group refusal is in plain words: no setting names or error codes', async () => {
     fsConfig.fsGid = 0;
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const err = await writeGatewayFile(`${dir}/gw.xml`, XML).catch(e => e);
     expect(err.httpBody.code).toBe('FS_GROUP_NOT_APPLIED');
     expect(err.httpBody.error).not.toMatch(/FS_GID|EPERM|errno/);
     expect(err.httpBody.error).toMatch(/server operator/);
-    expect(warn.mock.calls.join(' ')).toMatch(/EPERM/);   // the detail stays in the server log
+    expect(JSON.stringify(warn.mock.calls)).toMatch(/EPERM/);   // the detail stays in the server log (platform logger)
   });
 
   it('every folder refusal says who must act', async () => {
@@ -317,7 +392,7 @@ describe('review fixes on 1e55af8', () => {
       fh.close = async () => { await realClose(); throw new Error('close failed'); };
       return fh;
     });
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
     await expect(writeGatewayFile(`${dir}/gw.xml`, XML)).rejects.toMatchObject({ status: 409, httpBody: { code: 'FS_GROUP_NOT_APPLIED' } });
     expect(tmpLeft()).toEqual([]);
     expect(existsSync(`${dir}/gw.xml`)).toBe(false);
@@ -334,5 +409,25 @@ describe('review fixes on 1e55af8', () => {
     vi.spyOn(FH, 'stat').mockImplementationOnce(async function () { return small(await realStat.call(this)); });
     await expect(writeGatewayFile(`${dir}/grow.xml`, XML)).rejects.toMatchObject({ httpBody: { code: 'FILE_NOT_OURS' } });
     expect(snap(`${dir}/grow.xml`)).toEqual(before);
+  });
+});
+
+describe('definesGateway (security review L4): the name check is linear in the file size', () => {
+  it('gives the same answers as the earlier regular expression', () => {
+    expect(definesGateway('<gateway id="1"\n name=\'GW\'>', 'gw')).toBe(true);
+    expect(definesGateway('<include><gateway name = "gw"/></include>', 'gw')).toBe(true);
+    expect(definesGateway('<gateways name="gw">', 'gw')).toBe(false);                 // another element
+    expect(definesGateway('<gateway name="gw2">', 'gw')).toBe(false);                 // a longer name
+    expect(definesGateway('<gateway xname="gw">', 'gw')).toBe(false);                 // another attribute
+    expect(definesGateway('<gateway> name="gw"', 'gw')).toBe(false);                  // outside the tag
+    expect(definesGateway(`<gateway ${'a'.repeat(4090)} name="gw">`, 'gw')).toBe(true);
+    expect(definesGateway(`<gateway ${'a'.repeat(4100)} name="gw">`, 'gw')).toBe(false);   // more than 4096 characters into the tag
+  });
+
+  it('a crafted 1 MiB file is checked quickly (the earlier regular expression took about 1.5 s on it)', () => {
+    const crafted = '<gateway '.repeat(Math.floor(MAX_EXISTING_FILE_BYTES / 9));
+    const t0 = performance.now();
+    expect(definesGateway(crafted, 'gw')).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 });

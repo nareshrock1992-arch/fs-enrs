@@ -9,6 +9,8 @@
  * services/gatewayDeployment.js.
  */
 
+import { createHash } from 'crypto';
+
 function escapeXml(s) {
   return String(s ?? '')
     .replace(/&/g,  '&amp;')
@@ -18,13 +20,24 @@ function escapeXml(s) {
     .replace(/'/g,  '&apos;');
 }
 
+// The file without its "Generated: <time>" line.
+const gatewayBody = (x) => String(x).replace(/^ {2}Generated: [^\n]*\n/m, '');
+
 /**
  * Same gateway file apart from its "Generated: <time>" line? (D-1: an unchanged gateway is not
  * re-registered on deploy.)
  */
 export function sameGatewayContent(a, b) {
-  const body = (x) => String(x).replace(/^ {2}Generated: [^\n]*\n/m, '');
-  return body(a) === body(b);
+  return gatewayBody(a) === gatewayBody(b);
+}
+
+/**
+ * Fix round 2 (H1): a fingerprint of a gateway file's content, without its "Generated:" line. Kept as
+ * deployed_checksum once FreeSWITCH is verified to run it, so a deploy knows whether FreeSWITCH has
+ * loaded what the file holds — the file on disk alone cannot tell (a deploy can write it and fail).
+ */
+export function gatewayContentChecksum(xml) {
+  return createHash('sha256').update(gatewayBody(xml)).digest('hex');
 }
 
 /**

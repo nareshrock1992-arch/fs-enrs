@@ -7,14 +7,22 @@
  *    `killDelay` further status checks (the slow case). A real 1.10 hides it at once and adds the
  *    new one on the next rescan, deleting the old one about a second later (0-G1 test server log);
  *  - "sofia status gateway <name>" prints "Key<tab>Value" lines, or "Invalid Gateway!";
+ *  - "reloadxml" reads the XML into memory and "rescan" uses what was read then (as FreeSWITCH
+ *    does); with `reloadFails` set (an XML file on the server has an error) it keeps the previous
+ *    XML and answers "+OK [<error>]" — not "-ERR" — exactly as FreeSWITCH 1.10.12 did on the 0-G1
+ *    test server;
  *  - gateway names are global: status and killgw find a gateway in any profile
- *    (addForeign() puts one in another profile or file, as a customer's would be).
+ *    (addForeign() puts one in another profile or file, as a customer's would be);
+ *  - it keeps each loaded gateway's password and caller-id-in-from, which "sofia status" does not
+ *    show, so tests can check that such a change really reached FreeSWITCH (fix round 2).
  */
 import { readdirSync, readFileSync } from 'fs';
 import path from 'path';
 
 export function createFakeSofia(profileDir, { killDelay = 2 } = {}) {
-  const loaded = new Map();          // name -> { proxy, username, realm, register }
+  const loaded = new Map();          // name -> { proxy, username, realm, register, password, callerIdInFrom }
+  let xml = [];                      // gateways as read by the last good reloadxml
+  const state = { reloadFails: false };
   const dying = new Map();           // name -> status checks left before it is gone
   const log = [];
 
@@ -30,7 +38,8 @@ export function createFakeSofia(profileDir, { killDelay = 2 } = {}) {
       if (!gwName) continue;
       const param = (n) => text.match(new RegExp(`<param name="${n}" value="([^"]*)"`))?.[1] ?? null;
       found.push({ name: gwName, proxy: param('proxy'), username: param('username'), realm: param('realm'),
-        register: param('register') === 'true' });
+        register: param('register') === 'true', password: param('password'),
+        callerIdInFrom: param('caller-id-in-from') === 'true' });
     }
     return found;
   }
@@ -43,10 +52,14 @@ export function createFakeSofia(profileDir, { killDelay = 2 } = {}) {
 
   async function command(cmd) {
     log.push(cmd);
-    if (cmd === 'reloadxml') return '+OK [Success]';
+    if (cmd === 'reloadxml') {
+      if (state.reloadFails) return '+OK [[error near line 147]: unexpected closing tag </profiles>]\n';
+      xml = readGatewayFiles();
+      return '+OK [Success]\n';
+    }
     let m;
     if ((m = cmd.match(/^sofia profile external rescan$/))) {
-      for (const g of readGatewayFiles()) {
+      for (const g of xml) {
         if (!loaded.has(g.name)) loaded.set(g.name, { profile: 'external', ...g });   // a loaded gateway is NOT refreshed
       }
       return '+OK scan complete';
@@ -80,5 +93,6 @@ export function createFakeSofia(profileDir, { killDelay = 2 } = {}) {
   const addForeign = (name, { profile = 'internal', proxy = '192.0.2.1:5060', username = 'theirs', register = true } = {}) =>
     loaded.set(name, { name, profile, proxy, username, realm: proxy.split(':')[0], register });
 
-  return { command, loaded, log, addForeign, rescanNow: () => command('sofia profile external rescan') };
+  const rescanNow = async () => { await command('reloadxml'); return command('sofia profile external rescan'); };
+  return { command, loaded, log, addForeign, rescanNow, state };
 }

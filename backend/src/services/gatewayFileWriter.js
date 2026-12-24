@@ -28,6 +28,7 @@ import crypto from 'crypto';
 import { fsConfig } from '../config/fsConfig.js';
 import { ENRS_GATEWAY_MARKER } from './fsServerService.js';
 import { sameGatewayContent } from '../utils/gatewayXmlGenerator.js';
+import { logger } from '../infrastructure/logger.js';
 
 export const GATEWAY_FILE_MODE = 0o640;
 export const MAX_EXISTING_FILE_BYTES = 1024 * 1024;     // a gateway file is a few hundred bytes
@@ -127,33 +128,107 @@ async function existingFileOwner(filePath, lst, seen = {}) {
   }
 }
 
+// Audit F2: the scan's bound on work — the names at the top of the SIP profiles folder plus the
+// *.xml files one folder down it inspects; more counts as "cannot be checked" (strict). A real
+// server has a few dozen; an object so tests can lower it.
+export const scanLimits = { maxEntries: 10000 };
+
+const WORD_CHAR = /[a-z0-9_]/;
 /**
- * D-1: does another file in the profile folder define a gateway with this name (a customer's, or
- * a stock file)? Read-only: *.xml files only (no hidden or temp files); a regular file is read
- * through a handle that never follows a link, at most MAX_EXISTING_FILE_BYTES.
- * Returns 'defined' (a <gateway name="..."> of this name), 'unchecked' (only with `strict`: an
- * entry that cannot be checked — a link, which FreeSWITCH's include would follow, another
- * non-regular entry, a file too large or unreadable, or an unreadable folder), or false.
- * `strict` is used when the gateway is running, so the deploy would remove it; otherwise
- * entries that cannot be checked are skipped (nothing is removed then; they must not block
- * every first deploy).
+ * Does the text hold a <gateway …> tag with name="NAME" (any attribute position, any case, single
+ * or double quotes, at most 4096 characters into the tag)? One pass, linear in the text: the
+ * earlier regular expression took seconds on crafted text (security review L4).
  */
-export async function otherFileDefinesGateway(dir, name, ownBase, { strict = true } = {}) {
-  const re = new RegExp(`<gateway\\s+name\\s*=\\s*["']${name}["']`, 'i');   // name: [A-Za-z0-9_-] only
-  const unchecked = () => (strict ? 'unchecked' : null);
-  let entries;
-  try { entries = await fs.readdir(dir); } catch { return unchecked() || false; }
-  for (const e of entries) {
-    if (e === ownBase || e.startsWith('.') || !e.endsWith('.xml')) continue;
-    const p = path.posix.join(dir, e);
+export function definesGateway(text, name) {
+  const lower = text.toLowerCase();
+  const attr = new RegExp(`name\\s*=\\s*["']${name.toLowerCase()}["']`, 'y');
+  let open = -1;                                    // just after the latest "<gateway" since the last ">"
+  for (let i = 0; i < lower.length; i++) {
+    const c = lower[i];
+    if (c === '>') { open = -1; continue; }
+    if (c === '<') {
+      if (lower.startsWith('<gateway', i) && !WORD_CHAR.test(lower[i + 8] ?? '')) { open = i + 8; i += 7; }
+      continue;
+    }
+    if (c === 'n' && open !== -1 && i - open <= 4096 && !WORD_CHAR.test(lower[i - 1] ?? '')) {
+      attr.lastIndex = i;
+      if (attr.test(lower)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * D-1 / audit F2: does any other FreeSWITCH SIP profile file define a gateway with this name (a
+ * customer's, a stock file, or one inside a profile file)? `dir` is the profile folder FS-ENRS
+ * writes into (sip_profiles/external); the whole SIP profiles folder above it is checked, as
+ * FreeSWITCH loads it: its *.xml files (the profile files, e.g. external.xml with gateways inside
+ * <gateways>) and the *.xml files one folder down (external/*.xml, internal/*.xml, …).
+ * Read-only. A regular file is read through a handle that never follows a link, at most
+ * MAX_EXISTING_FILE_BYTES. Names starting with "." are not looked at (FreeSWITCH's *.xml include
+ * does not load them; FS-ENRS temp files start with "."). Includes that point outside this folder
+ * are not followed.
+ * Returns 'defined' (a <gateway … name="NAME" …>, with the name in any attribute position),
+ * 'unchecked' (only with `strict`: something that could hold a definition but cannot be checked
+ * safely — a link, a special file, a file too large or unreadable, a folder that cannot be read,
+ * too many entries), or false. `strict` is used when the gateway is running, so a deploy could
+ * remove a gateway that is not ours; otherwise entries that cannot be checked are skipped (nothing
+ * is removed then; they must not block every first deploy). `report.definedIn` gets the file that
+ * defines the name; `report.unchecked` what could not be checked (strict: the entry that stopped
+ * the scan) — for the caller's server log, so nothing is skipped silently.
+ */
+export async function otherFileDefinesGateway(dir, name, ownBase, { strict = true, report = {} } = {}) {
+  // name: [A-Za-z0-9_-] only (gatewayNameAllowed)
+  const root = path.posix.dirname(dir);
+  const own = path.posix.join(dir, ownBase);
+  const unchecked = report.unchecked ?? (report.unchecked = []);
+  let inspected = 0;
+  const tooMany = () => ++inspected > scanLimits.maxEntries;
+  const list = async (d) => { try { return await fs.readdir(d); } catch { return null; } };
+  // Recorded either way; strict: it stops the scan ('unchecked'), not strict: it is skipped.
+  const cannotCheck = (p) => { unchecked.push(p); return strict; };
+  const crowded = `${root} (more than ${scanLimits.maxEntries} entries)`;
+  const found = (p) => { report.definedIn = p; return 'defined'; };
+
+  // One *.xml entry: 'defined' | 'unchecked' | null.
+  async function checkFile(p) {
     let lst;
-    try { lst = await fs.lstat(p); } catch { continue; }            // gone meanwhile
-    if (!lst.isFile() || lst.size > MAX_EXISTING_FILE_BYTES) { if (unchecked()) return unchecked(); continue; }
+    try { lst = await fs.lstat(p); } catch (err) { return err.code === 'ENOENT' ? null : 'unchecked'; }
+    if (!lst.isFile() || lst.size > MAX_EXISTING_FILE_BYTES) return 'unchecked';     // link, folder, special, too big
     const seen = {};
     const r = await readBounded(p, seen);
-    if (r === 'gone') continue;
-    if (r !== 'read') { if (unchecked()) return unchecked(); continue; }
-    if (re.test(seen.text)) return 'defined';
+    if (r === 'gone') return null;
+    if (r !== 'read') return 'unchecked';
+    return definesGateway(seen.text, name) ? 'defined' : null;
+  }
+
+  const top = await list(root);
+  if (!top) return cannotCheck(root) ? 'unchecked' : false;
+  for (const e of top) {
+    if (e.startsWith('.')) continue;
+    if (tooMany()) return cannotCheck(crowded) ? 'unchecked' : false;
+    const p = path.posix.join(root, e);
+    let lst;
+    try { lst = await fs.lstat(p); } catch (err) { if (err.code === 'ENOENT') continue; if (cannotCheck(p)) return 'unchecked'; continue; }
+    if (lst.isSymbolicLink()) { if (cannotCheck(p)) return 'unchecked'; continue; }   // a linked file or profile folder
+    if (lst.isDirectory()) {
+      const inner = await list(p);
+      if (!inner) { if (cannotCheck(p)) return 'unchecked'; continue; }
+      for (const f of inner) {
+        if (f.startsWith('.') || !f.endsWith('.xml')) continue;
+        const fp = path.posix.join(p, f);
+        if (fp === own) continue;
+        if (tooMany()) return cannotCheck(crowded) ? 'unchecked' : false;
+        const r = await checkFile(fp);
+        if (r === 'defined') return found(fp);
+        if (r === 'unchecked' && cannotCheck(fp)) return r;
+      }
+      continue;
+    }
+    if (!e.endsWith('.xml')) continue;
+    const r = await checkFile(p);
+    if (r === 'defined') return found(p);
+    if (r === 'unchecked' && cannotCheck(p)) return r;
   }
   return false;
 }
@@ -266,7 +341,8 @@ export async function writeGatewayFile(filePath, xml, opts = {}) {
         try {
           await fh.chown(st.uid, fsConfig.fsGid);           // this open file only: keep owner, set the FreeSWITCH group
         } catch (err) {
-          console.warn(`[gatewayFileWriter] cannot set group ${fsConfig.fsGid} on a gateway file: ${err.code || err.message}`);
+          logger.warn({ module: 'gatewayFileWriter', gid: fsConfig.fsGid, err: err.code || err.message },
+            'Cannot give a gateway file to the FreeSWITCH group');
           throw refuse('FS_GROUP_NOT_APPLIED',
             'FS-ENRS could not give the gateway file to the FreeSWITCH group, so FreeSWITCH would not be able to read it. ' +
             `Nothing was changed. Ask the server operator to add the FS-ENRS service to the FreeSWITCH group. ${GUIDE}`);
