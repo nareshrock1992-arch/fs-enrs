@@ -14,6 +14,10 @@ import { fsPathService } from './freeSwitchPathService.js';
 import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
 import { eslCommand } from './eslService.js';
 import { query } from '../db/pool.js';
+import { deployRefusal } from './fsServerService.js';
+
+// The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
+const DEPLOY_PROFILE = 'external';
 
 function gatewayFilePath(name) {
   return path.posix.join(fsPathService.getSipProfileDir(), 'external', `${name}.xml`);
@@ -29,6 +33,17 @@ export async function deployGateway(gatewayId) {
   if (!gw.is_active) {
     const message = `Gateway "${gw.name}" is switched off. Switch it on and save before deploying it.`;
     throw Object.assign(new Error(message), { status: 409, httpBody: { error: message, code: 'GATEWAY_INACTIVE' } });
+  }
+  // M-1 (0-G1 Stage B): nothing is written until a Super Admin has recorded the server and
+  // adopted its existing gateway files; on a shared server (model A) the profile needs an
+  // owner's approval. A refusal writes no file and is kept on the gateway row.
+  const refusal = await deployRefusal(gw, DEPLOY_PROFILE);
+  if (refusal) {
+    await query(
+      `UPDATE sip_gateways SET deploy_state = 'refused', deploy_message = $2, updated_at = now() WHERE id = $1`,
+      [gatewayId, refusal.message]
+    );
+    throw Object.assign(new Error(refusal.message), { status: 409, httpBody: { error: refusal.message, code: refusal.code } });
   }
 
   const xml = generateGatewayXml(gw);
@@ -68,8 +83,12 @@ export async function deployGateway(gatewayId) {
 
   const status = reloaded && verified ? 'success' : 'failed';
   await query(
-    `UPDATE sip_gateways SET last_deployed_at = now(), last_deployment_status = $2, updated_at = now() WHERE id = $1`,
-    [gatewayId, status]
+    `UPDATE sip_gateways
+        SET last_deployed_at = now(), last_deployment_status = $2::text, updated_at = now(),
+            deploy_state = CASE WHEN $2::text = 'success' THEN 'deployed' ELSE 'failed' END,
+            deploy_message = CASE WHEN $2::text = 'success' THEN NULL ELSE $3::text END
+      WHERE id = $1`,
+    [gatewayId, status, reloadError || (verified ? null : 'FreeSWITCH did not report the gateway after the reload.')]
   );
 
   return {
