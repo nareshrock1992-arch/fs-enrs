@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import {
-  getActiveServer, activeGrants, gatewayInventory, activeCampaigns, writeAudit, httpError, deployRefusal,
+  getActiveServer, activeGrants, gatewayInventory, activeCampaigns, writeAudit, httpError, deployRefusal, SERVER_LOCK_SQL,
 } from '../services/fsServerService.js';
 
 const ServerSchema = z.object({
@@ -21,14 +21,19 @@ const ServerSchema = z.object({
 const GrantSchema = z.object({
   sip_profile: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/).refine(v => v !== '.' && v !== '..', 'not a valid profile name'),
   approved_by: z.string().trim().min(1).max(200),
-  approved_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'use YYYY-MM-DD'),
+  approved_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'use YYYY-MM-DD').refine(isCalendarDate, 'not a real date'),
   reference:   z.string().trim().max(200).optional().nullable(),
 }).strict();
+
+function isCalendarDate(v) {
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
 
 const AdoptSchema = z.object({ confirm: z.literal(true) }).strict();
 
 // Serialises every change to the server record (platform-wide; one key for the whole table).
-const lockServer = tq => tq(`SELECT pg_advisory_xact_lock(hashtext('freeswitch_servers'))`);
+const lockServer = tq => tq(`SELECT pg_advisory_xact_lock(${SERVER_LOCK_SQL})`);
 
 async function status() {
   const server = await getActiveServer();
@@ -108,6 +113,12 @@ export const adopt = asyncHandler(async (req, res) => {
   const inventory = await gatewayInventory();
   if (!inventory.readable) {
     throw httpError(409, 'INVENTORY_UNREADABLE', `The gateway files cannot be checked: ${inventory.reason} Nothing was adopted.`);
+  }
+  if (inventory.unreadable.length) {
+    const err = httpError(409, 'INVENTORY_UNREADABLE',
+      `${inventory.unreadable.length} gateway file(s) or folder(s) could not be read, so the list is not complete. Nothing was adopted.`);
+    err.httpBody.unreadable = inventory.unreadable;
+    throw err;
   }
   await withTransaction(async tq => {
     await lockServer(tq);

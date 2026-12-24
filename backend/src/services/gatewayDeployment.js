@@ -13,8 +13,8 @@ import path from 'path';
 import { fsPathService } from './freeSwitchPathService.js';
 import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
 import { eslCommand } from './eslService.js';
-import { query } from '../db/pool.js';
-import { deployRefusal } from './fsServerService.js';
+import { query, withTransaction } from '../db/pool.js';
+import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
 
 // The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
 const DEPLOY_PROFILE = 'external';
@@ -37,21 +37,29 @@ export async function deployGateway(gatewayId) {
   // M-1 (0-G1 Stage B): nothing is written until a Super Admin has recorded the server and
   // adopted its existing gateway files; on a shared server (model A) the profile needs an
   // owner's approval. A refusal writes no file and is kept on the gateway row.
-  const refusal = await deployRefusal(gw, DEPLOY_PROFILE);
-  if (refusal) {
-    await query(
-      `UPDATE sip_gateways SET deploy_state = 'refused', deploy_message = $2, updated_at = now() WHERE id = $1`,
-      [gatewayId, refusal.message]
-    );
-    throw Object.assign(new Error(refusal.message), { status: 409, httpBody: { error: refusal.message, code: refusal.code } });
-  }
-
+  // The check and the file write run under the server lock (shared), so a Super Admin cannot
+  // withdraw the approval or change the server in between. The lock is released before the
+  // FreeSWITCH reload, which can take seconds.
   const xml = generateGatewayXml(gw);
   const filePath = gatewayFilePath(gw.name);
-
-  await fs.mkdir(path.posix.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, xml, 'utf8');
-  await fs.chmod(filePath, 0o644).catch(() => {});
+  const refusal = await withTransaction(async (tq) => {
+    await tq(`SELECT pg_advisory_xact_lock_shared(${SERVER_LOCK_SQL})`);
+    const r = await deployRefusal(gw, DEPLOY_PROFILE, tq);
+    if (r) {
+      await tq(
+        `UPDATE sip_gateways SET deploy_state = 'refused', deploy_message = $2, updated_at = now() WHERE id = $1`,
+        [gatewayId, r.message]
+      );
+      return r;
+    }
+    await fs.mkdir(path.posix.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, xml, 'utf8');
+    await fs.chmod(filePath, 0o644).catch(() => {});
+    return null;
+  });
+  if (refusal) {
+    throw Object.assign(new Error(refusal.message), { status: 409, httpBody: { error: refusal.message, code: refusal.code } });
+  }
 
   let reloaded = true;
   let reloadError = null;

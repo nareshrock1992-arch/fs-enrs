@@ -24,6 +24,8 @@ export function httpError(status, code, message) {
   return Object.assign(new Error(message), { status, httpBody: { error: message, code } });
 }
 
+const MAX_GATEWAY_FILE_BYTES = 1024 * 1024;   // a gateway file is a few hundred bytes
+
 export async function getActiveServer(tq = query) {
   const { rows: [srv] } = await tq(
     `SELECT id, name, deployment_model, adopted_at, created_by, created_at, updated_at
@@ -45,8 +47,8 @@ export async function activeGrants(serverId, tq = query) {
  * Is deploying this gateway allowed? Returns null when allowed, else { code, message } in
  * plain words for the admin. Pure read; the caller decides what to record.
  */
-export async function deployRefusal(gw, profile = gw.sip_profile) {
-  const srv = await getActiveServer();
+export async function deployRefusal(gw, profile = gw.sip_profile, tq = query) {
+  const srv = await getActiveServer(tq);
   if (!srv) {
     return { code: 'SERVER_NOT_READY',
       message: 'Gateway deploys are paused: a Super Admin must first record how this FreeSWITCH server is used and adopt its existing gateway files. Calls keep working.' };
@@ -56,7 +58,7 @@ export async function deployRefusal(gw, profile = gw.sip_profile) {
       message: 'Gateway deploys are paused: a Super Admin must adopt the gateway files that were on the server before the upgrade. Calls keep working.' };
   }
   if (srv.deployment_model === 'A') {
-    const grants = await activeGrants(srv.id);
+    const grants = await activeGrants(srv.id, tq);
     if (!grants.some(g => g.sip_profile === profile)) {
       return { code: 'PROFILE_NOT_APPROVED',
         message: `This FreeSWITCH server is shared, and FS-ENRS has no approval to write gateway files in the "${profile}" profile. A Super Admin can record the owner's approval.` };
@@ -86,16 +88,23 @@ export async function gatewayInventory() {
   try {
     profiles = (await fs.readdir(root, { withFileTypes: true })).filter(d => d.isDirectory()).map(d => d.name);
   } catch (err) {
-    return { root, readable: false, reason: err.code === 'ENOENT' ? 'The SIP profile folder does not exist.' : 'The SIP profile folder cannot be read.', files: [], missing: [] };
+    return { root, readable: false, reason: err.code === 'ENOENT' ? 'The SIP profile folder does not exist.' : 'The SIP profile folder cannot be read.', files: [], missing: [], unreadable: [] };
   }
+  // Anything that cannot be read is listed, never skipped quietly: adoption needs the full picture.
+  const unreadable = [];
   const seen = new Set();
   for (const profile of profiles.sort()) {
     let names = [];
-    try { names = await fs.readdir(path.posix.join(root, profile)); } catch { continue; }
+    try { names = await fs.readdir(path.posix.join(root, profile)); } catch { unreadable.push(`${profile}/`); continue; }
     for (const file of names.filter(n => n.toLowerCase().endsWith('.xml')).sort()) {
       const rel = `${profile}/${file}`;
       let text = '';
-      try { text = await fs.readFile(path.posix.join(root, profile, file), 'utf8'); } catch { continue; }
+      try {
+        const full = path.posix.join(root, profile, file);
+        const st = await fs.stat(full);
+        if (!st.isFile() || st.size > MAX_GATEWAY_FILE_BYTES) { unreadable.push(rel); continue; }
+        text = await fs.readFile(full, 'utf8');
+      } catch { unreadable.push(rel); continue; }
       const gwName = file.replace(/\.xml$/i, '');
       const gw = byName.get(gwName);
       let kind = 'customer';
@@ -110,7 +119,7 @@ export async function gatewayInventory() {
   const missing = gateways
     .filter(g => g.last_deployed_at && !seen.has(g.id))
     .map(g => ({ gateway_id: g.id, gateway_name: g.name, tenant_id: g.tenant_id }));
-  return { root, readable: true, files, missing };
+  return { root, readable: true, files, missing, unreadable };
 }
 
 export async function activeCampaigns(tq = query) {
@@ -121,6 +130,11 @@ export async function activeCampaigns(tq = query) {
   );
   return rows;
 }
+
+// Deploys take this lock shared; every change to the server record or its approvals takes it
+// exclusively (see fsServerController). So an approval cannot be withdrawn, or the model
+// changed, between a deploy's check and its file write.
+export const SERVER_LOCK_SQL = `hashtext('freeswitch_servers')`;
 
 export async function writeAudit(tq, userId, action, entityType, entityId, details) {
   await tq(

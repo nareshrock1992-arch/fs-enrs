@@ -10,7 +10,8 @@
  *  SRV-5  adoption: needs confirm, refused while an ENS campaign is queued/running/paused (D16),
  *         sets adopted_at, audited; then model B deploys
  *  SRV-6  model A: deploy needs an owner's approval for the profile; revoking it stops deploys
- *  SRV-7  one server only; every change is audited
+ *  SRV-7  one server only; every change is audited; a deleted server row counts as none
+ *  SRV-8  an approval withdrawn while a deploy waits on the server lock stops that deploy
  *
  * FreeSWITCH is never contacted: the SIP profile folder is a temp folder and eslCommand is mocked.
  */
@@ -37,7 +38,7 @@ vi.mock('../../services/eslService.js', async (importOriginal) => ({ ...(await i
 const { default: request } = await import('supertest');
 const { default: bcrypt }  = await import('bcryptjs');
 const { default: server }  = await import('../../../server.js');
-const { query }            = await import('../../db/pool.js');
+const { query, pool }      = await import('../../db/pool.js');
 const { generateGatewayXml } = await import('../../utils/gatewayXmlGenerator.js');
 
 const TS = Date.now();
@@ -214,6 +215,20 @@ describe('SRV-5: adoption', () => {
     expect((await request(server).get('/api/v1/freeswitch-server').set(auth(tok.super))).body.server.adopted_at).toBeNull();
   });
 
+  it('a file that cannot be read stops the adoption (the list would not be complete)', async () => {
+    const odd = path.join(profiles, 'external', 'odd_entry.xml');
+    mkdirSync(odd);   // a folder named like a gateway file cannot be read as one
+    try {
+      const inv = await request(server).get('/api/v1/freeswitch-server/inventory').set(auth(tok.super));
+      expect(inv.body.unreadable).toEqual(['external/odd_entry.xml']);
+      const res = await request(server).post('/api/v1/freeswitch-server/adopt').set(auth(tok.super)).send({ confirm: true });
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('INVENTORY_UNREADABLE');
+      expect(res.body.unreadable).toEqual(['external/odd_entry.xml']);
+      expect((await request(server).get('/api/v1/freeswitch-server').set(auth(tok.super))).body.server.adopted_at).toBeNull();
+    } finally { rmSync(odd, { recursive: true, force: true }); }
+  });
+
   it('adopts, writes an audit row with the counts, then a model B deploy works', async () => {
     const before = readFileSync(fileOf(gwLegacy.name), 'utf8');
     const res = await request(server).post('/api/v1/freeswitch-server/adopt').set(auth(tok.super)).send({ confirm: true });
@@ -232,6 +247,16 @@ describe('SRV-5: adoption', () => {
     const row = await gwRow(gw.id);
     expect(row.deploy_state).toBe('deployed');
     expect(row.deploy_message).toBeNull();
+  });
+
+  it('a deploy whose FreeSWITCH reload fails is recorded as failed, with the reason', async () => {
+    eslCommand.mockRejectedValueOnce(new Error('ESL not connected'));
+    const res = await deploy(gw.id);
+    expect(res.status).toBe(422);
+    expect(res.body.status).toBe('failed');
+    const row = await gwRow(gw.id);
+    expect(row.deploy_state).toBe('failed');
+    expect(row.deploy_message).toBe('ESL not connected');
   });
 
   it('adopting again is recorded as a re-adoption', async () => {
@@ -268,6 +293,11 @@ describe('SRV-6: shared server (model A) needs the owner\'s approval per profile
       .send({ sip_profile: 'external', approved_by: '' , approved_on: '2026-12-24' })).status).toBe(400);
     expect((await request(server).post('/api/v1/freeswitch-server/grants').set(auth(tok.super))
       .send({ sip_profile: '..', approved_by: 'Owner', approved_on: '2026-12-24' })).status).toBe(400);
+    for (const approved_on of ['2026-02-30', '2026-13-01', '24-12-2026']) {
+      const bad = await request(server).post('/api/v1/freeswitch-server/grants').set(auth(tok.super))
+        .send({ sip_profile: 'external', approved_by: 'Owner', approved_on });
+      expect(bad.status, approved_on).toBe(400);
+    }
     const g = await request(server).post('/api/v1/freeswitch-server/grants').set(auth(tok.super))
       .send({ sip_profile: 'external', approved_by: 'Telecom owner', approved_on: '2026-12-24', reference: 'CHG-1' });
     expect(g.status).toBe(201);
@@ -287,9 +317,55 @@ describe('SRV-6: shared server (model A) needs the owner\'s approval per profile
   });
 });
 
+describe('SRV-8: withdrawing an approval while a deploy waits stops that deploy', () => {
+  it('the deploy waits on the server lock, sees the withdrawal and writes no file', async () => {
+    const g = await request(server).post('/api/v1/freeswitch-server/grants').set(auth(tok.super))
+      .send({ sip_profile: 'external', approved_by: 'Telecom owner', approved_on: '2026-12-24' });
+    expect(g.status).toBe(201);
+    const grantId = g.body.grants.find(x => x.sip_profile === 'external').id;
+    const gwRace = await makeGateway(`srv_race_${TS}`);
+
+    const other = await pool.connect();   // a Super Admin withdrawing the approval, holding the server lock
+    let pending = null;
+    try {
+      await other.query('BEGIN');
+      await other.query(`SELECT pg_advisory_xact_lock(hashtext('freeswitch_servers'))`);
+      await other.query(`UPDATE gateway_ownership_grants SET revoked_at = now() WHERE id = $1`, [grantId]);
+
+      pending = deploy(gwRace.id).then(r => r);
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        const { rows: [w] } = await query(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`);
+        waiting = w.n > 0;
+        if (!waiting) await new Promise(r => setTimeout(r, 50));
+      }
+      expect(waiting, 'deploy should wait on the server lock').toBe(true);
+      await other.query('COMMIT');
+
+      const res = await pending;
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('PROFILE_NOT_APPROVED');
+      expect(existsSync(fileOf(gwRace.name))).toBe(false);
+    } finally {
+      await other.query('ROLLBACK').catch(() => {});
+      other.release();
+      if (pending) await pending.catch(() => {});
+    }
+  });
+});
+
 describe('SRV-7: one server only; every change is audited', () => {
   it('a second server row is refused by the database', async () => {
     await expect(query(`INSERT INTO freeswitch_servers (name, deployment_model) VALUES ('second','B')`)).rejects.toThrow();
+  });
+  it('a deleted server row counts as no server: deploys are refused again', async () => {
+    await query(`UPDATE freeswitch_servers SET deleted_at = now() WHERE deleted_at IS NULL`);
+    const res = await deploy(gw.id);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('SERVER_NOT_READY');
+    expect((await request(server).get('/api/v1/freeswitch-server').set(auth(tok.super))).body.server).toBeNull();
   });
   it('audit rows exist for record, change, grant and revoke', async () => {
     for (const a of ['fs_server_recorded', 'fs_server_changed', 'fs_grant_recorded', 'fs_grant_revoked']) {
