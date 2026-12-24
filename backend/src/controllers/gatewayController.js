@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
-import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
+import { effectiveTenantId, requireTenantForWrite, validateTargetTenant } from '../middleware/tenantScope.js';
 import { deployGateway } from '../services/gatewayDeployment.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
@@ -20,13 +20,29 @@ const GatewaySchema = z.object({
   sip_domain:          emptyToNull,
 });
 
+// Columns returned to the UI. The password is NEVER returned (0-G1, G4b); the UI only
+// needs to know whether one is stored.
+const PUBLIC_COLUMNS = `id, tenant_id, name, type, host, port, username, register,
+  caller_id_in_from, sip_domain, is_default_outbound, is_active,
+  last_deployed_at, last_deployment_status, created_at, updated_at,
+  (password IS NOT NULL AND password <> '') AS password_set`;
+
+// Serialise "default outbound" changes per tenant with a transaction-scoped advisory lock,
+// so two parallel requests cannot leave two defaults — also when the tenant has no gateway
+// row yet to lock (two parallel creates). Released automatically at COMMIT/ROLLBACK.
+const lockTenantGateways = (tq, tenantId) => tq(
+  `SELECT pg_advisory_xact_lock(hashtext('fs-enrs:sip_gateways:default_outbound'), $1)`,
+  [tenantId]
+);
+
+const apiError = (status, code, message, extra = {}) =>
+  Object.assign(new Error(message), { status, httpBody: { error: message, code, ...extra } });
+
 // GET /api/v1/gateways
 export const listGateways = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
   const { rows } = await query(
-    `SELECT id, tenant_id, name, type, host, port, username, register,
-            caller_id_in_from, sip_domain, is_default_outbound, is_active,
-            last_deployed_at, last_deployment_status, created_at, updated_at
+    `SELECT ${PUBLIC_COLUMNS}
      FROM sip_gateways
      WHERE ($1::int IS NULL OR tenant_id = $1) AND deleted_at IS NULL
      ORDER BY name`,
@@ -41,15 +57,18 @@ export const createGateway = asyncHandler(async (req, res) => {
   const tenantId = requireTenantForWrite(req);
 
   const gw = await withTransaction(async tq => {
+    if (req.user?.role === 'SUPER_ADMIN') await validateTargetTenant(tq, tenantId);
     if (d.is_default_outbound) {
-      await tq(`UPDATE sip_gateways SET is_default_outbound = false WHERE tenant_id = $1`, [tenantId]);
+      await lockTenantGateways(tq, tenantId);
+      await tq(`UPDATE sip_gateways SET is_default_outbound = false
+                WHERE tenant_id = $1 AND is_default_outbound = true AND deleted_at IS NULL`, [tenantId]);
     }
     const { rows: [row] } = await tq(
       `INSERT INTO sip_gateways
          (tenant_id, name, type, host, port, username, password, register,
           caller_id_in_from, sip_domain, is_default_outbound, is_active)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-       RETURNING *`,
+       RETURNING ${PUBLIC_COLUMNS}`,
       [tenantId, d.name, d.type, d.host, d.port, d.username, d.password,
        d.register, d.caller_id_in_from, d.sip_domain ?? null,
        d.is_default_outbound, d.is_active]
@@ -61,35 +80,75 @@ export const createGateway = asyncHandler(async (req, res) => {
 });
 
 // PUT /api/v1/gateways/:id
+//
+// The gateway name is fixed after create (0-G1, G19): it is the FreeSWITCH gateway name
+// that ENS/ERS configurations and campaigns store and dial (sofia/gateway/<name>/...).
+// Sending the current name again is accepted (the edit form does); any other name is refused.
+//
+// "Default outbound" is one gateway per tenant. Setting it clears the flag only on the
+// other gateways of the SAME tenant as this gateway (0-G1, G20). A SUPER_ADMIN must have a
+// target tenant selected for that change; with "All Tenants" it is refused, so another
+// tenant's default can never be cleared by accident.
 export const updateGateway = asyncHandler(async (req, res) => {
   const d = GatewaySchema.partial().parse(req.body);
   const tenantId = effectiveTenantId(req);
 
   const gw = await withTransaction(async tq => {
+    // Read first without a lock (to learn the tenant), then lock in one fixed order:
+    // a "default outbound" change takes the tenant lock first, then this row. Never
+    // "own row first, then the tenant" — that order deadlocks when two gateways of one
+    // tenant are made default at the same time.
+    const { rows: [current] } = await tq(
+      `SELECT id, tenant_id, name FROM sip_gateways
+       WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
+      [req.params.id, tenantId]
+    );
+    if (!current) return null;
+
+    if (d.name !== undefined && d.name !== current.name) {
+      throw apiError(400, 'GATEWAY_NAME_IMMUTABLE',
+        `The gateway name cannot be changed after it is created. Emergency services dial this gateway by its name "${current.name}". To use a different name, add a new gateway.`);
+    }
+
     if (d.is_default_outbound) {
+      if (req.user?.role === 'SUPER_ADMIN' && tenantId === null) {
+        throw apiError(400, 'TENANT_REQUIRED_FOR_DEFAULT',
+          'Select the tenant first. The default outbound gateway is set per tenant, so this change needs a selected tenant.');
+      }
+      if (current.tenant_id !== null) {
+        await lockTenantGateways(tq, current.tenant_id);
+      }
+    }
+
+    const { rows: [locked] } = await tq(
+      `SELECT id FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [current.id]
+    );
+    if (!locked) return null;   // deleted meanwhile
+
+    if (d.is_default_outbound && current.tenant_id !== null) {
       await tq(
-        `UPDATE sip_gateways SET is_default_outbound = false
-         WHERE ($1::int IS NULL OR tenant_id = $1) AND id != $2`,
-        [tenantId, req.params.id]
+        `UPDATE sip_gateways SET is_default_outbound = false, updated_at = now()
+         WHERE tenant_id = $1 AND id != $2 AND is_default_outbound = true AND deleted_at IS NULL`,
+        [current.tenant_id, current.id]
       );
     }
+
     const { rows: [row] } = await tq(
       `UPDATE sip_gateways SET
-         name                = COALESCE($3,  name),
-         type                = COALESCE($4,  type),
-         host                = COALESCE($5,  host),
-         port                = COALESCE($6,  port),
-         username            = COALESCE($7,  username),
-         password            = COALESCE($8,  password),
-         register            = COALESCE($9,  register),
-         caller_id_in_from   = COALESCE($10, caller_id_in_from),
-         sip_domain          = $11,
-         is_default_outbound = COALESCE($12, is_default_outbound),
-         is_active           = COALESCE($13, is_active),
+         type                = COALESCE($2,  type),
+         host                = COALESCE($3,  host),
+         port                = COALESCE($4,  port),
+         username            = COALESCE($5,  username),
+         password            = COALESCE($6,  password),
+         register            = COALESCE($7,  register),
+         caller_id_in_from   = COALESCE($8,  caller_id_in_from),
+         sip_domain          = $9,
+         is_default_outbound = COALESCE($10, is_default_outbound),
+         is_active           = COALESCE($11, is_active),
          updated_at          = now()
-       WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL
-       RETURNING *`,
-      [req.params.id, tenantId, d.name, d.type, d.host, d.port, d.username,
+       WHERE id = $1
+       RETURNING ${PUBLIC_COLUMNS}`,
+      [current.id, d.type, d.host, d.port, d.username,
        d.password, d.register, d.caller_id_in_from, d.sip_domain,
        d.is_default_outbound, d.is_active]
     );
@@ -116,11 +175,18 @@ export const deleteGateway = asyncHandler(async (req, res) => {
 export const deployGatewayRoute = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
   const { rows: [gw] } = await query(
-    `SELECT id FROM sip_gateways
+    `SELECT id, name, is_active FROM sip_gateways
      WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
     [req.params.id, tenantId]
   );
   if (!gw) return res.status(404).json({ error: 'Gateway not found' });
+  // An inactive gateway is never written to FreeSWITCH (0-G1, G16).
+  if (!gw.is_active) {
+    return res.status(409).json({
+      error: `Gateway "${gw.name}" is switched off. Switch it on and save before deploying it.`,
+      code:  'GATEWAY_INACTIVE',
+    });
+  }
 
   const result = await deployGateway(req.params.id);
   res.status(result.status === 'success' ? 200 : 422).json(result);

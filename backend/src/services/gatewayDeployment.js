@@ -25,6 +25,11 @@ export async function deployGateway(gatewayId) {
     [gatewayId]
   );
   if (!gw) throw Object.assign(new Error('Gateway not found'), { status: 404 });
+  // Checked again here (not only in the route): an inactive gateway is never written (0-G1, G16).
+  if (!gw.is_active) {
+    const message = `Gateway "${gw.name}" is switched off. Switch it on and save before deploying it.`;
+    throw Object.assign(new Error(message), { status: 409, httpBody: { error: message, code: 'GATEWAY_INACTIVE' } });
+  }
 
   const xml = generateGatewayXml(gw);
   const filePath = gatewayFilePath(gw.name);
