@@ -242,6 +242,16 @@ describe('GW-4: default outbound gateway is per tenant (G20)', () => {
     expect((await gwRow(a2)).host).toBe('10.0.0.44');
   });
 
+  it('SUPER_ADMIN in All Tenants saving the real edit form of a current default (flag re-sent) is accepted', async () => {
+    // exactly what TelephonyGateways.jsx sends on save: the whole form, incl. the unchanged flag
+    const form = { name: `gw4_a1_${TS}`, type: 'generic_sip', host: '10.0.0.45', port: 5060, sip_domain: null,
+      username: '', password: '', register: true, caller_id_in_from: false, is_default_outbound: true, is_active: true };
+    const res = await request(server).put(`/api/v1/gateways/${a1}`).set(auth(tok.super)).send(form);
+    expect(res.status).toBe(200);
+    expect((await gwRow(a1)).host).toBe('10.0.0.45');
+    expect(await defaults()).toEqual({ [a1]: true, [a2]: false, [b1]: true });
+  });
+
   it('SUPER_ADMIN with tenant A selected: A\'s default moves, tenant B\'s default is untouched', async () => {
     const res = await request(server).put(`/api/v1/gateways/${a2}?tenant_id=${tenantA}`).set(auth(tok.super))
       .send({ is_default_outbound: true });

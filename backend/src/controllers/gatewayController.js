@@ -99,7 +99,7 @@ export const updateGateway = asyncHandler(async (req, res) => {
     // "own row first, then the tenant" — that order deadlocks when two gateways of one
     // tenant are made default at the same time.
     const { rows: [current] } = await tq(
-      `SELECT id, tenant_id, name FROM sip_gateways
+      `SELECT id, tenant_id, name, is_default_outbound FROM sip_gateways
        WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NULL`,
       [req.params.id, tenantId]
     );
@@ -110,7 +110,11 @@ export const updateGateway = asyncHandler(async (req, res) => {
         `The gateway name cannot be changed after it is created. Emergency services dial this gateway by its name "${current.name}". To use a different name, add a new gateway.`);
     }
 
-    if (d.is_default_outbound) {
+    // The edit form always sends the flag back. Re-sending "default" for a gateway that is
+    // already its tenant's default changes nothing, so it needs no tenant and no lock.
+    const makesDefault = d.is_default_outbound === true && !current.is_default_outbound;
+
+    if (makesDefault) {
       if (req.user?.role === 'SUPER_ADMIN' && tenantId === null) {
         throw apiError(400, 'TENANT_REQUIRED_FOR_DEFAULT',
           'Select the tenant first. The default outbound gateway is set per tenant, so this change needs a selected tenant.');
@@ -125,7 +129,7 @@ export const updateGateway = asyncHandler(async (req, res) => {
     );
     if (!locked) return null;   // deleted meanwhile
 
-    if (d.is_default_outbound && current.tenant_id !== null) {
+    if (makesDefault && current.tenant_id !== null) {
       await tq(
         `UPDATE sip_gateways SET is_default_outbound = false, updated_at = now()
          WHERE tenant_id = $1 AND id != $2 AND is_default_outbound = true AND deleted_at IS NULL`,
@@ -150,7 +154,10 @@ export const updateGateway = asyncHandler(async (req, res) => {
        RETURNING ${PUBLIC_COLUMNS}`,
       [current.id, d.type, d.host, d.port, d.username,
        d.password, d.register, d.caller_id_in_from, d.sip_domain,
-       d.is_default_outbound, d.is_active]
+       // true only when this request makes it the default (under the tenant lock); a re-sent
+       // "true" keeps the stored value, so it can never undo a parallel change of the default
+       makesDefault ? true : (d.is_default_outbound === false ? false : null),
+       d.is_active]
     );
     return row;
   });
