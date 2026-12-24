@@ -7,6 +7,7 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vites
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync, utimesSync, lutimesSync, promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { performance } from 'perf_hooks';
 
 const { writeGatewayFile, checkProfileFolder, otherFileDefinesGateway, definesGateway, scanLimits, GATEWAY_FILE_MODE, MAX_EXISTING_FILE_BYTES } = await import('../../services/gatewayFileWriter.js');
 const { logger } = await import('../../infrastructure/logger.js');
