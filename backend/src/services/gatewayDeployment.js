@@ -8,13 +8,13 @@
  * second deployment path.
  */
 
-import { promises as fs } from 'fs';
 import path from 'path';
 import { fsPathService } from './freeSwitchPathService.js';
 import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
 import { eslCommand } from './eslService.js';
 import { query, withTransaction } from '../db/pool.js';
 import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
+import { writeGatewayFile } from './gatewayFileWriter.js';
 
 // The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
 const DEPLOY_PROFILE = 'external';
@@ -44,18 +44,23 @@ export async function deployGateway(gatewayId) {
   const filePath = gatewayFilePath(gw.name);
   const refusal = await withTransaction(async (tq) => {
     await tq(`SELECT pg_advisory_xact_lock_shared(${SERVER_LOCK_SQL})`);
-    const r = await deployRefusal(gw, DEPLOY_PROFILE, tq);
+    let r = await deployRefusal(gw, DEPLOY_PROFILE, tq);
+    if (!r) {
+      try {
+        // 0640, FreeSWITCH group, never touches the folder or another file (0-G1 Stage C, F3/F8).
+        await writeGatewayFile(filePath, xml);
+      } catch (err) {
+        if (!err.httpBody) throw err;
+        r = { code: err.httpBody.code, message: err.httpBody.error };
+      }
+    }
     if (r) {
       await tq(
         `UPDATE sip_gateways SET deploy_state = 'refused', deploy_message = $2, updated_at = now() WHERE id = $1`,
         [gatewayId, r.message]
       );
-      return r;
     }
-    await fs.mkdir(path.posix.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, xml, 'utf8');
-    await fs.chmod(filePath, 0o644).catch(() => {});
-    return null;
+    return r;
   });
   if (refusal) {
     throw Object.assign(new Error(refusal.message), { status: 409, httpBody: { error: refusal.message, code: refusal.code } });

@@ -16,7 +16,7 @@
  * FreeSWITCH is never contacted: the SIP profile folder is a temp folder and eslCommand is mocked.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 
@@ -247,6 +247,26 @@ describe('SRV-5: adoption', () => {
     const row = await gwRow(gw.id);
     expect(row.deploy_state).toBe('deployed');
     expect(row.deploy_message).toBeNull();
+    // Stage C (F3): the file holding the SIP password is not readable by other users
+    expect(statSync(fileOf(gw.name)).mode & 0o777).toBe(0o640);
+  });
+
+  it('the server status shows the profile folder check (read-only)', async () => {
+    const res = await request(server).get('/api/v1/freeswitch-server').set(auth(tok.super));
+    expect(res.body.profile_folder).toMatchObject({ exists: true, ready: true, writable: true, world_writable: false });
+  });
+
+  it('a customer file with the gateway\'s name is left alone; the refusal is kept on the gateway (Stage C)', async () => {
+    const gwClash = await makeGateway(`srv_clash_${TS}`);
+    writeFileSync(fileOf(gwClash.name), '<include><gateway name="theirs"/></include>');
+    const res = await deploy(gwClash.id);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('FILE_NOT_OURS');
+    expect(readFileSync(fileOf(gwClash.name), 'utf8')).toBe('<include><gateway name="theirs"/></include>');
+    const row = await gwRow(gwClash.id);
+    expect(row.deploy_state).toBe('refused');
+    expect(row.deploy_message).toMatch(/not written by FS-ENRS/);
+    rmSync(fileOf(gwClash.name));
   });
 
   it('a deploy whose FreeSWITCH reload fails is recorded as failed, with the reason', async () => {

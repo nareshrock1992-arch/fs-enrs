@@ -9,6 +9,9 @@
 import { z } from 'zod';
 import { withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import path from 'path';
+import { fsPathService } from '../services/freeSwitchPathService.js';
+import { checkProfileFolder } from '../services/gatewayFileWriter.js';
 import {
   getActiveServer, activeGrants, gatewayInventory, activeCampaigns, writeAudit, httpError, deployRefusal, SERVER_LOCK_SQL,
 } from '../services/fsServerService.js';
@@ -39,7 +42,10 @@ async function status() {
   const server = await getActiveServer();
   const grants = server ? await activeGrants(server.id) : [];
   const refusal = await deployRefusal({ sip_profile: 'external' }, 'external');
-  return { server, grants, deploy_ready: !refusal, waiting_for: refusal?.message ?? null };
+  // Read-only check of the folder gateway files go into (the operator prepares it; F8 option (a)).
+  const profile_folder = await checkProfileFolder(path.posix.join(fsPathService.getSipProfileDir(), 'external'));
+  return { server, grants, deploy_ready: !refusal && profile_folder.ready,
+    waiting_for: refusal?.message ?? (profile_folder.ready ? null : profile_folder.problem), profile_folder };
 }
 
 // GET /api/v1/freeswitch-server

@@ -74,6 +74,11 @@ FreeSWITCH XML editing:
    one person — everyone else stays on the tenant default (or internal,
    if no default is set).
 
+## File permissions
+
+Gateway files hold the SIP password and are written `0640`. Before the first deploy the operator prepares the
+SIP profile folder once: see [GATEWAY_FILE_PERMISSIONS.md](GATEWAY_FILE_PERMISSIONS.md).
+
 ## Verifying the switch actually worked
 
 `backend/src/__tests__/integration/dialResolver.test.js` is the automated
