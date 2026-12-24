@@ -88,6 +88,9 @@ describe('SUPER_ADMIN is not blocked by ordinary role checks', () => {
   const ROUTES = [
     ['post', '/ivr'], ['put', `/ivr/${U}`], ['delete', `/ivr/${U}`], ['post', `/ivr/${U}/publish`], ['post', `/ivr/${U}/validate`],
     ['patch', `/ivr/${U}/bind`], ['patch', `/ivr/${U}/unbind`],
+  ];
+  // Gateway changes reach live FreeSWITCH configuration: ADMIN and SUPER_ADMIN only (0-G1, owner direction D9).
+  const GATEWAY_WRITES = [
     ['post', '/gateways'], ['put', '/gateways/1'], ['delete', '/gateways/1'], ['post', '/gateways/1/deploy'],
   ];
   it.each(ROUTES)('%s %s reaches the handler', async (m, p) => {
@@ -97,6 +100,17 @@ describe('SUPER_ADMIN is not blocked by ordinary role checks', () => {
     expect((await request(app)[m](p).set(as(A10)).send({})).status).toBe(200);
     expect((await request(app)[m](p).set(as(SUP10)).send({})).status).toBe(200);
     expect((await request(app)[m](p).set(as(OP10)).send({})).status).toBe(403);
+  });
+  it.each(GATEWAY_WRITES)('%s %s reaches the handler for SUPER_ADMIN', async (m, p) => {
+    expect((await request(app)[m](p).set(as(SA)).send({})).status).toBe(200);
+  });
+  it.each(GATEWAY_WRITES)('%s %s: ADMIN keeps access, SUPERVISOR and OPERATOR do not', async (m, p) => {
+    expect((await request(app)[m](p).set(as(A10)).send({})).status).toBe(200);
+    expect((await request(app)[m](p).set(as(SUP10)).send({})).status).toBe(403);
+    expect((await request(app)[m](p).set(as(OP10)).send({})).status).toBe(403);
+  });
+  it('GET /gateways stays open to SUPERVISOR and OPERATOR (ENS/ERS screens list gateways)', async () => {
+    for (const t of [A10, SUP10, OP10]) expect((await request(app).get('/gateways').set(as(t))).status).toBe(200);
   });
 });
 

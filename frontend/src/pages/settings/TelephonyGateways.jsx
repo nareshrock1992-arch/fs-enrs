@@ -7,6 +7,7 @@ import PageHeader from '../../components/ui/PageHeader.jsx';
 import Modal from '../../components/ui/Modal.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
+import { gatewayPayload } from './gatewayForm.js';
 
 const EMPTY = {
   name: '', type: 'generic_sip', host: '', port: 5060,
@@ -39,13 +40,7 @@ export default function TelephonyGateways() {
   async function handleSave() {
     setSaving(true); setError('');
     try {
-      const payload = {
-        ...form,
-        port: Number(form.port) || 5060,
-        // Trim whitespace; send null (not '') so the backend stores NULL for
-        // gateways that rely on the FS_SIP_DOMAIN global fallback instead.
-        sip_domain: form.sip_domain.trim() || null,
-      };
+      const payload = gatewayPayload(form, modal);
       if (!modal.id) await api.gateways.create(payload);
       else           await api.gateways.update(modal.id, payload);
       setModal(null); load();
@@ -69,15 +64,25 @@ export default function TelephonyGateways() {
     try { await api.gateways.remove(r.id); load(); } catch (e) { notify(e.message); }
   }
 
+  // D-1: the plain message first; a FreeSWITCH that could not load the file is not "deployed".
+  function deployFailure(result) {
+    if (result.reload_error) return `Saved, but FreeSWITCH could not load it: ${result.reload_error}`;
+    return `Deployed but verification failed: ${result.verify_message || 'FreeSWITCH did not confirm the gateway.'}`;
+  }
+
   async function deploy(r) {
     setDeploying(r.id);
     try {
       const result = await api.gateways.deploy(r.id);
-      notify(result.status === 'success'
-        ? `Deployed and verified — ${r.name} is registering with SIPCommunication.`
-        : `Deployed but verification failed: ${result.verify_detail || result.reload_error || 'unknown error'}`);
+      if (result.status === 'success') notify(`Deployed and verified — ${r.name} is registering with SIPCommunication.`, 'success');
+      else notify(deployFailure(result));
       load();
-    } catch (e) { notify(e.message); } finally { setDeploying(null); }
+    } catch (e) {
+      // A failed FreeSWITCH reload comes back as 422 with the deploy result; refusals (409) carry a plain error.
+      const failed = e.data?.status === 'failed';
+      notify(failed ? deployFailure(e.data) : e.message);
+      if (failed) load();
+    } finally { setDeploying(null); }
   }
 
   return (
