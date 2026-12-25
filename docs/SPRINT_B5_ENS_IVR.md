@@ -276,7 +276,8 @@ Add to `/etc/freeswitch/vars.xml` or set via systemd EnvironmentFile:
 
 ```xml
 <X-PRE-PROCESS cmd="set" data="ENRS_INTERNAL_API=http://127.0.0.1:4100/api/v1/internal"/>
-<X-PRE-PROCESS cmd="set" data="FS_INTERNAL_KEY=YOUR_INTERNAL_KEY_HERE"/>
+<!-- FS_INTERNAL_KEY: NOT here. A "set" in vars.xml/freeswitch.xml does not reach the Lua scripts (they use os.getenv).
+     Put it in the FreeSWITCH service environment instead (systemd drop-in or container env) and restart FreeSWITCH. -->
 <X-PRE-PROCESS cmd="set" data="ENRS_REC_DIR=/var/enrs/recordings"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_ENGINE=flite"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_VOICE=slt"/>

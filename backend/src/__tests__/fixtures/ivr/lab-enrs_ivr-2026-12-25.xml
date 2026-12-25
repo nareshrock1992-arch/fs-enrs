@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ENRS IVR Dialplan
+  Generated:   2026-12-25T11:43:04.603Z
+  Flow count:  4
+  Layout:      nested include (bare, no <context> wrapper)
+  DO NOT EDIT MANUALLY.
+  Regenerate via: IVR Builder UI → Deploy.
+-->
+<include>
+
+    <!-- Flow: TEST-ERS | UUID: d7397d3e-41ff-4f58-b87f-48598d828cc1 | Version: 4 -->
+    <extension name="enrs_ivr_1222" continue="false">
+      <condition field="destination_number" expression="^1222$">
+        <action application="set" data="enrs_flow_uuid=d7397d3e-41ff-4f58-b87f-48598d828cc1"/>
+        <action application="set" data="effective_caller_id_name=${caller_id_name}"/>
+        <action application="set" data="effective_caller_id_number=${caller_id_number}"/>
+        <action application="lua"  data="ivr_executor.lua"/>
+      </condition>
+    </extension>
+
+    <!-- Flow: New_TTS_IVR | UUID: e3dfbf5f-63e7-4465-97a3-70c53bf701be | Version: 14 -->
+    <extension name="enrs_ivr_1234" continue="false">
+      <condition field="destination_number" expression="^1234$">
+        <action application="set" data="enrs_flow_uuid=e3dfbf5f-63e7-4465-97a3-70c53bf701be"/>
+        <action application="set" data="effective_caller_id_name=${caller_id_name}"/>
+        <action application="set" data="effective_caller_id_number=${caller_id_number}"/>
+        <action application="lua"  data="ivr_executor.lua"/>
+      </condition>
+    </extension>
+
+    <!-- Flow: HELP_DESK_2222 | UUID: 13763fb5-13b9-4dc4-979e-c2c5bfead49c | Version: 47 -->
+    <extension name="enrs_ivr_2222" continue="false">
+      <condition field="destination_number" expression="^2222$">
+        <action application="set" data="enrs_flow_uuid=13763fb5-13b9-4dc4-979e-c2c5bfead49c"/>
+        <action application="set" data="effective_caller_id_name=${caller_id_name}"/>
+        <action application="set" data="effective_caller_id_number=${caller_id_number}"/>
+        <action application="lua"  data="ivr_executor.lua"/>
+      </condition>
+    </extension>
+
+    <!-- Flow: ZZ TEST opening hours | UUID: f02d2b1a-01f0-4dd4-9e29-5513b049ec46 | Version: 1 -->
+    <extension name="enrs_ivr_2299" continue="false">
+      <condition field="destination_number" expression="^2299$">
+        <action application="set" data="enrs_flow_uuid=f02d2b1a-01f0-4dd4-9e29-5513b049ec46"/>
+        <action application="set" data="effective_caller_id_name=${caller_id_name}"/>
+        <action application="set" data="effective_caller_id_number=${caller_id_number}"/>
+        <action application="lua"  data="ivr_executor.lua"/>
+      </condition>
+    </extension>
+
+</include>

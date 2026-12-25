@@ -121,11 +121,21 @@ cp Lua-scripts/*.lua $FS_LUA_DIR/
 Set environment variables that Lua reads (add to /etc/freeswitch/freeswitch.xml or FreeSWITCH env):
 
 <X-PRE-PROCESS cmd="set" data="ENRS_INTERNAL_API=http://127.0.0.1:4100/api/v1/internal"/>
-<X-PRE-PROCESS cmd="set" data="FS_INTERNAL_KEY=your-internal-key-here"/>
+<!-- FS_INTERNAL_KEY: NOT here. A "set" in vars.xml/freeswitch.xml does not reach the Lua scripts (they use os.getenv).
+     Put it in the FreeSWITCH service environment instead (systemd drop-in or container env) and restart FreeSWITCH. -->
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_ENGINE=flite"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_VOICE=slt"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_REC_DIR=/var/lib/freeswitch/recordings/ens"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_ERS_REC_DIR=/var/lib/freeswitch/recordings/ers"/>
+
+FS_INTERNAL_KEY (same value as the backend INTERNAL_API_KEY) goes in the FreeSWITCH service environment,
+for example /etc/freeswitch/fs-enrs.env (owner root, mode 0600) containing
+  FS_INTERNAL_KEY=your-internal-key-here
+and a systemd drop-in /etc/systemd/system/freeswitch.service.d/enrs.conf with
+  [Service]
+  EnvironmentFile=/etc/freeswitch/fs-enrs.env
+then: systemctl daemon-reload && systemctl restart freeswitch.
+(Use EnvironmentFile=, not Environment=FS_INTERNAL_KEY=...: "systemctl show" reveals Environment= values to local users.) See docs/GATEWAY_FILE_PERMISSIONS.md "IVR files (0c)".
 9. Audio Library
 Upload audio files via UI (Deployment → Audio Library → Upload), or:
 
