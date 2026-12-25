@@ -38,8 +38,9 @@ const PLATFORM_KEYS = new Set([
   'reload', 'reload_message', 'restore_reload', 'esl_message', 'esl_warning', 'esl_host', 'esl_port',
   'host', 'port', 'server', 'server_id', 'internal_key', 'scope_tenant_id', 'restored',
 ]);
-// A server path or a host:port anywhere in a text (e.g. inside a deploy error message).
-const EMBEDDED_PATH = /(?:[a-z]:\\|\/)(?:[\w.@~+-]+[\\/])+[\w.@~+-]*/gi;
+// A server path or a host:port anywhere in a text (e.g. inside a deploy error message). A path starts the text or
+// follows a space, quote or bracket, so dates (12/25/2026) and ratios (3/4) are left alone.
+const EMBEDDED_PATH = /(?<=^|[\s'"(\[=:])(?:[a-z]:\\|\/)(?:[\w.@~+-]+[\\/])+[\w.@~+-]*/gi;
 const ADDRESS = /\b(?:\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::\d{1,5})?\b/gi;
 
 /** A tenant admin's copy of `details`: platform keys dropped; server paths and addresses inside texts replaced. */

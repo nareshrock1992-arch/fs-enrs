@@ -128,6 +128,7 @@ describe('0e audit view', () => {
       .toBe('Audio file not found on disk: [server path], check it');
     expect(tenantSafeDetails({ message: 'FreeSWITCH at 127.0.0.1:8021 did not answer' }).message).toBe('FreeSWITCH at [server] did not answer');
     expect(tenantSafeDetails({ note: 'ratio 3/4, Service=English' }).note).toBe('ratio 3/4, Service=English');
+    expect(tenantSafeDetails({ note: 'due 12/25/2026 and file=/opt/fs/a.lua' }).note).toBe('due 12/25/2026 and file=[server path]');
   });
 
   it('tenant ADMIN: the user filter only matches users of its own tenant', async () => {
