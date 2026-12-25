@@ -15,6 +15,8 @@ const EXPECTED = {
   'ivr.deploy':          ['SUPER_ADMIN', 'ADMIN'],               // deployment.js: adminOnly
   'contacts.view':       ['SUPER_ADMIN', 'ADMIN', 'OPERATOR'],   // contacts.js: adminOrOp
   'contacts.edit':       ['SUPER_ADMIN', 'ADMIN'],               // contacts.js: adminOnly
+  'deployment.diagnostics': ['SUPER_ADMIN'],                     // deployment.js: superAdminOnly
+  'settings.esl':        ['SUPER_ADMIN'],                        // settings.js: superAdminOnly
 };
 const ROLES = ['SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'OPERATOR', 'VIEWER'];
 

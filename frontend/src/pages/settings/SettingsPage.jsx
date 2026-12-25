@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Save, Wifi, WifiOff, ToggleLeft, ToggleRight, Settings2 } from 'lucide-react';
 import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
+import { can } from '../../auth/permissions.js';
 import Badge from '../../components/ui/Badge.jsx';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 
@@ -10,6 +11,8 @@ export default function SettingsPage() {
   const activeTenantId = useAuthStore(s => s.activeTenantId);
   // One row applies to every tenant: tenant ADMINs can read these, only SUPER_ADMIN can change them.
   const canEdit = useAuthStore(s => s.user?.role === 'SUPER_ADMIN');
+  // The phone server's ESL host/port is platform detail: the API answers 403 to tenant roles.
+  const showEsl = useAuthStore(s => can(s.user, 'settings.esl'));
   const [settings, setSettings] = useState([]);
   const [flags,    setFlags]    = useState([]);
   const [esl,      setEsl]      = useState(null);
@@ -21,7 +24,7 @@ export default function SettingsPage() {
       const [s, f, e] = await Promise.all([
         api.settings.list(),
         api.settings.flags(),
-        api.settings.eslStatus(),
+        showEsl ? api.settings.eslStatus() : null,
       ]);
       setSettings(s.settings || []);
       setFlags(f.flags || []);
@@ -55,7 +58,7 @@ export default function SettingsPage() {
       <PageHeader title="Settings" icon={Settings2} />
 
       {/* ESL Status */}
-      <div className="card flex items-center gap-4">
+      {showEsl && <div className="card flex items-center gap-4">
         <div className={`w-10 h-10 rounded-xl flex items-center justify-center
           ${esl?.connected ? 'bg-green-500/15 text-green-500' : 'bg-red-500/15 text-red-500'}`}>
           {esl?.connected ? <Wifi size={18} /> : <WifiOff size={18} />}
@@ -67,7 +70,7 @@ export default function SettingsPage() {
         <Badge variant={esl?.connected ? 'success' : 'danger'}>
           {esl?.connected ? 'Connected' : 'Disconnected'}
         </Badge>
-      </div>
+      </div>}
 
       {/* System Settings */}
       {settings.length > 0 && (

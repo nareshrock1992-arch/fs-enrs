@@ -1,8 +1,9 @@
 import { timingSafeEqual, createHash } from 'crypto';
 import rateLimit from 'express-rate-limit';
 
-// Timing-safe key comparison — prevents brute-force timing attacks
-function keysMatch(a, b) {
+// Timing-safe key comparison — prevents brute-force timing attacks.
+// Also used by rbac.js requireInternalKey (one comparison for both guards).
+export function keysMatch(a, b) {
   try {
     // Pad both to same length via SHA-256 before comparison
     const ha = createHash('sha256').update(String(a)).digest();

@@ -378,9 +378,11 @@ export default function DeploymentDashboard() {
     }
   };
 
+  // Diagnostics show the phone server's paths, ESL host and every tenant's extensions: SUPER_ADMIN only.
+  const showDiagnostics = can(user, 'deployment.diagnostics');
   const TABS = [
     { id: 'flows',       label: 'IVR Flows',   icon: Rocket },
-    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal },
+    ...(showDiagnostics ? [{ id: 'diagnostics', label: 'Diagnostics', icon: Terminal }] : []),
   ];
 
   return (
@@ -391,8 +393,8 @@ export default function DeploymentDashboard() {
         icon={Rocket}
       />
 
-      {/* Tabs */}
-      <div className="flex gap-1 border-b border-surface-border">
+      {/* Tabs (no bar when only one tab is visible: tenant roles see just the flows) */}
+      {TABS.length > 1 && <div className="flex gap-1 border-b border-surface-border">
         {TABS.map(t => {
           const Icon = t.icon;
           return (
@@ -409,7 +411,7 @@ export default function DeploymentDashboard() {
             </button>
           );
         })}
-      </div>
+      </div>}
 
       {/* Deploy report */}
       {report && (
@@ -480,7 +482,7 @@ export default function DeploymentDashboard() {
         </div>
       )}
 
-      {tab === 'diagnostics' && <DiagnosticsPanel />}
+      {showDiagnostics && tab === 'diagnostics' && <DiagnosticsPanel />}
     </div>
   );
 }

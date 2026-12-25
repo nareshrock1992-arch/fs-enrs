@@ -79,7 +79,7 @@ app.use('/api', rateLimit({
 // See src/middleware/uploadsAccess.js. Errors go to errorHandler (registered last).
 app.use('/uploads', requireAuthOrToken, canViewMedia, serveUpload);
 
-// ── Health / metrics (no auth) ────────────────────────────────────────────
+// ── Health / metrics (no login; /health/full + /metrics limited by address/token) ──
 // Legacy probe — retained for backwards compatibility.
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'fs-enrs', time: new Date().toISOString() });
@@ -87,8 +87,8 @@ app.get('/api/health', (req, res) => {
 // New structured probes — Sprint 0 infrastructure foundation.
 // GET /health/live  — liveness (process alive)
 // GET /health/ready — readiness (DB + Redis up)
-// GET /health/full  — detailed check with all dependency statuses
-// GET /metrics      — Prometheus text format
+// GET /health/full  — detailed check; METRICS_ALLOW addresses or METRICS_TOKEN only
+// GET /metrics      — Prometheus text format; 404 unless METRICS_ENABLED=true
 app.use(healthRouter);
 
 // ── Internal API (Lua contract) — X-Internal-Key auth only ───
