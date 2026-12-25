@@ -538,7 +538,7 @@ async function removeLocked(first, lockq, { userId, started }) {
   await writeAudit(lockq, userId, 'gateway.runtime_removed', 'sip_gateway', first.id, {
     name, tenant_id: gw.tenant_id, gateway_ids: releasedIds, content_match: how,
     file_moved: Boolean(backup), removed_from_freeswitch: killed,
-  });
+  }, gw.tenant_id ?? null);
   logger.info({ ...log, released: releasedIds, contentMatch: how, removedFromFreeSwitch: killed }, 'Gateway removed from FreeSWITCH; its name is released');
   const runtime = backup || killed ? 'removed' : 'released';
   return { result: outcome(runtime, runtime === 'removed' ? say.removed() : say.released(), warnings), deleteAfter, releasedIds, marked };

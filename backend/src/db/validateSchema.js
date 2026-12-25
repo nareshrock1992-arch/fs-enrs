@@ -33,6 +33,8 @@ const REQUIRED = {
     'status', 'started_at', 'ended_at', 'tenant_id', 'created_at', 'updated_at',
     'deleted_at',
   ],
+  // Migration 057 (0e tenant audit): every audit writer names this column, so new code must not run without it.
+  audit_logs: ['id', 'action', 'entity_type', 'details', 'created_at', 'tenant_id'],
   // Migrations 054 (0-G1 gateway safety) and 055 (global gateway names): new code must not run without them.
   sip_gateways: [
     'id', 'tenant_id', 'name', 'host', 'password', 'is_active', 'is_default_outbound', 'deleted_at',

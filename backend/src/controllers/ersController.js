@@ -239,8 +239,36 @@ export const getConfiguration = asyncHandler(async (req, res) => {
 
 // ── Create ───────────────────────────────────────────────────────────────────
 
+// ── Settings that are stored but not available yet (ISSUE-006 / ISSUE-007, Batch 2) ─────────────────────
+// No call uses these values yet. Saved values are kept exactly as they are; the API refuses any CHANGE so that
+// nobody sets a value expecting behaviour that does not exist. Sending the saved value back (as the screen
+// does) is fine. A new configuration may only use the defaults.
+export const NOT_ENFORCED_DEFAULTS = Object.freeze({
+  max_participants: 0, conference_lock: false, auto_destroy: true, allow_external: false,
+  allow_duplicate_responders: false, moderator_required: false, bridge_timeout_sec: 0,
+});
+const NOT_AVAILABLE_TRIGGER = 'MODERATOR_JOIN';
+
+/** Plain-words 400 when the request changes a not-available setting; `current` = saved row (null on create). */
+export function notEnforcedChange(body, current) {
+  const changed = Object.keys(NOT_ENFORCED_DEFAULTS).filter((k) => {
+    if (body[k] === undefined) return false;
+    const saved = current ? current[k] : NOT_ENFORCED_DEFAULTS[k];
+    return body[k] !== (k.endsWith('_sec') || k === 'max_participants' ? Number(saved) : saved);
+  });
+  const trigger = body.recording_trigger === NOT_AVAILABLE_TRIGGER
+    && (current ? current.recording_trigger : null) !== NOT_AVAILABLE_TRIGGER;
+  if (!changed.length && !trigger) return null;
+  const parts = [];
+  if (trigger) parts.push('the recording trigger "Moderator joins" is not available yet');
+  if (changed.length) parts.push(`these conference settings are not enforced yet and cannot be changed: ${changed.join(', ')}`);
+  return Object.assign(new Error(`Not saved: ${parts.join('; ')}.`), { status: 400 });
+}
+
 export const createConfiguration = asyncHandler(async (req, res) => {
   const d = ErsConfigSchema.parse(req.body);
+  const refused = notEnforcedChange(d, null);
+  if (refused) return res.status(400).json({ error: refused.message });
   const tenantId = requireTenantForWrite(req);
   await validateGatewayTenant(d.sip_gateway_id, tenantId);
 
@@ -302,6 +330,12 @@ export const createConfiguration = asyncHandler(async (req, res) => {
 export const updateConfiguration = asyncHandler(async (req, res) => {
   const d = ErsConfigSchema.partial().parse(req.body);
   const tenantId = effectiveTenantId(req);
+  const { rows: [saved] } = await query(
+    `SELECT recording_trigger, ${Object.keys(NOT_ENFORCED_DEFAULTS).join(', ')} FROM ers_configurations
+      WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2)`, [req.params.id, tenantId]);
+  if (!saved) return res.status(404).json({ error: 'ERS configuration not found' });
+  const refused = notEnforcedChange(d, saved);
+  if (refused) return res.status(400).json({ error: refused.message });
   await validateGatewayTenant(d.sip_gateway_id, tenantId);
 
   // Three-way gateway_override update semantics:
@@ -524,11 +558,12 @@ export const upsertBroadcastUsers = asyncHandler(async (req, res) => {
   // Audit summary (counts only), same convention as the contacts import.
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'contacts_imported', 'emergency_contact', NULL, $2)`,
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, 'contacts_imported', 'emergency_contact', NULL, $2, $3)`,
       [req.user?.id ?? null, JSON.stringify({ role: req.user?.role ?? null, scope_tenant_id: tenantId,
         tenant_id: org.tenant_id, organization_id: d.organization_id, source: 'ers_broadcast_users',
-        total_rows: d.users.length, inserted: summary.created, updated: summary.updated, conflicts: summary.rejected.length })]
+        total_rows: d.users.length, inserted: summary.created, updated: summary.updated, conflicts: summary.rejected.length }),
+       org.tenant_id ?? null]
     );
   } catch (err) {
     logger.error({ module: 'contacts', action: 'contacts_imported', err: err.message }, 'Contact audit failed');

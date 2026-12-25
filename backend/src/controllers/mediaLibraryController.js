@@ -928,10 +928,11 @@ export const deleteMedia = asyncHandler(async (req, res) => {
   // Audit trail for trash/restore (best effort: the delete itself has committed).
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'media_deleted', 'media_file', $2, $3)`,
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, 'media_deleted', 'media_file', $2, $3, $4)`,
       [req.user?.id ?? null, String(result.record.id),
-       JSON.stringify({ tenant_id: result.record.tenant_id, name: result.record.name, file_action: result.file?.action ?? null })]
+       JSON.stringify({ tenant_id: result.record.tenant_id, name: result.record.name, file_action: result.file?.action ?? null }),
+       result.record.tenant_id ?? null]
     );
   } catch (err) {
     console.warn('[media] audit media_deleted failed:', err.message);

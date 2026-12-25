@@ -238,7 +238,7 @@ const FILE_STATE = {
  * outcome: success | written_not_loaded (FreeSWITCH did not answer the reload: files are on disk, not loaded)
  *        | refused (nothing changed) | failed_restored (previous files back) | failed.
  */
-async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
+async function deployIvrFiles({ withExecutor, userId, scope, tenantId = null, run, warn }) {
   return withDeployLock(() => withIvrDeployLock(async (tq) => {
     const written = [];
     const res = { outcome: 'success', files: {}, restored: [], error: null, code: null, bindingCount: 0, eslMessage: null };
@@ -362,15 +362,16 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
       })),
       restored: res.restored,
       restore_reload: res.restoreReload ?? null,
-    }));
+    }, tenantId));
     return res;
   }));
 }
 
 /** Audit for a deploy that never reached the locked part (busy, or an unexpected error). Best effort. */
-async function auditUnlocked(userId, scope, err) {
+async function auditUnlocked(userId, scope, err, tenantId = null) {
   await writeAudit(query, userId, `ivr.deploy.${err.status === 409 ? 'refused' : 'failed'}`, 'ivr_files', scope,
-    { outcome: err.status === 409 ? 'refused' : 'failed', code: err.httpBody?.code ?? null, message: err.message }).catch(() => {});
+    { outcome: err.status === 409 ? 'refused' : 'failed', code: err.httpBody?.code ?? null, message: err.message },
+    tenantId).catch(() => {});
 }
 
 // ── Main deploy function ──────────────────────────────────────────────────────
@@ -444,12 +445,12 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
     let ivr;
     try {
       ivr = await deployIvrFiles({
-        withExecutor: true, userId: deployedBy, scope: flowUuid,
+        withExecutor: true, userId: deployedBy, scope: flowUuid, tenantId,
         run: (name, fn) => runStep(report, name, fn),
         warn: (w) => report.warnings.push(w),
       });
     } catch (err) {
-      await auditUnlocked(deployedBy, flowUuid, err);
+      await auditUnlocked(deployedBy, flowUuid, err, tenantId);
       report.outcome = err.status === 409 ? 'refused' : 'failed';
       report.code = err.httpBody?.code ?? null;
       throw err;
@@ -498,7 +499,7 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
             `Deployed files were written but SIPCommunication did not load the extension${unloaded.length > 1 ? 's' : ''} ` +
             `(${unloaded.join(', ')}). Ask a platform administrator to open Deployment → Diagnostics.`;
           await writeAudit(query, deployedBy, 'ivr.deploy.verify_failed', 'ivr_files', flowUuid,
-            { outcome: 'verify_failed', message, not_loaded: unloaded }).catch(() => {});
+            { outcome: 'verify_failed', message, not_loaded: unloaded }, tenantId).catch(() => {});
           throw new Error(message);
         }
       });

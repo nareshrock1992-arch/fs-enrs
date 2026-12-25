@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ScrollText, X } from 'lucide-react';
 import { api } from '../../api/client.js';
+import { useAuthStore } from '../../store/authStore.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import Pagination from '../../components/ui/Pagination.jsx';
 import Drawer from '../../components/ui/Drawer.jsx';
@@ -13,6 +14,8 @@ const LIMIT = 50;
 const EMPTY = { from: '', to: '', action: '', entity_type: '', audit_tenant_id: '' };
 
 export default function AuditLog() {
+  // A tenant admin sees their own tenant's records only (the server enforces it); the tenant filter is platform-only.
+  const platform = useAuthStore(s => s.user?.role) === 'SUPER_ADMIN';
   const [filters, setFilters] = useState(EMPTY);
   const [data, setData]       = useState({ entries: [], total: 0, actions: [], entity_types: [] });
   const [tenants, setTenants] = useState([]);
@@ -44,15 +47,23 @@ export default function AuditLog() {
 
   useEffect(() => { load(1); }, [load]);
   // The tenant filter is optional: without the list the log still works, unfiltered.
-  useEffect(() => { api.tenants.list({ limit: 1000 }).then((d) => setTenants(d.tenants || [])).catch(() => setTenants([])); }, []);
+  useEffect(() => {
+    if (!platform) return;
+    api.tenants.list({ limit: 1000 }).then((d) => setTenants(d.tenants || [])).catch(() => setTenants([]));
+  }, [platform]);
 
   const f = (k, v) => setFilters((p) => ({ ...p, [k]: v }));
   const filtered = Object.values(filters).some(Boolean);
-  const tenantName = (id) => tenants.find((t) => String(t.id) === String(id))?.name;
+  // A tenant admin only ever sees its own tenant: say so instead of showing a bare tenant number.
+  const tenantName = platform
+    ? (id) => tenants.find((t) => String(t.id) === String(id))?.name
+    : Object.assign(() => 'Your organization', { withoutId: true });
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Audit Log" description="Who changed, controlled or exported what, across all tenants. Times are shown in your browser's time zone." icon={ScrollText} />
+      <PageHeader title="Audit Log" description={platform
+        ? "Who changed, controlled or exported what, across all tenants. Times are shown in your browser's time zone."
+        : "Who changed, controlled or exported what in your organization. Older records, from before this page opened to organization admins, are visible to platform administrators only. Times are shown in your browser's time zone."} icon={ScrollText} />
 
       <div className="filter-bar" role="search" aria-label="Filter audit records">
         <div className="flex flex-col gap-1">

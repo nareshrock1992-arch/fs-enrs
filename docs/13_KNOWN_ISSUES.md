@@ -35,7 +35,7 @@ This document lists confirmed bugs, architectural gaps, and deliberate deferment
 
 ---
 
-### ISSUE-002 — Deprecated `GET /contacts/by-pin` Still Live
+### ISSUE-002 — Deprecated `GET /contacts/by-pin` Still Live — **CLOSED (Batch 2, 2026-12-25): route and handler removed, the path answers 404**
 
 - **File:** `backend/src/controllers/contactController.js:154`
 - **Description:** The route is marked sunset `2026-08-31` but is still live. It has no auth guard. It queries tables (`ens_contacts`) that are not populated by any current workflow.
@@ -79,7 +79,7 @@ Tables in the schema with zero application code references:
 
 ---
 
-### ISSUE-006 — Conference Auto-Recording: `MODERATOR_JOIN` Trigger Not Implemented
+### ISSUE-006 — Conference Auto-Recording: `MODERATOR_JOIN` Trigger Not Implemented — **MITIGATED (Batch 2): shown as not available, new values refused; implementing it still open (changes live ERS behaviour, needs owner decision)**
 
 - **File:** `backend/src/services/conferenceManager.js`
 - **Description:** `recording_trigger = 'MODERATOR_JOIN'` is accepted by the Zod schema and stored in the DB. The `conferenceManager.js` `maybeAutoRecord()` function only handles `CONFERENCE_CREATED` and `FIRST_PARTICIPANT`. The `MODERATOR_JOIN` case is a no-op.
@@ -88,7 +88,7 @@ Tables in the schema with zero application code references:
 
 ---
 
-### ISSUE-007 — Advanced Conference Behaviour Fields: Stored, Not Enforced
+### ISSUE-007 — Advanced Conference Behaviour Fields: Stored, Not Enforced — **MITIGATED (Batch 2): read-only "not enforced yet", changes refused, saved values kept; enforcing them still open (needs owner decision)**
 
 - **File:** `backend/src/db/migrations/027_ers_conference_config.sql`
 - **Description:** Migration 027 added `max_participants`, `conference_lock`, `auto_destroy`, `allow_external`, `allow_duplicate_responders`, `moderator_required`, `bridge_timeout_sec` to `ers_configurations`. These values are saved via the UI but **not yet enforced** anywhere in the conference flow. The `max_participants` limit is not checked during `ring-all`; `moderator_required` does not gate the conference.

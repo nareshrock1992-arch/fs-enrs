@@ -23,9 +23,9 @@ router.param('id', (req, res, next, id) => (
   ctrl.isContactId(id) ? next() : res.status(400).json({ error: 'Invalid contact id' })
 ));
 
-// Deprecated (Sunset: 2026-08-31) — was previously unauthenticated for Lua
-// callers but moved to internal API. Now requires auth to prevent PIN enumeration.
-router.get('/by-pin', ctrl.getByPin);
+// Retired (ISSUE-002, Batch 2): the old ENS contact lookup by PIN (sunset 2026-08-31, no caller left) is gone.
+// The path answers 404 for every role, instead of falling through to /:id (a 400).
+router.get('/by-pin', (req, res) => res.status(404).json({ error: 'Not found' }));
 router.get('/',                adminOrOp, ctrl.listContacts);
 router.get('/roles',           adminOrOp, ctrl.listRoles);       // before /:id
 router.get('/export',          adminOrOp, ctrl.exportContacts);  // before /:id

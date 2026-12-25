@@ -15,7 +15,7 @@ This document identifies dead code, legacy paths, and orphaned schema accumulate
 
 ## Deprecated Routes
 
-### `GET /api/v1/contacts/by-pin`
+### `GET /api/v1/contacts/by-pin` — REMOVED in Batch 2 (2026-12-25)
 - **Location:** `backend/src/controllers/contactController.js:154`
 - **Issue:** Endpoint is explicitly marked `DEPRECATED` with `Sunset: Mon, 31 Aug 2026` header. The comment explains it breaks when `ens_contacts` and `ers_responders` are separated (Phase 1 refactor). No auth guard on this route.
 - **Action:** Remove after 2026-08-31.

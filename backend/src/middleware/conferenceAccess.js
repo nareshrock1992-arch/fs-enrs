@@ -41,12 +41,19 @@ export const requireConferenceAccess = asyncHandler(async (req, res, next) => {
 // crash cannot hide it. Holds room and action only: no spoken text or dial strings.
 export const auditConferenceAction = asyncHandler(async (req, res, next) => {
   if (req.method === 'GET') return next();
+  // 0e: the record belongs to the tenant that owns the room. A tenant user already passed the ownership
+  // check, so it is the token tenant; a Super Admin's action is looked up (a failed lookup = platform record).
+  let ownerTenant = req.user?.role === 'SUPER_ADMIN' ? null : (req.user?.tenantId ?? null);
+  if (req.user?.role === 'SUPER_ADMIN') {
+    ownerTenant = await findConferenceOwners([req.params.room]).then((m) => m.get(req.params.room) ?? null).catch(() => null);
+  }
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'conference_control', 'conference', $2, $3)`,
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, 'conference_control', 'conference', $2, $3, $4)`,
       [req.user?.id ?? null, req.params.room,
-       JSON.stringify({ tenant_id: req.user?.tenantId ?? null, role: req.user?.role, method: req.method, command: req.path })]
+       JSON.stringify({ tenant_id: req.user?.tenantId ?? null, role: req.user?.role, method: req.method, command: req.path }),
+       ownerTenant]
     );
   } catch (err) {
     // An audit failure must not block an emergency action; it must be visible though.
