@@ -132,11 +132,13 @@ them and needs write access to both.
 ENS/ERS scripts it reads `FS_INTERNAL_KEY` (the same value as the backend's `INTERNAL_API_KEY`) with
 `os.getenv`. That only sees the environment FreeSWITCH was started with:
 
-- systemd: a drop-in such as `/etc/systemd/system/freeswitch.service.d/enrs.conf` with
-  `[Service]` / `Environment=FS_INTERNAL_KEY=<the key>` (mode `0600`, owner root), then
-  `sudo systemctl daemon-reload && sudo systemctl restart freeswitch`;
-- Docker: the FreeSWITCH container's environment (FS-CP's `prepare-freeswitch-env.sh` does this), then recreate
-  the container.
+- systemd (FreeSWITCH on the host): FS-CP's `prepare-freeswitch-env.sh` writes a host systemd drop-in for
+  this. By hand: put `FS_INTERNAL_KEY=<the key>` in `/etc/freeswitch/fs-enrs.env` (owner root, mode `0600`) and
+  a drop-in such as `/etc/systemd/system/freeswitch.service.d/enrs.conf` with `[Service]` /
+  `EnvironmentFile=/etc/freeswitch/fs-enrs.env`, then `sudo systemctl daemon-reload && sudo systemctl restart
+  freeswitch`. Use `EnvironmentFile=`, not `Environment=FS_INTERNAL_KEY=…`: `systemctl show` reveals
+  `Environment=` values to every local user;
+- Docker: the FreeSWITCH container's environment (`env_file` / `environment`), then recreate the container.
 
 A `<X-PRE-PROCESS cmd="set" …>` in `vars.xml` does **not** reach the scripts. Check without printing the key:
 `fs_cli -x 'lua ~stream:write(((os.getenv("FS_INTERNAL_KEY") or "") ~= "") and "yes" or "no")'` must print `yes`.
@@ -169,8 +171,15 @@ newest 3 kept. The first deploy after the upgrade keeps the earlier unmarked fil
 removed automatically). The executor's legacy backup is a private `0600` copy with the old key taken out (its key
 line reads the key from the environment instead). Backups are hidden files; list them with `ls -la`.
 
-**5. Rollback.** A deploy that FreeSWITCH refuses is rolled back by FS-ENRS itself (previous files put back,
-`failed_restored`). To go back by hand: copy a backup over the file keeping the mode (`sudo cp --preserve=mode
-.enrs_ivr.xml.<…>.bak enrs_ivr.xml`), then `fs_cli -x reloadxml` (expect `+OK [Success]`). Going back to an
+**5. Going back.** When FreeSWITCH refuses a new dialplan, FS-ENRS puts the previous files back itself
+(`failed_restored`; this is not an automatic rollback of older deploys). To go back by hand: copy a backup over
+the file keeping the mode (`sudo cp --preserve=mode .enrs_ivr.xml.<…>.bak enrs_ivr.xml`), then
+`fs_cli -x reloadxml` (expect `+OK [Success]`). Copying the executor's `…legacy.bak` back by hand gives the
+env-reading version (key line removed), not the original file: FreeSWITCH needs `FS_INTERNAL_KEY` (point 1).
+Going back to an
 FS-ENRS version before 0c: that version writes both files again on its next deploy (with the key in the script)
 and ignores the `fs_managed_files` table; nothing else is needed.
+
+**6. Lab check after the first deploy.** FS-ENRS replaces the file, so `enrs_ivr.xml` is then owned by the backend
+user (mode `0644`) instead of root. That is fine when FreeSWITCH runs as root or can read the file
+(`ls -l` and one test call to an IVR number confirm it).

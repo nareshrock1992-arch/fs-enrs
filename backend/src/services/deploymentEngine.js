@@ -243,11 +243,13 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
     const written = [];
     const res = { outcome: 'success', files: {}, restored: [], error: null, code: null, bindingCount: 0, eslMessage: null };
     let reload = null;
-    const targets = [
-      ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
-      { kind: IVR_KIND.dialplan, filePath: await fsPathService.getIvrDialplanFile() },
-    ];
+    let targets = [];
     try {
+      // Inside the try: a failed path lookup is recorded (audit) like any other failure, nothing written.
+      targets = [
+        ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
+        { kind: IVR_KIND.dialplan, filePath: await fsPathService.getIvrDialplanFile() },
+      ];
       // The paths must be ones fs_managed_files accepts (migration 056 rules) — checked before anything is
       // written, so recording the result afterwards cannot fail on them.
       for (const t of targets) assertRecordablePath(t.filePath);
@@ -283,7 +285,9 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
       await run('reloadxml', async () => {
         reload = await reloadStrict();
         if (reload.state === 'unreachable') {
-          res.eslMessage = reload.message;          // the caller says it once ("written, not loaded")
+          // The raw answer goes to the log and the audit details only; the caller says it once in plain words.
+          res.eslMessage = reload.message;
+          logger.warn({ module: 'deploymentEngine', reload: reload.message }, 'IVR files written, not loaded: FreeSWITCH did not answer the reload');
           return;
         }
         if (reload.state === 'broken') {
@@ -307,14 +311,17 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
           }
           if (err.reloadBroken) res.restoreReload = (await reloadStrict()).state;
           if (res.restoreReload && res.restoreReload !== 'ok') {
-            warn('FreeSWITCH did not load the restored files either; it keeps running its previous configuration, so calls are not affected. Ask the server operator to check FreeSWITCH.');
+            warn(all
+              ? 'FreeSWITCH did not load the restored files either; it keeps running its previous configuration, so calls are not affected. Ask the server operator to check FreeSWITCH.'
+              : 'FreeSWITCH did not load the files either; it keeps running its previous configuration until its next reload. Ask the server operator to check FreeSWITCH.');
           }
           if (!all) throw new Error('Not every previous IVR file could be put back.');
         }).catch(() => {});
         res.outcome = all ? 'failed_restored' : 'failed';
+        const notBack = res.restored.filter(r => !r.restored).map(r => r.file).join(', ');
         res.error += all
           ? ' FS-ENRS put the previous IVR files back; IVR calls keep using them.'
-          : ' FS-ENRS could not put every previous IVR file back. Ask the server operator to check the IVR files now.';
+          : ` FS-ENRS could not put the previous ${notBack} back. Ask the server operator to check ${notBack} on the FreeSWITCH server now.`;
       }
     }
 
@@ -347,6 +354,7 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
       code: res.code,
       message: res.error,
       reload: reload?.state ?? null,
+      reload_message: res.eslMessage ?? null,
       internal_key: res.internalKey ?? null,
       files: written.map(w => ({
         file: path.posix.basename(w.filePath), kind: w.kind, checksum: w.checksum, changed: w.changed,
@@ -498,7 +506,7 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
       // C-D4: written, not loaded — the files are on disk, FreeSWITCH has not loaded the dialplan yet. Said once.
       report.status = 'written_not_loaded';
       report.warnings.push(
-        `Files written, not loaded: FreeSWITCH did not answer the reload (${ivr.eslMessage || 'no answer'}). ` +
+        'Files written, not loaded: FreeSWITCH did not answer the reload. ' +
         'The new IVR script is live now; the new dialplan loads at the next FreeSWITCH reload or restart — deploy again when FreeSWITCH is connected. ' +
         'The extension check was skipped.');
     }

@@ -129,10 +129,13 @@ Set environment variables that Lua reads (add to /etc/freeswitch/freeswitch.xml 
 <X-PRE-PROCESS cmd="set" data="ENRS_ERS_REC_DIR=/var/lib/freeswitch/recordings/ers"/>
 
 FS_INTERNAL_KEY (same value as the backend INTERNAL_API_KEY) goes in the FreeSWITCH service environment,
-for example a systemd drop-in /etc/systemd/system/freeswitch.service.d/enrs.conf with
+for example /etc/freeswitch/fs-enrs.env (owner root, mode 0600) containing
+  FS_INTERNAL_KEY=your-internal-key-here
+and a systemd drop-in /etc/systemd/system/freeswitch.service.d/enrs.conf with
   [Service]
-  Environment=FS_INTERNAL_KEY=your-internal-key-here
-then: systemctl daemon-reload && systemctl restart freeswitch. See docs/GATEWAY_FILE_PERMISSIONS.md "IVR files (0c)".
+  EnvironmentFile=/etc/freeswitch/fs-enrs.env
+then: systemctl daemon-reload && systemctl restart freeswitch.
+(Use EnvironmentFile=, not Environment=FS_INTERNAL_KEY=...: "systemctl show" reveals Environment= values to local users.) See docs/GATEWAY_FILE_PERMISSIONS.md "IVR files (0c)".
 9. Audio Library
 Upload audio files via UI (Deployment → Audio Library → Upload), or:
 

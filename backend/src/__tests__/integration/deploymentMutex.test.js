@@ -276,7 +276,7 @@ describe('Test 4 — ESL reload failure', () => {
     expect(xml).toContain('enrs_ivr_62000');
 
     // Report has warnings about ESL, not a hard failure — and it is not a success either (0c, C-D4)
-    expect(report.warnings.some(w => w.includes('ESL'))).toBe(true);
+    expect(report.warnings.some(w => w.includes('FreeSWITCH did not answer the reload'))).toBe(true);   // round 2: plain words, raw ESL text in log/audit only
     expect(report.status).toBe('written_not_loaded');
 
     // Lock released — next deployment must succeed
@@ -425,7 +425,7 @@ describe('Test 7 — deployFlow step regression', () => {
     const reloadStep = report.steps.find(s => s.name === 'reloadxml');
     // ESL failure is a warning, not a step failure
     expect(reloadStep.status).toBe('ok');
-    expect(report.warnings.some(w => w.includes('ESL'))).toBe(true);
+    expect(report.warnings.some(w => w.includes('FreeSWITCH did not answer the reload'))).toBe(true);   // round 2: plain words, raw ESL text in log/audit only
   });
 });
 

@@ -22,14 +22,14 @@ process.env.FS_SCRIPT_DIR    = `${scratch}/scripts`;
 process.env.FS_SOUND_DIR     = `${scratch}/sounds`;
 process.env.FS_RECORDING_DIR = `${scratch}/recordings`;
 
-const esl = { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true };
+const esl = { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null };
 vi.mock('../../services/eslService.js', async (importOriginal) => ({
   ...(await importOriginal()),
   connect: vi.fn(),
   eslCommand: vi.fn(async (cmd) => {
     esl.log.push(cmd.startsWith('lua ~') ? 'key-check' : cmd);
     if (esl.down) throw new Error('ESL not connected');
-    if (cmd === 'reloadxml') return esl.reload;
+    if (cmd === 'reloadxml') { if (esl.onReload) { const f = esl.onReload; esl.onReload = null; f(); } return esl.reload; }
     if (cmd.startsWith('lua ~')) return esl.key;
     return '';
   }),
@@ -42,6 +42,7 @@ const { ivrLockLimits, isLegacyIvrDialplan, ENV_KEY_LINE } = await import('../..
 const { generateIvrExecutorLua } = await import('../../utils/luaGenerator.js');
 const { generateDialplanXml } = await import('../../utils/xmlGenerator.js');
 const { query, pool } = await import('../../db/pool.js');
+const { fsPathService } = await import('../../services/freeSwitchPathService.js');
 const { default: server } = await import('../../../server.js');
 
 const luaPath = `${scratch}/scripts/ivr_executor.lua`;
@@ -107,7 +108,8 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(esl, { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true });
+  Object.assign(esl, { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null });
+  vi.restoreAllMocks();
   ivrLockLimits.waitMs = 45000;
 });
 
@@ -172,6 +174,24 @@ describe('strict reloadxml (C4): broken XML is a failure and the previous files 
     expect(report.warnings.join(' ')).toMatch(/keeps running its previous configuration/);
   });
 
+  it('a file that cannot be put back is named, and "calls are not affected" is not claimed (round 2, L4)', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeLua = read(luaPath);
+    esl.reload = '+OK [error near line 5]';
+    // someone replaces enrs_ivr.xml (new inode) while FreeSWITCH reloads: FS-ENRS must not overwrite it
+    esl.onReload = () => { rmSync(xmlPath); writeFileSync(xmlPath, '<!-- replaced on the server -->\n'); };
+    const report = await deploy();
+    expect(report.outcome).toBe('failed');
+    expect(report.errors.join(' ')).toMatch(/could not put the previous enrs_ivr\.xml back\. Ask the server operator to check enrs_ivr\.xml/);
+    expect(report.warnings.join(' ')).toMatch(/keeps running its previous configuration until its next reload/);
+    expect(report.warnings.join(' ')).not.toMatch(/calls are not affected/);
+    expect(read(xmlPath)).toBe('<!-- replaced on the server -->\n');
+    expect(read(luaPath)).toBe(beforeLua);                                   // the executor was put back
+    rmSync(xmlPath);                                                         // next tests start from a clean dialplan
+    esl.reload = '+OK [Success]';
+    expect((await deploy()).status).toBe('success');
+  });
+
   it('"-ERR" from reloadxml is a failure too', async () => {
     esl.reload = '-ERR no reply';
     expect((await deploy()).outcome).toBe('failed_restored');
@@ -189,6 +209,8 @@ describe('ESL down during the deploy (C-D4): "written, not loaded"', () => {
     // said once: the executor is live now, the dialplan loads at the next FreeSWITCH reload
     expect(report.warnings.filter(w => /not loaded|not connected|skipped/i.test(w))).toHaveLength(1);
     expect(report.warnings.join(' ')).toMatch(/IVR script is live now; the new dialplan loads at the next FreeSWITCH reload/);
+    // round 2: the raw ESL text is not shown to the admin; it is kept in the audit details (and the log)
+    expect(report.warnings.join(' ')).not.toContain('ESL not connected');
     expect(report.steps.map(s => s.name)).not.toContain('verify_extension_loaded');
     expect((await lastHistory()).status).toBe('partial');
     const { rows: [f] } = await query(`SELECT last_deployment_status FROM ivr_flows WHERE id = $1`, [flowId]);
@@ -196,7 +218,9 @@ describe('ESL down during the deploy (C-D4): "written, not loaded"', () => {
     const r = await rows();
     expect(r['ivr-dialplan'].state).toBe('written_not_loaded');
     expect(r['ivr-executor'].state).toBe('written_not_loaded');
-    expect((await lastAudit()).action).toBe('ivr.deploy.written_not_loaded');
+    const audit = await lastAudit();
+    expect(audit.action).toBe('ivr.deploy.written_not_loaded');
+    expect(audit.details.reload_message).toBe('ESL not connected');
   });
 
   it('the old executor (key in the file) is there → refused: FreeSWITCH could not confirm the key; files untouched', async () => {
@@ -304,6 +328,22 @@ describe('one IVR deploy at a time across backend processes (C8)', () => {
     const steps = (r) => r.steps.filter(s => s.name === 'reloadxml')[0];
     const [first, second] = [steps(a), steps(b)].sort((x, y) => x.started_at.localeCompare(y.started_at));
     expect(first.finished_at <= second.started_at).toBe(true);
+  });
+});
+
+describe('a failed path lookup (round 2, N1)', () => {
+  it('is recorded like any other failure: failed, audited, nothing written', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeLua = read(luaPath); const beforeXml = read(xmlPath);
+    vi.spyOn(fsPathService, 'getIvrDialplanFile').mockRejectedValueOnce(new Error('dialplan folder lookup failed'));
+    const report = await deploy();
+    expect(report.status).toBe('failed');
+    expect(report.errors.join(' ')).toMatch(/dialplan folder lookup failed/);
+    const a = await lastAudit();
+    expect(a.action).toBe('ivr.deploy.failed');
+    expect(a.details.message).toMatch(/dialplan folder lookup failed/);
+    expect(read(luaPath)).toBe(beforeLua);
+    expect(read(xmlPath)).toBe(beforeXml);
   });
 });
 
