@@ -261,15 +261,20 @@ describe('ISSUE-006 / 007 not-available ERS settings', () => {
 
   it('API update: a saved MODERATOR_JOIN and saved non-default values save unchanged (UPDATE runs); other triggers save', async () => {
     const cur = saved({ recording_trigger: 'MODERATOR_JOIN', max_participants: 12, conference_lock: true });
+    // The UPDATE runs through guardedQuery → withTransaction; capture the SQL it is given, then stop.
+    const { withTransaction } = await import('../../db/pool.js');
     const reachUpdate = async (body, row) => {
       db.query.mockReset();
-      db.query.mockImplementation(async (sql) => {
-        if (/SELECT recording_trigger/.test(sql)) return { rows: [row] };
+      db.query.mockImplementation(async (sql) => (/SELECT recording_trigger/.test(sql) ? { rows: [row] } : { rows: [] }));
+      const written = [];
+      withTransaction.mockReset();
+      withTransaction.mockImplementation(async (fn) => fn(async (sql) => {
+        written.push(sql);
         if (/UPDATE ers_configurations/.test(sql)) throw Object.assign(new Error('stop after UPDATE'), { status: 418 });
         return { rows: [] };
-      });
+      }));
       const r = await request(app).put('/c/73').send(body);
-      return { status: r.status, updated: db.query.mock.calls.some(([s]) => /UPDATE ers_configurations/.test(s)) };
+      return { status: r.status, updated: written.some((s) => /UPDATE ers_configurations/.test(s)) };
     };
     for (const [body, row] of [
       [{ recording_trigger: 'MODERATOR_JOIN', max_participants: 12, conference_lock: true }, cur],
@@ -278,8 +283,9 @@ describe('ISSUE-006 / 007 not-available ERS settings', () => {
     ]) {
       const out = await reachUpdate(body, row);
       expect(out.updated, JSON.stringify(body)).toBe(true);    // passed the refusal check and reached the write
-      expect(out.status).not.toBe(400);
+      expect(out.status).toBe(418);                           // stopped at the UPDATE, not refused (400)
     }
+    withTransaction.mockReset();
   });
 
   it('API update: change refused before any UPDATE; read is tenant-scoped; unknown/other-tenant id 404', async () => {
