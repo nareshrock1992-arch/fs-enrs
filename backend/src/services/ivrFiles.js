@@ -25,7 +25,7 @@
 import path from 'path';
 import crypto from 'crypto';
 import { parseMarker, withMarker } from '../../platform/configuration/ownership/ownership.js';
-import { refuse, writeManagedFile, restoreManagedFile, pruneBackups, inspectFile } from './managedFileWriter.js';
+import { refuse, writeManagedFile, restoreManagedFile, pruneBackups, inspectFile, withPrevious } from './managedFileWriter.js';
 import { eslCommand } from './eslService.js';
 import { withTransaction } from '../db/pool.js';
 import { logger } from '../infrastructure/logger.js';
@@ -194,6 +194,16 @@ const backupPattern = (base) => new RegExp(`^\\.${escRe(base)}\\.(\\d+)\\.[0-9a-
 const backupName = (base, judged) =>
   `.${base}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}${judged?.legacy ? '.legacy' : ''}.bak`;
 
+// The key line of an earlier executor, whatever key it holds (one line: the generator escaped quotes).
+const LEGACY_KEY_LINE = /^local API_KEY {6}= ".*$/m;
+export const REDACTED_KEY_LINE =
+  'local API_KEY      = os.getenv("FS_INTERNAL_KEY")   or ""   -- key removed from this backup by FS-ENRS (0c)';
+
+/** An earlier executor's text with its embedded key replaced by the env lookup (for its backup). */
+export function redactLegacyKey(text) {
+  return String(text).replace(/\r\n/g, '\n').replace(LEGACY_KEY_LINE, REDACTED_KEY_LINE);
+}
+
 /** The marked file content FS-ENRS writes (the generator's output, byte for byte, plus the marker). */
 export function markedContent(kind, generated, at = new Date()) {
   return withMarker(generated, { kind, version: MARKER_VERSION, generated: at.toISOString(),
@@ -208,8 +218,11 @@ export async function writeIvrFile(kind, filePath, generated) {
   const base = path.posix.basename(filePath);
   const spec = ivrSpec(kind, base);
   const content = markedContent(kind, generated);
-  const r = await writeManagedFile(filePath, content, spec, { backup: { name: backupName } });
-  return { ...r, kind, spec, checksum: parseMarker(content).sha256 };
+  // The legacy executor holds the old embedded key: its backup is a private 0600 copy with the key taken out,
+  // never a link to the original (fix round 1). A restore in this deploy still puts back the original bytes.
+  const copy = kind === IVR_KIND.executor ? (text, judged) => (judged?.legacy ? redactLegacyKey(text) : null) : undefined;
+  const r = await writeManagedFile(filePath, content, spec, { backup: { name: backupName, copy } });
+  return withPrevious({ ...r, kind, spec, checksum: parseMarker(content).sha256 }, r.previous);
 }
 
 /**
@@ -222,6 +235,20 @@ export async function assertIvrFileReplaceable(kind, filePath) {
   const info = await inspectFile(filePath, spec.judge);
   if (info.state === 'not_ours') throw (info.judged && !info.judged.ok && info.judged.error) || spec.notOurs(base);
   if (info.state === 'unreadable') throw spec.unreadable(base);
+}
+
+/**
+ * The path rules of fs_managed_files.file_path / backup_path (migration 056): absolute, no "..", no control
+ * characters, at most 512 characters (a backup name adds about 40). Checked before anything is written.
+ */
+export function assertRecordablePath(filePath) {
+  const p = String(filePath ?? '');
+  // eslint-disable-next-line no-control-regex
+  if (!p.startsWith('/') || /(^|\/)\.\.(\/|$)/.test(p) || /[\x00-\x1f\x7f]/.test(p) || p.length > 512 - 64) {
+    throw refuse('IVR_PATH_NOT_RECORDABLE',
+      'The FreeSWITCH folder configured for the IVR files is not a plain absolute path, so nothing was deployed. ' +
+      `${WHO_ACTS} Ask the server operator to check the FreeSWITCH folder settings of FS-ENRS.`);
+  }
 }
 
 /** Puts the previous file back (see managedFileWriter.restoreManagedFile). */
@@ -267,16 +294,21 @@ export async function internalKeyInFreeSwitch() {
   return { state: 'unexpected' };
 }
 
+// Where the key must be: FreeSWITCH's own service environment (systemd drop-in or container environment, as
+// FS-CP's prepare-freeswitch-env.sh writes it). A vars.xml <X-PRE-PROCESS cmd="set"> does NOT reach os.getenv.
+const KEY_WHERE = 'The key (FS_INTERNAL_KEY, the same value as the backend\'s INTERNAL_API_KEY) must be in the environment ' +
+  'FreeSWITCH is started with — a systemd drop-in for the FreeSWITCH service or the container environment — not in vars.xml, ' +
+  'and FreeSWITCH must be restarted after it is set.';
+
 export const keyMissingError = () => refuse('INTERNAL_KEY_MISSING_IN_FREESWITCH',
-  'FreeSWITCH does not have the FS-ENRS connection key (the setting FS_INTERNAL_KEY that the ENS and ERS scripts also use), ' +
-  'so the IVR script could not reach FS-ENRS during calls. Nothing was changed and nothing was deployed. ' +
-  `${WHO_ACTS} Ask the server operator to give FreeSWITCH that setting, restart FreeSWITCH, then deploy again.`);
+  'FreeSWITCH does not have the FS-ENRS connection key, so the IVR script could not reach FS-ENRS during calls. ' +
+  `Nothing was changed and nothing was deployed. ${WHO_ACTS} Ask the server operator to set it: ${KEY_WHERE} Then deploy again.`);
 
 export const keyNotConfirmedError = (state) => refuse('INTERNAL_KEY_NOT_CONFIRMED', state === 'unexpected'
   ? 'FS-ENRS could not confirm that FreeSWITCH has the FS-ENRS connection key (FreeSWITCH gave an unexpected answer to the check; ' +
-    `its Lua module may not be loaded), so nothing was changed and nothing was deployed. ${WHO_ACTS} Ask the server operator to check FreeSWITCH, then deploy again.`
+    `its Lua module may not be loaded), so nothing was changed and nothing was deployed. ${WHO_ACTS} Ask the server operator to check FreeSWITCH. ${KEY_WHERE} Then deploy again.`
   : 'FS-ENRS could not confirm that FreeSWITCH has the FS-ENRS connection key (FreeSWITCH did not answer the check), ' +
-    `so nothing was changed and nothing was deployed. ${WHO_ACTS} Make sure FreeSWITCH is running and connected, then deploy again.`);
+    `so nothing was changed and nothing was deployed. ${WHO_ACTS} Make sure FreeSWITCH is running and connected, then deploy again. ${KEY_WHERE}`);
 
 // ── One IVR deploy at a time, across backend processes (C8) ────────────────────────────────────────────
 
@@ -309,12 +341,12 @@ export async function withIvrDeployLock(fn) {
 /**
  * Records the outcome for one IVR file in fs_managed_files (one row per file path). state/message describe
  * the latest attempt; checksum, backup_path, deployed_by and deployed_at the latest write that stayed on disk
- * (wrote = true).
+ * (wrote = true). serverId: fsServerService.getActiveServer(tq)?.id (the one server; null before it is recorded).
  */
-export async function recordIvrFileState(tq, { kind, filePath, state, message = null, checksum = null, backup = null, userId = null, wrote = false }) {
+export async function recordIvrFileState(tq, { kind, filePath, state, message = null, checksum = null, backup = null, userId = null, wrote = false, serverId = null }) {
   await tq(
     `INSERT INTO fs_managed_files (server_id, module, kind, file_path, checksum, state, backup_path, message, deployed_by, deployed_at)
-     VALUES ((SELECT id FROM freeswitch_servers WHERE deleted_at IS NULL LIMIT 1), 'ivr', $1, $2,
+     VALUES ($9::int, 'ivr', $1, $2,
              CASE WHEN $8::boolean THEN $3 END, $4, CASE WHEN $8::boolean THEN $5 END, $6,
              CASE WHEN $8::boolean THEN $7::int END, CASE WHEN $8::boolean THEN now() END)
      ON CONFLICT (file_path) DO UPDATE SET
@@ -328,6 +360,6 @@ export async function recordIvrFileState(tq, { kind, filePath, state, message = 
        deployed_by = CASE WHEN $8::boolean THEN EXCLUDED.deployed_by ELSE fs_managed_files.deployed_by END,
        deployed_at = CASE WHEN $8::boolean THEN EXCLUDED.deployed_at ELSE fs_managed_files.deployed_at END,
        updated_at  = now()`,
-    [kind, filePath, checksum, state, backup, message == null ? null : String(message).slice(0, 4000), userId, wrote]
+    [kind, filePath, checksum, state, backup, message == null ? null : String(message).slice(0, 4000), userId, wrote, serverId]
   );
 }

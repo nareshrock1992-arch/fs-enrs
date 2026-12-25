@@ -7,6 +7,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync, utimesSync, promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 const esl = { answer: 'yes', throws: null, calls: [] };
 vi.mock('../../services/eslService.js', async (importOriginal) => ({
@@ -54,7 +55,27 @@ afterEach(() => {
 const names = (d) => readdirSync(d).sort();
 const backups = (d, base) => names(d).filter(n => n.startsWith(`.${base}.`) && n.endsWith('.bak'));
 
+const LAB_XML = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/ivr/lab-enrs_ivr-2026-12-25.xml'), 'utf8');
+// The lab executor (2026-12-25): the 5 header lines, one API_BASE and one API_KEY line (key not copied).
+const LAB_LUA_SHAPE = LEGACY_LUA.replace(/^local API_KEY {6}= ".*$/m, 'local API_KEY      = "<not copied>"');
+
 describe('legacy recognition (C-D3): exactly what an earlier FS-ENRS generator wrote', () => {
+  it('accepts the lab\'s real enrs_ivr.xml (nested, 4 flows: 1222, 1234, 2222, 2299) and the lab executor shape', () => {
+    expect(LAB_XML).toContain('Flow count:  4');
+    expect(ivr.isLegacyIvrDialplan(LAB_XML)).toBe(true);
+    expect(ivr.isLegacyIvrDialplan(LAB_XML.replace('Flow count:  4', 'Flow count:  3'))).toBe(false);
+    expect(ivr.isLegacyIvrExecutor(LAB_LUA_SHAPE)).toBe(true);
+  });
+
+  it('takes the lab file over: backup equals it byte for byte, the new file keeps its four extensions', async () => {
+    writeFileSync(xmlPath, LAB_XML, { mode: 0o644 });
+    const regenerated = LAB_XML.replace(/Generated: {3}\S+/, 'Generated:   2026-12-26T00:00:00.000Z');
+    const w = await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, regenerated);
+    expect(w).toMatchObject({ existed: true, legacy: true });
+    expect(readFileSync(w.backup, 'utf8')).toBe(LAB_XML);
+    for (const n of ['1222', '1234', '2222', '2299']) expect(readFileSync(xmlPath, 'utf8')).toContain(`enrs_ivr_${n}`);
+  });
+
   it('accepts every earlier generator layout: nested, flat with test mode, no numbers, and the header without "Layout:"', () => {
     const tm = { enabled: true, callerId: '9665', testFlowUuids: new Set([BINDINGS[0].flow_uuid]) };
     expect(ivr.isLegacyIvrDialplan(XML)).toBe(true);
@@ -153,8 +174,16 @@ describe('writing (C1–C3): new, ours, legacy takeover, refusals', () => {
     expect(lua).toMatchObject({ existed: true, legacy: true });
     expect(xml).toMatchObject({ existed: true, legacy: true });
     expect(path.posix.basename(lua.backup)).toMatch(/^\.ivr_executor\.lua\.\d+\.[0-9a-f]{12}\.legacy\.bak$/);
-    expect(readFileSync(lua.backup, 'utf8')).toBe(LEGACY_LUA);
-    expect(readFileSync(xml.backup, 'utf8')).toBe(XML);
+    // fix round 1: the legacy executor's backup is a private copy without the old key, never a link
+    const luaBackup = readFileSync(lua.backup, 'utf8');
+    expect(luaBackup).not.toContain('fake-legacy-key');
+    expect(luaBackup).toContain(ivr.REDACTED_KEY_LINE);
+    expect(luaBackup).toBe(LEGACY_LUA.replace('local API_KEY      = "fake-legacy-key"', ivr.REDACTED_KEY_LINE));
+    if (process.platform !== 'win32') {
+      expect(statSync(lua.backup).mode & 0o777).toBe(0o600);
+      expect(statSync(lua.backup).ino).not.toBe(statSync(luaPath).ino);
+    }
+    expect(readFileSync(xml.backup, 'utf8')).toBe(XML);                                       // no secret: kept as is
     expect(parseMarker(readFileSync(luaPath, 'utf8')).checksumValid).toBe(true);
     expect(readFileSync(luaPath, 'utf8')).not.toContain('fake-legacy-key');
   });
@@ -243,8 +272,10 @@ describe('restore and backups (C3)', () => {
   it('restore puts the previous file back with the right mode; with no previous file the new one is removed', async () => {
     writeFileSync(luaPath, LEGACY_LUA, { mode: 0o640 });
     const w = await ivr.writeIvrFile(ivr.IVR_KIND.executor, luaPath, LUA);
+    expect(readFileSync(w.backup, 'utf8')).not.toContain('fake-legacy-key');                // backup: no key
     expect(await ivr.restoreIvrFile(w)).toEqual({ restored: true, how: 'backup' });
-    expect(readFileSync(luaPath, 'utf8')).toBe(LEGACY_LUA);
+    expect(readFileSync(luaPath, 'utf8')).toBe(LEGACY_LUA);                                   // same deploy: the original bytes
+    expect(JSON.stringify(w)).not.toContain('fake-legacy-key');                               // the in-memory copy is never serialised
     if (process.platform !== 'win32') expect(mode(luaPath)).toBe(0o640);
     const n = await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, XML);
     expect(await ivr.restoreIvrFile(n)).toEqual({ restored: true, how: 'removed' });
@@ -258,13 +289,32 @@ describe('restore and backups (C3)', () => {
     expect(readFileSync(xmlPath, 'utf8')).toBe('someone else');
   });
 
-  it('backup falls back to a private copy where a hard link is not allowed', async () => {
-    await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, XML);
-    const before = readFileSync(xmlPath, 'utf8');
-    vi.spyOn(fsp, 'link').mockRejectedValueOnce(Object.assign(new Error('not permitted'), { code: 'EPERM' }));
+  it('EPERM on link (lab: protected_hardlinks=1, enrs_ivr.xml owned by root): private 0600 copy; restore and prune still work', async () => {
+    writeFileSync(xmlPath, LAB_XML, { mode: 0o644 });                                          // the legacy lab file
+    const link = vi.spyOn(fsp, 'link').mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
     const w = await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, XML);
-    expect(readFileSync(w.backup, 'utf8')).toBe(before);
-    if (process.platform !== 'win32') expect(mode(w.backup)).toBe(0o600);
+    expect(link).toHaveBeenCalled();
+    expect(readFileSync(w.backup, 'utf8')).toBe(LAB_XML);
+    if (process.platform !== 'win32') {
+      expect(mode(w.backup)).toBe(0o600);
+      expect(statSync(w.backup).ino).not.toBe(statSync(xmlPath).ino);
+    }
+    expect(await ivr.restoreIvrFile(w)).toEqual({ restored: true, how: 'backup' });
+    expect(readFileSync(xmlPath, 'utf8')).toBe(LAB_XML);
+    if (process.platform !== 'win32') expect(mode(xmlPath)).toBe(0o644);                      // restored with the IVR mode
+    for (let i = 0; i < 5; i++) { await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, XML); await new Promise(r => setTimeout(r, 3)); }
+    await ivr.pruneIvrBackups(xmlPath);
+    expect(backups(dialplan, 'enrs_ivr.xml').filter(n => !n.endsWith('.legacy.bak'))).toHaveLength(ivr.IVR_BACKUPS_KEPT);
+    // two takeovers of the unmarked lab file (the first write, and again after the restore put it back): two
+    // legacy backups, never pruned
+    expect(backups(dialplan, 'enrs_ivr.xml').filter(n => n.endsWith('.legacy.bak'))).toHaveLength(2);
+  });
+
+  it('paths fs_managed_files cannot record are refused before anything is written', () => {
+    for (const bad of ['relative/x.xml', '/a/../b.xml', '/a/b\n.xml', `/${'a'.repeat(500)}`]) {
+      expect(() => ivr.assertRecordablePath(bad)).toThrow(expect.objectContaining({ httpBody: expect.objectContaining({ code: 'IVR_PATH_NOT_RECORDABLE' }) }));
+    }
+    expect(() => ivr.assertRecordablePath('/opt/freeswitch/etc/freeswitch/dialplan/default/enrs_ivr.xml')).not.toThrow();
   });
 
   it('pruning keeps the newest regular backups and every legacy backup', async () => {
@@ -289,6 +339,11 @@ describe('the FreeSWITCH connection-key check (C-D2)', () => {
     expect(esl.calls).toEqual([ivr.INTERNAL_KEY_CHECK]);
     esl.answer = 'no\n';
     expect(await ivr.internalKeyInFreeSwitch()).toEqual({ state: 'missing' });
+    // fix round 1: the refusal says where the key must be (service environment, not vars.xml) and that a restart is needed
+    expect(ivr.keyMissingError().message).toMatch(/systemd drop-in/);
+    expect(ivr.keyMissingError().message).toMatch(/not in vars\.xml/);
+    expect(ivr.keyMissingError().message).toMatch(/restarted/);
+    expect(ivr.keyNotConfirmedError('unreachable').message).toMatch(/not in vars\.xml/);
     esl.answer = '-ERR lua Command not found!\n';
     vi.spyOn(logger, 'warn').mockImplementation(() => {});
     expect(await ivr.internalKeyInFreeSwitch()).toEqual({ state: 'unexpected' });

@@ -12,7 +12,7 @@ import PageHeader from '../../components/ui/PageHeader.jsx';
 
 // ── Status Chips ──────────────────────────────────────────────────────────────
 
-function StatusChip({ status }) {
+export function StatusChip({ status }) {
   const map = {
     pass:    { icon: CheckCircle,   cls: 'bg-green-500/15 text-green-500  border-green-500/20',   label: 'PASS' },
     warn:    { icon: AlertTriangle, cls: 'bg-amber-500/15 text-amber-500  border-amber-500/20',   label: 'WARN' },
@@ -29,7 +29,7 @@ function StatusChip({ status }) {
   const cfg = map[status] || map.pending;
   const Icon = cfg.icon;
   return (
-    <span title={cfg.title} className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-full border font-medium ${cfg.cls}`}>
+    <span title={cfg.title} aria-label={cfg.title ? `${cfg.label}: ${cfg.title}` : undefined} className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-full border font-medium ${cfg.cls}`}>
       <Icon size={9} /> {cfg.label}
     </span>
   );
@@ -42,7 +42,7 @@ function fmtDate(iso) {
 }
 
 // 0c: the deploy result in plain words.
-function deployResultTitle(report) {
+export function deployResultTitle(report) {
   if (report.status === 'success') return 'Deployment succeeded';
   if (report.status === 'written_not_loaded') return 'Files written, not loaded (FreeSWITCH did not answer)';
   if (report.outcome === 'refused') return 'Deployment refused: nothing was changed';

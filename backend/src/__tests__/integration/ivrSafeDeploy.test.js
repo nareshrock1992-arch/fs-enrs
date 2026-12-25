@@ -8,6 +8,8 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSy
 import { tmpdir } from 'os';
 import path from 'path';
 import { vi } from 'vitest';
+import request from 'supertest';
+import bcrypt from 'bcryptjs';
 
 process.env.NODE_ENV = 'test';
 process.env.INTERNAL_API_KEY = 'test-internal-key-32charmin';
@@ -40,6 +42,7 @@ const { ivrLockLimits, isLegacyIvrDialplan, ENV_KEY_LINE } = await import('../..
 const { generateIvrExecutorLua } = await import('../../utils/luaGenerator.js');
 const { generateDialplanXml } = await import('../../utils/xmlGenerator.js');
 const { query, pool } = await import('../../db/pool.js');
+const { default: server } = await import('../../../server.js');
 
 const luaPath = `${scratch}/scripts/ivr_executor.lua`;
 const xmlPath = `${scratch}/dialplan/enrs_ivr.xml`;
@@ -83,7 +86,14 @@ beforeAll(async () => {
     [NUMBER, orgId, tenantId, flowId]));
 });
 
+let httpUserId = null;
 afterAll(async () => {
+  if (httpUserId) {
+    await query(`DELETE FROM audit_logs WHERE user_id = $1`, [httpUserId]).catch(() => {});
+    await query(`DELETE FROM ivr_flow_deployments WHERE deployed_by = $1`, [httpUserId]).catch(() => {});
+    await query(`UPDATE fs_managed_files SET deployed_by = NULL WHERE deployed_by = $1`, [httpUserId]).catch(() => {});
+    await query(`DELETE FROM users WHERE id = $1`, [httpUserId]).catch(() => {});
+  }
   await query(`DELETE FROM fs_managed_files WHERE file_path LIKE $1`, [`${scratch}/%`]).catch(() => {});
   await query(`DELETE FROM audit_logs WHERE entity_type = 'ivr_files' AND entity_id = $1`, [flowUuid]).catch(() => {});
   await query(`DELETE FROM ivr_flow_deployments WHERE flow_uuid = $1`, [flowUuid]).catch(() => {});
@@ -116,6 +126,11 @@ describe('legacy takeover on the first deploy after the upgrade (C-D3)', () => {
     const legacyBackups = (d) => readdirSync(d).filter(n => n.endsWith('.legacy.bak'));
     expect(legacyBackups(`${scratch}/scripts`)).toHaveLength(1);
     expect(legacyBackups(`${scratch}/dialplan`)).toHaveLength(1);
+    // fix round 1: the executor's legacy backup is a private copy without the old key
+    const luaBak = `${scratch}/scripts/${legacyBackups(`${scratch}/scripts`)[0]}`;
+    expect(read(luaBak)).not.toContain('fake-legacy-key');
+    if (process.platform !== 'win32') expect(statSync(luaBak).mode & 0o777).toBe(0o600);
+    expect(read(`${scratch}/dialplan/${legacyBackups(`${scratch}/dialplan`)[0]}`)).toBe(oldXml);
     expect(read(luaPath)).toMatch(/^-- MANAGED BY FS-ENRS\./);
     expect(read(luaPath)).toContain(ENV_KEY_LINE);
     expect(read(luaPath)).not.toContain('fake-legacy-key');
@@ -153,6 +168,8 @@ describe('strict reloadxml (C4): broken XML is a failure and the previous files 
     expect((await lastHistory()).status).toBe('failed');
     expect((await rows())['ivr-dialplan'].state).toBe('restored');
     expect((await lastAudit()).action).toBe('ivr.deploy.failed_restored');
+    // both reloads refused: FreeSWITCH keeps running its previous configuration (said in plain words)
+    expect(report.warnings.join(' ')).toMatch(/keeps running its previous configuration/);
   });
 
   it('"-ERR" from reloadxml is a failure too', async () => {
@@ -169,6 +186,9 @@ describe('ESL down during the deploy (C-D4): "written, not loaded"', () => {
     expect(report.status).toBe('written_not_loaded');
     expect(report.outcome).toBe('written_not_loaded');
     expect(report.warnings.join(' ')).toMatch(/Files written, not loaded/);
+    // said once: the executor is live now, the dialplan loads at the next FreeSWITCH reload
+    expect(report.warnings.filter(w => /not loaded|not connected|skipped/i.test(w))).toHaveLength(1);
+    expect(report.warnings.join(' ')).toMatch(/IVR script is live now; the new dialplan loads at the next FreeSWITCH reload/);
     expect(report.steps.map(s => s.name)).not.toContain('verify_extension_loaded');
     expect((await lastHistory()).status).toBe('partial');
     const { rows: [f] } = await query(`SELECT last_deployment_status FROM ivr_flows WHERE id = $1`, [flowId]);
@@ -284,6 +304,97 @@ describe('one IVR deploy at a time across backend processes (C8)', () => {
     const steps = (r) => r.steps.filter(s => s.name === 'reloadxml')[0];
     const [first, second] = [steps(a), steps(b)].sort((x, y) => x.started_at.localeCompare(y.started_at));
     expect(first.finished_at <= second.started_at).toBe(true);
+  });
+});
+
+describe('recording the result after the files are live (fix round 1, F1)', () => {
+  const trig = async (table, when = '') => {
+    await query(`CREATE OR REPLACE FUNCTION ivr0c_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test: record refused'; END $$`);
+    await query(`CREATE TRIGGER ivr0c_test_fail BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW ${when} EXECUTE FUNCTION ivr0c_test_fail()`);
+  };
+  const untrig = async (table) => {
+    await query(`DROP TRIGGER IF EXISTS ivr0c_test_fail ON ${table}`);
+    await query(`DROP FUNCTION IF EXISTS ivr0c_test_fail()`);
+  };
+
+  it('the fs_managed_files insert fails → the deploy still reports success (files written and loaded), with a warning', async () => {
+    expect((await deploy()).status).toBe('success');
+    const before = await rows();
+    await trig('fs_managed_files');
+    try {
+      const report = await deploy();
+      expect(report.status).toBe('success');
+      expect(report.outcome).toBe('success');
+      expect(report.warnings.join(' ')).toMatch(/could not save the file state of this deploy/);
+      expect(report.steps.map(s => s.name)).toContain('verify_extension_loaded');
+      expect((await lastAudit()).action).toBe('ivr.deploy.success');             // the audit still went in
+    } finally { await untrig('fs_managed_files'); }
+    expect((await rows())['ivr-dialplan'].deployed_at).toEqual(before['ivr-dialplan'].deployed_at);  // rolled back to the savepoint
+  });
+
+  it('the audit insert fails → still success, the file state is kept, a warning says so', async () => {
+    await trig('audit_logs', "WHEN (NEW.entity_type = 'ivr_files')");
+    let report;
+    try { report = await deploy(); } finally { await untrig('audit_logs'); }
+    expect(report.status).toBe('success');
+    expect(report.warnings.join(' ')).toMatch(/could not save the audit entry of this deploy/);
+    expect((await rows())['ivr-dialplan'].state).toBe('deployed');
+  });
+
+  it('extension check fails after a good reload → deploy failed, own audit row ivr.deploy.verify_failed, files stay "deployed"', async () => {
+    esl.loaded = false;
+    const report = await deploy();
+    expect(report.status).toBe('failed');
+    expect(report.errors.join(' ')).toMatch(/Ask a platform administrator to open Deployment → Diagnostics\./);
+    expect(report.errors.join(' ')).not.toMatch(/GET \/deployment/);
+    const a = await lastAudit();
+    expect(a).toMatchObject({ action: 'ivr.deploy.verify_failed', entity_id: flowUuid });
+    expect(a.details.not_loaded).toEqual([`enrs_ivr_${NUMBER}`]);
+    expect((await rows())['ivr-dialplan'].state).toBe('deployed');
+    expect((await lastHistory()).status).toBe('failed');
+  });
+});
+
+describe('HTTP status codes (fix round 1): 200 success, 202 written-not-loaded, 422 failed', () => {
+  let token;
+  beforeAll(async () => {
+    const email = `ivr0c-http-${Date.now()}@test.local`;
+    const { rows: [u] } = await query(
+      `INSERT INTO users (email, password_hash, role, tenant_id, is_active, full_name)
+       VALUES ($1, $2, 'SUPER_ADMIN', NULL, true, 'IVR 0c HTTP test') RETURNING id`,
+      [email, await bcrypt.hash('Test1234!', 4)]);
+    httpUserId = u.id;
+    const res = await request(server).post('/api/v1/auth/login').send({ email, password: 'Test1234!' });
+    expect(res.status).toBe(200);
+    token = res.body.token;
+  });
+  const post = (url) => request(server).post(url).set('Authorization', `Bearer ${token}`).send({});
+
+  it('POST /deployment/flows/:uuid/deploy → 200 / 202 / 422', async () => {
+    const ok = await post(`/api/v1/deployment/flows/${flowUuid}/deploy`);
+    expect(ok.status).toBe(200);
+    expect(ok.body.status).toBe('success');
+    esl.down = true;
+    const notLoaded = await post(`/api/v1/deployment/flows/${flowUuid}/deploy`);
+    expect(notLoaded.status).toBe(202);
+    expect(notLoaded.body.status).toBe('written_not_loaded');
+    esl.down = false; esl.reload = '+OK [error near line 2]';
+    const bad = await post(`/api/v1/deployment/flows/${flowUuid}/deploy`);
+    expect(bad.status).toBe(422);
+    expect(bad.body).toMatchObject({ status: 'failed', outcome: 'failed_restored' });
+    noKeyAnywhere(ok.body, notLoaded.body, bad.body);
+  });
+
+  it('POST /deployment/redeploy-all → 200 / 202 / 422', async () => {
+    expect((await post('/api/v1/deployment/redeploy-all')).status).toBe(200);
+    esl.down = true;
+    const notLoaded = await post('/api/v1/deployment/redeploy-all');
+    expect(notLoaded.status).toBe(202);
+    expect(notLoaded.body.status).toBe('written_not_loaded');
+    esl.down = false; esl.reload = '-ERR no reply';
+    const bad = await post('/api/v1/deployment/redeploy-all');
+    expect(bad.status).toBe(422);
+    expect(bad.body.status).toBe('failed');
   });
 });
 

@@ -1,7 +1,8 @@
 /**
  * 0c golden output: the IVR files FS-ENRS writes now are byte for byte what main 02f7b89 generated, apart from
- * (a) the ownership marker header and (b) the one key line of ivr_executor.lua (C-D2: the key is read from
- * FreeSWITCH's environment instead of being written into the file).
+ * (a) the ownership marker header, (b) the one key line of ivr_executor.lua (C-D2: the key is read from
+ * FreeSWITCH's environment instead of being written into the file) and (c) the three lines after the
+ * configuration that log once per call when FreeSWITCH has no key (fix round 1).
  *
  * The hashes were taken from main 02f7b89's generators with exactly these inputs and the clock at
  * 2026-01-01T00:00:00.000Z (generator script and files: Development-Lab/FS-ENRS/Test-Reports/0c-ivr-safe-deploy/
@@ -10,7 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import crypto from 'crypto';
 
-const { generateIvrExecutorLua } = await import('../../utils/luaGenerator.js');
+const { generateIvrExecutorLua, KEY_MISSING_LOG } = await import('../../utils/luaGenerator.js');
 const { generateDialplanXml } = await import('../../utils/xmlGenerator.js');
 const { markedContent, IVR_KIND, ENV_KEY_LINE } = await import('../../services/ivrFiles.js');
 const { parseMarker, withoutMarker, bodyOf } = await import('../../../platform/configuration/ownership/ownership.js');
@@ -47,9 +48,13 @@ describe('generated content equals main 02f7b89', () => {
     expect(sha(empty)).toBe(MAIN.empty);
   });
 
-  it('ivr_executor.lua: identical apart from the one key line, which no longer holds a key', () => {
+  it('ivr_executor.lua: identical apart from the key line (no key in it) and the missing-key log', () => {
     expect(lua.split('\n').filter(l => l.startsWith('local API_KEY'))).toEqual([ENV_KEY_LINE]);
-    expect(sha(lua.replace(ENV_KEY_LINE, MAIN_KEY_LINE))).toBe(MAIN.lua);
+    const block = `${KEY_MISSING_LOG.join('\n')}\n`;
+    expect(lua.split(block)).toHaveLength(2);                            // exactly once
+    expect(block).toBe('if API_KEY == "" then\n  freeswitch.consoleLog("ERR", "[ivr_executor] FS_INTERNAL_KEY is not set in the FreeSWITCH environment\\n")\nend\n');
+    expect(lua.indexOf(block)).toBeGreaterThan(lua.indexOf(ENV_KEY_LINE));              // after API_KEY is set
+    expect(sha(lua.replace(ENV_KEY_LINE, MAIN_KEY_LINE).replace(block, ''))).toBe(MAIN.lua);
     expect(lua).not.toContain('GOLDEN-KEY-not-a-secret');   // an apiKey passed by an older caller is never written
   });
 });

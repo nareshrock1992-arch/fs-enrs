@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS fs_managed_files (
   file_path    VARCHAR(512)  NOT NULL CHECK (file_path ~ '^/' AND file_path !~ '(^|/)\.\.(/|$)' AND file_path !~ '[[:cntrl:]]'),
   checksum     CHAR(64)      CHECK (checksum ~ '^[0-9a-f]{64}$'),
   state        VARCHAR(24)   NOT NULL CHECK (state IN ('deployed', 'written_not_loaded', 'refused', 'restored', 'failed')),
-  backup_path  VARCHAR(512)  CHECK (backup_path ~ '^/' AND backup_path !~ '[[:cntrl:]]'),
+  backup_path  VARCHAR(512)  CHECK (backup_path ~ '^/' AND backup_path !~ '(^|/)\.\.(/|$)' AND backup_path !~ '[[:cntrl:]]'),
   message      TEXT          CHECK (length(message) <= 4000),
   deployed_by  INT           REFERENCES users(id) ON DELETE SET NULL,
   deployed_at  TIMESTAMPTZ,

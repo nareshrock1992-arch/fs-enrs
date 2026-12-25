@@ -52,8 +52,9 @@ by checking the parent directory's `default.xml` — but the documented,
 intended value remains the `dialplan/` root.
 
 `INTERNAL_API_KEY` **must exactly match** whatever is exported as
-`FS_INTERNAL_KEY` on the FreeSWITCH box itself (in `vars.xml` or a systemd
-environment file) — Lua scripts send this as `X-Internal-Key` on every
+`FS_INTERNAL_KEY` on the FreeSWITCH box itself — in the FreeSWITCH service
+environment (a systemd drop-in or the container environment; **not** `vars.xml`,
+whose `set` does not reach `os.getenv`; restart FreeSWITCH after a change) — Lua scripts send this as `X-Internal-Key` on every
 call to the backend. A near-miss (trailing whitespace, different casing,
 copy-paste truncation) fails silently as 401s buried in Lua's `curl`
 output, not a clear error. Diff the two values character-for-character if

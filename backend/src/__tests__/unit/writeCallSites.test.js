@@ -86,4 +86,9 @@ describe('file-write call sites', () => {
   it('no ESL command runs a program or script on the FreeSWITCH host (except the reviewed list)', () => {
     expect(scan(ESL_WRITE)).toEqual(REVIEWED_ESL);
   });
+
+  it('the one reviewed inline Lua is exactly the fixed key-presence check (no input, prints only yes/no)', async () => {
+    const { INTERNAL_KEY_CHECK } = await import('../../services/ivrFiles.js');
+    expect(INTERNAL_KEY_CHECK).toBe('lua ~stream:write(((os.getenv("FS_INTERNAL_KEY") or "") ~= "") and "yes" or "no")');
+  });
 });

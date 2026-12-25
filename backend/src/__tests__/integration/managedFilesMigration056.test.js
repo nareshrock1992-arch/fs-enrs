@@ -71,6 +71,11 @@ describe('M56-2: constraints', () => {
     expect(await pgCode(() => insert({ file_path: `${P}/../etc/passwd` }))).toBe('23514');
     expect(await pgCode(() => insert({ file_path: `${P}/a\nb.xml` }))).toBe('23514');
     expect(await pgCode(() => insert({ file_path: `${P}/b.xml`, backup_path: 'x.bak' }))).toBe('23514');
+    // fix round 1: backup_path follows the same rules as file_path
+    expect(await pgCode(() => insert({ file_path: `${P}/c.xml`, backup_path: `${P}/../etc/.c.xml.1.bak` }))).toBe('23514');
+    expect(await pgCode(() => insert({ file_path: `${P}/d.xml`, backup_path: `${P}/..` }))).toBe('23514');
+    expect(await pgCode(() => insert({ file_path: `${P}/e.xml`, backup_path: `${P}/.e.xml\n.bak` }))).toBe('23514');
+    await insert({ file_path: `${P}/f.xml`, backup_path: `${P}/..f.xml.1.bak` });            // dots in a name are fine
     expect(await pgCode(() => insert({ file_path: `${P}/c.xml`, checksum: 'XYZ' }))).toBe('23514');
     expect(await pgCode(() => insert({ file_path: `${P}/d.xml`, checksum: null }))).toBeNull();
     expect(await pgCode(() => insert({ file_path: `${P}/e.xml` }))).toBeNull();

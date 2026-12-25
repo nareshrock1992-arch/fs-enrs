@@ -49,6 +49,13 @@ function buildDispatchTable() {
 // from the FreeSWITCH process environment at call time (FS_INTERNAL_KEY), exactly like the ENS/ERS scripts
 // in Lua-scripts/. The deploy checks first that FreeSWITCH has it (ivrFiles.internalKeyInFreeSwitch).
 // An apiKey option from older callers is ignored.
+// 0c fix round 1: say once per call when FreeSWITCH has no key (the requests would be refused). No secret.
+export const KEY_MISSING_LOG = [
+  'if API_KEY == "" then',
+  '  freeswitch.consoleLog("ERR", "[ivr_executor] FS_INTERNAL_KEY is not set in the FreeSWITCH environment\\n")',
+  'end',
+];
+
 export function generateIvrExecutorLua({ apiBase, ttsEngine = 'flite|kal', piperUrl = '' }) {
   // Sanitise inputs — these are embedded verbatim in the Lua file
   const safeApiBase  = String(apiBase  || 'http://127.0.0.1:4100').replace(/"/g, '\\"');
@@ -70,6 +77,7 @@ export function generateIvrExecutorLua({ apiBase, ttsEngine = 'flite|kal', piper
     'local MAX_STEPS    = 100            -- safety cap for loop detection',
     'local HTTP_TIMEOUT = 8              -- curl timeout in seconds (node API calls)',
     'local LOOKUP_TIMEOUT = 3            -- shorter timeout for the entry flow lookup (fail fast to failsafe)',
+    ...KEY_MISSING_LOG,
     '',
     '-- ── JSON (cjson is usually bundled with mod_lua; fall back if not) ──',
     '',

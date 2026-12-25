@@ -25,10 +25,12 @@ import { validateGraph }           from '../utils/ivrGraphValidator.js';
 import { query }                   from '../db/pool.js';
 import { config }                  from '../config/index.js';
 import { RELOADXML_OK }            from './gatewayRuntime.js';
-import { writeAudit }              from './fsServerService.js';
+import { writeAudit, getActiveServer } from './fsServerService.js';
+import { logger }                  from '../infrastructure/logger.js';
 import {
   IVR_KIND, writeIvrFile, restoreIvrFile, pruneIvrBackups, executorReadsKeyFromEnv, internalKeyInFreeSwitch,
   keyMissingError, keyNotConfirmedError, withIvrDeployLock, recordIvrFileState, assertIvrFileReplaceable,
+  assertRecordablePath,
 } from './ivrFiles.js';
 
 // ── Deployment mutex ──────────────────────────────────────────────────────────
@@ -228,7 +230,10 @@ const FILE_STATE = {
  * The locked part of every IVR deploy: (key check →) ivr_executor.lua → enrs_ivr.xml → reloadxml, with the
  * previous files put back when a write fails or FreeSWITCH refuses the new dialplan. Serialised in this
  * process (withDeployLock) and across processes (database advisory lock, withIvrDeployLock). The outcome is
- * recorded in fs_managed_files and audit_logs inside the same transaction.
+ * recorded in fs_managed_files and audit_logs inside the same transaction, each behind its own savepoint: once
+ * files are on the server, a failure to record them is logged and reported as a warning, never as a failed
+ * deploy (the outcome stays what happened to the files). fs_managed_files tracks the state of each FILE;
+ * ivr_flow_deployments (deployFlow) tracks the result of each DEPLOY, including the extension check after it.
  *
  * outcome: success | written_not_loaded (FreeSWITCH did not answer the reload: files are on disk, not loaded)
  *        | refused (nothing changed) | failed_restored (previous files back) | failed.
@@ -238,7 +243,14 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
     const written = [];
     const res = { outcome: 'success', files: {}, restored: [], error: null, code: null, bindingCount: 0, eslMessage: null };
     let reload = null;
+    const targets = [
+      ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
+      { kind: IVR_KIND.dialplan, filePath: await fsPathService.getIvrDialplanFile() },
+    ];
     try {
+      // The paths must be ones fs_managed_files accepts (migration 056 rules) — checked before anything is
+      // written, so recording the result afterwards cannot fail on them.
+      for (const t of targets) assertRecordablePath(t.filePath);
       if (withExecutor) {
         await run('check_internal_key', async () => {
           const key = await internalKeyInFreeSwitch();
@@ -271,8 +283,7 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
       await run('reloadxml', async () => {
         reload = await reloadStrict();
         if (reload.state === 'unreachable') {
-          res.eslMessage = reload.message;
-          warn('Configuration reload skipped (engine not connected): ' + reload.message);
+          res.eslMessage = reload.message;          // the caller says it once ("written, not loaded")
           return;
         }
         if (reload.state === 'broken') {
@@ -295,6 +306,9 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
             if (!r.restored) all = false;
           }
           if (err.reloadBroken) res.restoreReload = (await reloadStrict()).state;
+          if (res.restoreReload && res.restoreReload !== 'ok') {
+            warn('FreeSWITCH did not load the restored files either; it keeps running its previous configuration, so calls are not affected. Ask the server operator to check FreeSWITCH.');
+          }
           if (!all) throw new Error('Not every previous IVR file could be put back.');
         }).catch(() => {});
         res.outcome = all ? 'failed_restored' : 'failed';
@@ -305,19 +319,30 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
     }
 
     const kept = res.outcome === 'success' || res.outcome === 'written_not_loaded';
-    const targets = [
-      ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
-      { kind: IVR_KIND.dialplan, filePath: res.files.xml || await fsPathService.getIvrDialplanFile() },
-    ];
-    for (const t of targets) {
-      const w = written.find(x => x.kind === t.kind);
-      await recordIvrFileState(tq, {
-        kind: t.kind, filePath: t.filePath, state: FILE_STATE[res.outcome], message: res.error,
-        checksum: w?.checksum ?? null, backup: w?.backup ?? null, userId, wrote: Boolean(kept && w),
-      });
-      if (kept && w) await pruneIvrBackups(w.filePath).catch(() => {});
-    }
-    await writeAudit(tq, userId, `ivr.deploy.${res.outcome}`, 'ivr_files', scope, {
+    // Each record in its own savepoint: a failure is logged and becomes a warning (see above).
+    const recorded = async (what, fn) => {
+      await tq('SAVEPOINT ivr_record');
+      try {
+        await fn();
+        await tq('RELEASE SAVEPOINT ivr_record');
+      } catch (err) {
+        await tq('ROLLBACK TO SAVEPOINT ivr_record');
+        logger.error({ module: 'deploymentEngine', what, err: err.code || err.message }, 'Could not record the IVR deploy');
+        warn(`FS-ENRS could not save the ${what} of this deploy. The result shown here is what happened to the files on the server.`);
+      }
+    };
+    await recorded('file state', async () => {
+      const server = await getActiveServer(tq);
+      for (const t of targets) {
+        const w = written.find(x => x.kind === t.kind);
+        await recordIvrFileState(tq, {
+          kind: t.kind, filePath: t.filePath, state: FILE_STATE[res.outcome], message: res.error, serverId: server?.id ?? null,
+          checksum: w?.checksum ?? null, backup: w?.backup ?? null, userId, wrote: Boolean(kept && w),
+        });
+      }
+    });
+    if (kept) for (const w of written) await pruneIvrBackups(w.filePath).catch(() => {});
+    await recorded('audit entry', () => writeAudit(tq, userId, `ivr.deploy.${res.outcome}`, 'ivr_files', scope, {
       outcome: res.outcome,
       code: res.code,
       message: res.error,
@@ -329,7 +354,7 @@ async function deployIvrFiles({ withExecutor, userId, scope, run, warn }) {
       })),
       restored: res.restored,
       restore_reload: res.restoreReload ?? null,
-    });
+    }));
     return res;
   }));
 }
@@ -439,6 +464,8 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
     //    node that default.xml's nested include never merges in) makes
     //    reloadxml report success while the extension is silently dead.
     if (eslConnected) {
+      // A failed check is the deploy's result (ivr_flow_deployments 'failed'); the files themselves stay as
+      // written and loaded (fs_managed_files 'deployed'), so it gets its own audit entry.
       await runStep(report, 'verify_extension_loaded', async () => {
         const { rows: boundNumbers } = await query(
           `SELECT number FROM emergency_numbers
@@ -459,18 +486,21 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
         }
 
         if (unloaded.length > 0) {
-          throw new Error(
+          const message =
             `Deployed files were written but SIPCommunication did not load the extension${unloaded.length > 1 ? 's' : ''} ` +
-            `(${unloaded.join(', ')}). Check dialplan/default.xml's include pattern on this box — ` +
-            `run GET /deployment/diagnostics to see the resolved include chain.`
-          );
+            `(${unloaded.join(', ')}). Ask a platform administrator to open Deployment → Diagnostics.`;
+          await writeAudit(query, deployedBy, 'ivr.deploy.verify_failed', 'ivr_files', flowUuid,
+            { outcome: 'verify_failed', message, not_loaded: unloaded }).catch(() => {});
+          throw new Error(message);
         }
       });
     } else {
-      // C-D4: written, not loaded — the files are on disk, FreeSWITCH has not loaded them yet.
+      // C-D4: written, not loaded — the files are on disk, FreeSWITCH has not loaded the dialplan yet. Said once.
       report.status = 'written_not_loaded';
-      report.warnings.push('Files written, not loaded: FreeSWITCH did not answer, so the new IVR files are on the server but not active yet. Deploy again when FreeSWITCH is connected (or they load on its next restart).');
-      report.warnings.push('Extension-load verification skipped (engine not connected) — files are deployed but not confirmed live.');
+      report.warnings.push(
+        `Files written, not loaded: FreeSWITCH did not answer the reload (${ivr.eslMessage || 'no answer'}). ` +
+        'The new IVR script is live now; the new dialplan loads at the next FreeSWITCH reload or restart — deploy again when FreeSWITCH is connected. ' +
+        'The extension check was skipped.');
     }
 
     // 9. Update deployment cache on ivr_flows + insert history row

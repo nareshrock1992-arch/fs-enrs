@@ -226,16 +226,21 @@ async function writeTempAndRename(filePath, content, spec, existed) {
 
 /**
  * Keeps the checked existing file under `backupPath` (same folder): a hard link to the very file that was
- * checked (so the target path is never empty), or — where links are not allowed or the entry changed — a
- * private 0600 copy of the checked text. Returns the backup path; a refusal when neither works.
+ * checked (so the target path is never empty), or — where links are not allowed (any link error, e.g. EPERM
+ * with fs.protected_hardlinks for a file of another user), the entry changed, or `copyText` is given — a
+ * private 0600 copy of the checked text (or of copyText, e.g. with a secret taken out). Returns the backup
+ * path; a refusal when neither works.
  */
-async function keepBackup(filePath, checked, text, backupPath, spec) {
-  try {
-    await fs.link(filePath, backupPath);
-    const lst = await fs.lstat(backupPath);
-    if (sameInode(lst, checked)) return backupPath;
-    await fs.unlink(backupPath);                            // another file arrived after the check: copy what was checked
-  } catch { /* copy below */ }
+async function keepBackup(filePath, checked, text, backupPath, spec, copyText = null) {
+  if (copyText == null) {
+    try {
+      await fs.link(filePath, backupPath);
+      const lst = await fs.lstat(backupPath);
+      if (sameInode(lst, checked)) return backupPath;
+      await fs.unlink(backupPath);                          // another file arrived after the check: copy what was checked
+    } catch { /* copy below */ }
+  }
+  text = copyText ?? text;
   let fh = null;
   try {
     fh = await fs.open(backupPath, 'wx', 0o600);
@@ -258,7 +263,9 @@ async function keepBackup(filePath, checked, text, backupPath, spec) {
  * changed: false only when it had this content (spec.sameContent) — it is still rewritten (mode, group);
  * backup: the kept previous file (opts.backup) or null; written: lstat of the new file (for a restore).
  * opts.requireExisting = { code, message }: refuse (writing nothing) unless an accepted file is there.
- * opts.backup = { name(base, judged) → file name in the same folder }: keep the existing file first.
+ * opts.backup = { name(base, judged) → file name in the same folder, copy?(text, judged) → text | null }: keep
+ * the existing file first; when copy() returns text, the backup is a private 0600 copy of that text (never a
+ * link). A restore in the same run always uses the checked text in memory (result.previous), byte for byte.
  */
 export async function writeManagedFile(filePath, content, spec, opts = {}) {
   const dir = path.posix.dirname(filePath);
@@ -285,7 +292,8 @@ export async function writeManagedFile(filePath, content, spec, opts = {}) {
   await sweepStaleTemps(dir, spec.tempPattern);
 
   const backup = opts.backup && existing
-    ? await keepBackup(filePath, existing, seen.text, path.posix.join(dir, opts.backup.name(base, seen.judged)), spec)
+    ? await keepBackup(filePath, existing, seen.text, path.posix.join(dir, opts.backup.name(base, seen.judged)), spec,
+      opts.backup.copy?.(seen.text, seen.judged) ?? null)
     : null;
 
   try {
@@ -296,7 +304,7 @@ export async function writeManagedFile(filePath, content, spec, opts = {}) {
   }
   let written = null;
   try { written = await fs.lstat(filePath); } catch { /* checked by a restore */ }
-  return {
+  const result = {
     filePath,
     existed: Boolean(existing),
     changed: !(existing && seen.text != null && spec.sameContent(seen.text, content)),
@@ -304,25 +312,37 @@ export async function writeManagedFile(filePath, content, spec, opts = {}) {
     backup,
     written,
   };
+  // The previous content as checked: what a restore in this run puts back. Not enumerable, so it never ends up
+  // in a log, report or audit row (an earlier executor holds a key).
+  return withPrevious(result, existing ? seen.text : null);
 }
 
 /**
  * Undoes one writeManagedFile result (0c: failed write of the second file, or a broken reload): when the file
- * at the path is still the one we wrote, the backup's content is put back through the same temp → group →
- * mode → rename steps; with no previous file, the new file is removed. The backup file itself is kept.
+ * at the path is still the one we wrote, the previous content (result.previous, the checked text — else the
+ * backup file's) is put back through the same temp → group → mode → rename steps; with no previous file, the
+ * new file is removed. The backup file itself is kept.
  * Returns { restored: true, how: 'backup' | 'removed' } or { restored: false, reason }.
  */
+/** Attaches the in-memory previous content to a writer result (not enumerable: never serialised). */
+export function withPrevious(result, previous) {
+  return Object.defineProperty(result, 'previous', { value: previous, enumerable: false });
+}
+
 export async function restoreManagedFile(result, spec) {
   const { filePath, backup, written } = result;
   let now;
   try { now = await fs.lstat(filePath); } catch (err) { return { restored: false, reason: err.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
   if (!now.isFile() || !sameInode(now, written)) return { restored: false, reason: 'changed' };
-  if (!backup) {
+  if (result.previous == null && !backup) {
     try { await fs.unlink(filePath); return { restored: true, how: 'removed' }; } catch (err) { return { restored: false, reason: err.code || 'error' }; }
   }
   const seen = {};
-  const r = await readBounded(backup, seen);
-  if (r !== 'read') return { restored: false, reason: `backup ${r}` };
+  if (result.previous != null) seen.text = result.previous;
+  else {
+    const r = await readBounded(backup, seen);
+    if (r !== 'read') return { restored: false, reason: `backup ${r}` };
+  }
   try {
     await writeTempAndRename(filePath, seen.text, spec, true);
     return { restored: true, how: 'backup' };
