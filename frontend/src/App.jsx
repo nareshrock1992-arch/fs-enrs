@@ -123,7 +123,7 @@ export default function App() {
         {/* Admin-only */}
         <Route path="users"    element={<RequireAdmin><UserList /></RequireAdmin>} />
         <Route path="tenants"  element={<RequireSuperAdmin><TenantList /></RequireSuperAdmin>} />
-        <Route path="audit"    element={<RequireSuperAdmin><AuditLog /></RequireSuperAdmin>} />
+        <Route path="audit"    element={<RequireAdmin><AuditLog /></RequireAdmin>} />
         <Route path="system-health" element={<RequireSuperAdmin><SystemHealth /></RequireSuperAdmin>} />
         <Route path="settings" element={<RequireAdmin><SettingsPage /></RequireAdmin>} />
         <Route path="settings/gateways" element={<RequireAdmin><TelephonyGateways /></RequireAdmin>} />

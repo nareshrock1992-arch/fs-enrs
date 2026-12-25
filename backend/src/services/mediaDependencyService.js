@@ -817,9 +817,10 @@ export async function restoreMediaSafely(
         [record.id, keepDeployed],
       );
       await q(
-        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-         VALUES ($1, 'media_restored', 'media_file', $2, $3)`,
-        [userId, String(record.id), JSON.stringify({ tenant_id: record.tenant_id, file_action: file.action, reason: file.reason ?? null })],
+        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+         VALUES ($1, 'media_restored', 'media_file', $2, $3, $4)`,
+        [userId, String(record.id), JSON.stringify({ tenant_id: record.tenant_id, file_action: file.action, reason: file.reason ?? null }),
+         record.tenant_id ?? null],
       );
       await q('COMMIT');
       moved = null;

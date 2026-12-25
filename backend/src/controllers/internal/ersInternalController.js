@@ -1054,9 +1054,10 @@ export const ersPlaybackAuthorize = asyncHandler(async (req, res) => {
 
   async function logAttempt(outcome, detail) {
     await query(
-      `INSERT INTO audit_logs (action, entity_type, details)
-       VALUES ('ers_playback_attempt', 'ers_playback_line', $1)`,
-      [JSON.stringify({ configuration_id: configId, caller, outcome, detail })]
+      `INSERT INTO audit_logs (action, entity_type, details, tenant_id)
+       VALUES ('ers_playback_attempt', 'ers_playback_line', $1,
+               (SELECT tenant_id FROM ers_configurations WHERE id = $2))`,
+      [JSON.stringify({ configuration_id: configId, caller, outcome, detail }), configId]
     ).catch(() => {});
   }
 

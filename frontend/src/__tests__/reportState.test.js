@@ -92,8 +92,11 @@ describe('the real application menu', () => {
 
   it('platform pages are offered to SUPER_ADMIN only (the server answers 403 to others)', () => {
     for (const role of ['ADMIN', 'SUPERVISOR', 'OPERATOR', 'VIEWER']) {
-      for (const to of ['/tenants', '/audit', '/config/vars']) expect(links(role)).not.toContain(to);
+      for (const to of ['/tenants', '/config/vars']) expect(links(role)).not.toContain(to);
     }
+    // 0e (Batch 2): the Audit Log is also offered to a tenant ADMIN; the server scopes it to the admin's tenant.
+    expect(links('ADMIN')).toContain('/audit');
+    for (const role of ['SUPERVISOR', 'OPERATOR', 'VIEWER']) expect(links(role)).not.toContain('/audit');
     expect(links('SUPER_ADMIN')).toEqual(expect.arrayContaining(['/tenants', '/audit', '/config/vars', '/users', '/settings']));
   });
   it('administration pages are offered to ADMIN and SUPER_ADMIN only', () => {

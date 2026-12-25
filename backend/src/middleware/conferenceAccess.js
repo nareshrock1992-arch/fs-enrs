@@ -43,10 +43,11 @@ export const auditConferenceAction = asyncHandler(async (req, res, next) => {
   if (req.method === 'GET') return next();
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'conference_control', 'conference', $2, $3)`,
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, 'conference_control', 'conference', $2, $3, $4)`,
       [req.user?.id ?? null, req.params.room,
-       JSON.stringify({ tenant_id: req.user?.tenantId ?? null, role: req.user?.role, method: req.method, command: req.path })]
+       JSON.stringify({ tenant_id: req.user?.tenantId ?? null, role: req.user?.role, method: req.method, command: req.path }),
+       req.user?.role === 'SUPER_ADMIN' ? null : (req.user?.tenantId ?? null)]
     );
   } catch (err) {
     // An audit failure must not block an emergency action; it must be visible though.

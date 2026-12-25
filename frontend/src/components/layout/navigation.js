@@ -56,7 +56,7 @@ export const NAV = [
     label: 'Administration', icon: Settings, children: [
       { label: 'Users',              to: '/users',             adminOnly: true },
       { label: 'Tenants',            to: '/tenants',           superAdminOnly: true },
-      { label: 'Audit Log',          to: '/audit',             superAdminOnly: true },
+      { label: 'Audit Log',          to: '/audit',             adminOnly: true },
       { label: 'System Health',      to: '/system-health',     superAdminOnly: true },
       { label: 'General Settings',   to: '/settings',          adminOnly: true },
       { label: 'Telephony Gateways', to: '/settings/gateways', adminOnly: true },

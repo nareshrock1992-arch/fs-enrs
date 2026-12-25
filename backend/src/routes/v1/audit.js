@@ -1,52 +1,96 @@
 import { Router } from 'express';
 import { requireAuth } from '../../middleware/auth.js';
-import { superAdminOnly } from '../../middleware/rbac.js';
+import { superAdminOrAdmin } from '../../middleware/rbac.js';
+import { effectiveTenantId } from '../../middleware/tenantScope.js';
 import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { query } from '../../db/pool.js';
 import { parseReportQuery } from './reports.js';
 
-// audit_logs holds platform-wide records and has no tenant column, so reading it is a
-// platform action. Filters follow the report rules (malformed input is a 400).
+// Who sees what (0e, Batch 2):
+//   SUPER_ADMIN  every record, as before (platform records, and records written before migration 057).
+//   ADMIN        only records whose tenant_id column is their own tenant (from the signed token). The column is
+//                filled by the writers from the database (owner of the affected object), never from the request.
+//                Records with no tenant (platform, and every record written before 057) are never shown.
+//                Platform details (file paths, server and ESL addresses, raw FreeSWITCH replies) are removed.
+//   Other roles  403.
+// Filters follow the report rules (malformed input is a 400).
 const router = Router();
-router.use(requireAuth, superAdminOnly);
+router.use(requireAuth, superAdminOrAdmin);
 
 const TOKEN_RE = /^[a-z0-9_:.-]{1,64}$/i;
 const badRequest = (msg) => Object.assign(new Error(msg), { status: 400 });
+
 function token(value, name) {
   if (value === undefined || value === '') return null;
   if (!TOKEN_RE.test(String(value))) throw badRequest(`${name} is not valid`);
   return String(value);
 }
+
 function positiveInt(value, name) {
   if (value === undefined || value === '') return null;
   if (!/^\d{1,9}$/.test(String(value)) || Number(value) < 1) throw badRequest(`${name} must be a positive integer`);
   return Number(value);
 }
 
+// Keys that describe the platform, not the tenant's own data. Removed (at any depth) from a tenant admin's view.
+const PLATFORM_KEYS = new Set([
+  'file', 'files', 'backup', 'backup_path', 'path', 'paths', 'file_path', 'fs_path', 'deployed_file',
+  'reload', 'reload_message', 'restore_reload', 'esl_message', 'esl_warning', 'esl_host', 'esl_port',
+  'host', 'port', 'server', 'server_id', 'internal_key', 'scope_tenant_id', 'restored',
+]);
+const ABSOLUTE_PATH = /^(\/|[a-z]:\\)/i;
+
+/** A tenant admin's copy of `details`: platform keys dropped, any absolute path replaced. */
+export function tenantSafeDetails(value) {
+  if (Array.isArray(value)) return value.map(tenantSafeDetails);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) if (!PLATFORM_KEYS.has(k)) out[k] = tenantSafeDetails(v);
+    return out;
+  }
+  if (typeof value === 'string' && ABSOLUTE_PATH.test(value)) return '[server path]';
+  return value;
+}
+
 // GET /api/v1/audit?from=&to=&action=&entity_type=&user_id=&audit_tenant_id=&page=&limit=
 router.get('/', asyncHandler(async (req, res) => {
   const { from, to, page, limit, offset } = parseReportQuery(req.query);
+  const platform = req.user.role === 'SUPER_ADMIN';
+  // A tenant admin is always limited to their own tenant; audit_tenant_id is a Super Admin filter only.
+  const ownTenant = platform ? null : effectiveTenantId(req);
+  if (!platform && !ownTenant) return res.status(403).json({ error: 'Forbidden' });
+  const filterTenant = platform ? positiveInt(req.query.audit_tenant_id, 'audit_tenant_id') : null;
   const params = [from, to, token(req.query.action, 'action'), token(req.query.entity_type, 'entity_type'),
-    positiveInt(req.query.user_id, 'user_id'), positiveInt(req.query.audit_tenant_id, 'audit_tenant_id')];
+    positiveInt(req.query.user_id, 'user_id'), filterTenant, ownTenant];
+  // $6: Super Admin filter (the column, or details.tenant_id for records written before 057).
+  // $7: tenant admin scope (the column only).
   const where = `($1::date IS NULL OR a.created_at >= $1::date)
        AND ($2::date IS NULL OR a.created_at <  $2::date + interval '1 day')
        AND ($3::text IS NULL OR a.action = $3)
        AND ($4::text IS NULL OR a.entity_type = $4)
        AND ($5::int  IS NULL OR a.user_id = $5)
-       AND ($6::text IS NULL OR a.details->>'tenant_id' = $6::text)`;
+       AND ($6::int  IS NULL OR a.tenant_id = $6 OR (a.tenant_id IS NULL AND a.details->>'tenant_id' = $6::text))
+       AND ($7::int  IS NULL OR a.tenant_id = $7)`;
   const { rows: [count] } = await query(`SELECT COUNT(*)::INT AS total FROM audit_logs a WHERE ${where}`, params);
+  // A tenant admin sees the e-mail of users of their own tenant; anyone else is "Platform administrator".
   const { rows } = await query(
-    `SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at, a.user_id, u.email AS user_email
+    `SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at, a.user_id, a.tenant_id,
+            CASE WHEN $7::int IS NULL OR u.tenant_id = $7 THEN u.email
+                 WHEN a.user_id IS NULL THEN NULL ELSE 'Platform administrator' END AS user_email
        FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
       WHERE ${where}
       ORDER BY a.created_at DESC, a.id DESC
-      LIMIT $7 OFFSET $8`,
+      LIMIT $8 OFFSET $9`,
     [...params, limit, offset]
   );
-  const { rows: actions } = await query('SELECT DISTINCT action FROM audit_logs ORDER BY action LIMIT 200');
-  const { rows: entityTypes } = await query('SELECT DISTINCT entity_type FROM audit_logs WHERE entity_type IS NOT NULL ORDER BY entity_type LIMIT 200');
+  const scope = 'WHERE ($1::int IS NULL OR tenant_id = $1)';
+  const { rows: actions } = await query(`SELECT DISTINCT action FROM audit_logs ${scope} ORDER BY action LIMIT 200`, [ownTenant]);
+  const { rows: entityTypes } = await query(
+    `SELECT DISTINCT entity_type FROM audit_logs ${scope} AND entity_type IS NOT NULL ORDER BY entity_type LIMIT 200`, [ownTenant]);
   res.json({
-    entries: rows, total: count?.total ?? 0, page, limit,
+    entries: platform ? rows : rows.map((r) => ({ ...r, user_id: r.user_email === 'Platform administrator' ? null : r.user_id,
+      details: tenantSafeDetails(r.details) })),
+    total: count?.total ?? 0, page, limit,
     actions: actions.map((a) => a.action), entity_types: entityTypes.map((e) => e.entity_type),
   });
 }));

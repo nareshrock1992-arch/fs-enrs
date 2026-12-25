@@ -272,9 +272,10 @@ const tooLarge = (res) => res.status(413).json({
 async function auditExport(req, report, filters, rows) {
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'report_exported', 'report', $2, $3)`,
-      [req.user?.id ?? null, report, JSON.stringify({ tenant_id: req.user?.tenantId ?? null, filters, rows })]
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, 'report_exported', 'report', $2, $3, $4)`,
+      [req.user?.id ?? null, report, JSON.stringify({ tenant_id: req.user?.tenantId ?? null, filters, rows }),
+       req.user?.role === 'SUPER_ADMIN' ? null : (req.user?.tenantId ?? null)]
     );
     logger.info({ module: 'reporting', report, rows, tenantId: req.user?.tenantId ?? null }, 'Report exported');
   } catch (err) {

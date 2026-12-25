@@ -881,8 +881,14 @@ describe('CE-18: audit trail of contact administration', () => {
     noPii(rows);
   });
 
-  it('the audit log stays a SUPER_ADMIN-only view, filterable by the contact\'s tenant', async () => {
-    expect((await request(server).get('/api/v1/audit').set(auth(adminA))).status).toBe(403);
+  it('the audit log: SUPER_ADMIN filters by the contact\'s tenant; a tenant ADMIN sees its own tenant only (0e, real DB)', async () => {
+    const own = await request(server).get('/api/v1/audit').query({ limit: 200 }).set(auth(adminA));
+    expect(own.status).toBe(200);
+    expect(own.body.entries.length).toBeGreaterThan(0);
+    expect(own.body.entries.every(e => e.tenant_id === tenantA)).toBe(true);           // never tenant B, never platform rows
+    const probe = await request(server).get('/api/v1/audit').query({ audit_tenant_id: tenantB, limit: 200 }).set(auth(adminA));
+    expect(probe.body.entries.every(e => e.tenant_id === tenantA)).toBe(true);         // the tenant filter cannot widen it
+    expect(probe.body.entries.some(e => e.details?.scope_tenant_id !== undefined)).toBe(false);
     const res = await request(server).get('/api/v1/audit')
       .query({ entity_type: 'emergency_contact', audit_tenant_id: tenantB, limit: 200 }).set(auth(superAdmin));
     expect(res.status).toBe(200);

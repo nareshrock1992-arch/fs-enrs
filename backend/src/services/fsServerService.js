@@ -136,9 +136,12 @@ export async function activeCampaigns(tq = query) {
 // changed, between a deploy's check and its file write.
 export const SERVER_LOCK_SQL = `hashtext('freeswitch_servers')`;
 
-export async function writeAudit(tq, userId, action, entityType, entityId, details) {
+// tenantId (0e): the tenant that owns the affected object, taken from the database by the caller — never from
+// request input. NULL = a platform record, visible to the Super Admin only.
+export async function writeAudit(tq, userId, action, entityType, entityId, details, tenantId = null) {
   await tq(
-    `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES ($1,$2,$3,$4,$5)`,
-    [userId ?? null, action, entityType, entityId == null ? null : String(entityId), JSON.stringify(details ?? {})]
+    `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id) VALUES ($1,$2,$3,$4,$5,$6)`,
+    [userId ?? null, action, entityType, entityId == null ? null : String(entityId), JSON.stringify(details ?? {}),
+     tenantId ?? null]
   );
 }

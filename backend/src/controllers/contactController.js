@@ -19,13 +19,17 @@ import {
 // scope_tenant_id is the caller's scope (null = SUPER_ADMIN under "All Tenants").
 // Only ids, counts and field names are recorded: never names, numbers, e-mail
 // addresses, file contents or tokens.
+// 0e: the tenant_id column comes from details.tenant_id, which every caller takes from the database
+// (the organization or the contact rows), never from the request.
+const auditTenant = (v) => (v != null && Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null);
 async function auditContacts(req, action, entityId, details) {
   try {
     await query(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, $2, 'emergency_contact', $3, $4)`,
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
+       VALUES ($1, $2, 'emergency_contact', $3, $4, $5)`,
       [req.user?.id ?? null, action, entityId === null || entityId === undefined ? null : String(entityId),
-       JSON.stringify({ role: req.user?.role ?? null, scope_tenant_id: effectiveTenantId(req), ...details })]
+       JSON.stringify({ role: req.user?.role ?? null, scope_tenant_id: effectiveTenantId(req), ...details }),
+       auditTenant(details?.tenant_id)]
     );
   } catch (err) {
     logger.error({ module: 'contacts', action, err: err.message }, 'Contact audit failed');
@@ -1048,48 +1052,4 @@ export const importTemplate = asyncHandler(async (req, res) => {
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', 'attachment; filename="emergency-contacts-template.xlsx"');
   return res.send(templateWorkbook());
-});
-
-// GET /api/v1/contacts/by-pin?pin=XXX — DEPRECATED
-export const getByPin = asyncHandler(async (req, res) => {
-  res.setHeader('Deprecation', 'true');
-  res.setHeader('Sunset', 'Mon, 31 Aug 2026 00:00:00 GMT');
-
-  const pin = req.query.pin;
-  if (!pin) return res.status(400).json({ error: 'pin required' });
-
-  const tenantId = effectiveTenantId(req);
-
-  const { rows: configs } = await query(
-    `SELECT id FROM ens_configurations
-     WHERE pin = $1 AND is_active = true AND deleted_at IS NULL
-       AND ($2::int IS NULL OR tenant_id = $2)
-     LIMIT 1`,
-    [pin, tenantId]
-  );
-  if (!configs[0]) return res.status(404).json({ error: 'No ENS configuration found for PIN' });
-
-  const configId = configs[0].id;
-
-  const { rows } = await query(
-    `SELECT DISTINCT c.id, c.first_name, c.last_name, c.mobile_number,
-       c.extension_number, c.email, c.role
-     FROM emergency_contacts c
-     WHERE c.deleted_at IS NULL AND c.is_active = true
-       AND (
-         c.id IN (
-           SELECT rgm.emergency_contact_id FROM responder_group_members rgm
-           JOIN ens_configuration_groups ecg ON ecg.responder_group_id = rgm.responder_group_id
-           WHERE ecg.ens_configuration_id = $1
-         )
-         OR c.id IN (
-           SELECT ecc.emergency_contact_id FROM ens_configuration_contacts ecc
-           WHERE ecc.ens_configuration_id = $1
-         )
-       )
-     ORDER BY c.last_name, c.first_name`,
-    [configId]
-  );
-
-  res.json({ pin, config_id: configId, contacts: rows });
 });
