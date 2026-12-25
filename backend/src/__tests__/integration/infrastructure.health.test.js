@@ -101,6 +101,29 @@ describe('GET /health/full', () => {
     });
 });
 
+describe('proxy headers count when present, even empty', () => {
+  it.each(['X-Forwarded-For', 'X-Real-IP', 'Forwarded'])('empty %s → /health/full 403', async (h) => {
+    expect((await request.get('/health/full').set(h, '')).status).toBe(403);
+  });
+  it('access check: an empty header value is still a proxied request', async () => {
+    const { createMetricsAccess } = await import('../../infrastructure/health/metricsAccess.js');
+    const may = createMetricsAccess({});
+    const req = (headers) => ({ headers, socket: { remoteAddress: '127.0.0.1' } });
+    expect(may(req({}))).toBe(true);
+    for (const h of ['x-forwarded-for', 'x-real-ip', 'forwarded']) expect(may(req({ [h]: '' })), h).toBe(false);
+  });
+  it('IPv4-mapped callers are checked as IPv4; a ::ffff: allow entry covers the same range as its IPv4 form', async () => {
+    const { createMetricsAccess } = await import('../../infrastructure/health/metricsAccess.js');
+    const req = (a) => ({ headers: {}, socket: { remoteAddress: a } });
+    for (const allow of ['10.0.0.0/8', '::ffff:10.0.0.0/104']) {
+      const may = createMetricsAccess({ allow });
+      expect(may(req('::ffff:10.1.2.3')), allow).toBe(true);
+      expect(may(req('10.1.2.3')), allow).toBe(true);
+      expect(may(req('11.1.2.3')), allow).toBe(false);
+    }
+  });
+});
+
 describe('GET /metrics (default: METRICS_ENABLED unset)', () => {
   it('returns 404 like any unknown path, even from loopback', async () => {
     const res = await request.get('/metrics');

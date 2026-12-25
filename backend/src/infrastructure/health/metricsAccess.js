@@ -39,7 +39,12 @@ export function parseAllowList(value) {
   return { list, invalid, empty: count === 0 };
 }
 
-/** "::ffff:10.1.2.3" → "10.1.2.3" so IPv4 ranges match on dual-stack sockets. */
+/**
+ * "::ffff:10.1.2.3" → "10.1.2.3" so IPv4 ranges match on dual-stack sockets. The caller is
+ * then checked as IPv4. A METRICS_ALLOW entry in IPv4-mapped form ("::ffff:10.0.0.0/104")
+ * still matches, because node:net BlockList treats it as that IPv4 range (checked on Node
+ * 20 and 22), but write IPv4 CIDRs ("10.0.0.0/8"): that form is clearer and does not rely on it.
+ */
 function normalizeAddress(addr) {
   if (typeof addr !== 'string') return null;
   const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(addr);
@@ -68,7 +73,8 @@ export function createMetricsAccess({ allow, token } = {}) {
     }
     if (empty) return false;
     const h = req.headers || {};
-    if (h['x-forwarded-for'] || h['x-real-ip'] || h.forwarded) return false;
+    // Present at all (even empty) = proxied. Stricter than FS-CC, which tests the value.
+    if ('x-forwarded-for' in h || 'x-real-ip' in h || 'forwarded' in h) return false;
     const addr = normalizeAddress(req.socket?.remoteAddress);
     const type = addr && net.isIP(addr);
     if (!type) return false;

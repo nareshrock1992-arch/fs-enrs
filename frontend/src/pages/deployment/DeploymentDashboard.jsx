@@ -393,8 +393,8 @@ export default function DeploymentDashboard() {
         icon={Rocket}
       />
 
-      {/* Tabs */}
-      <div className="flex gap-1 border-b border-surface-border">
+      {/* Tabs (no bar when only one tab is visible: tenant roles see just the flows) */}
+      {TABS.length > 1 && <div className="flex gap-1 border-b border-surface-border">
         {TABS.map(t => {
           const Icon = t.icon;
           return (
@@ -411,7 +411,7 @@ export default function DeploymentDashboard() {
             </button>
           );
         })}
-      </div>
+      </div>}
 
       {/* Deploy report */}
       {report && (

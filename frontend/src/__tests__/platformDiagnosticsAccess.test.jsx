@@ -17,8 +17,10 @@ describe('Deployment page: Diagnostics tab', () => {
   it.each(ROLES)('%s', (role) => {
     state.user = { id: 1, role };
     const html = renderToStaticMarkup(<DeploymentDashboard />);
-    expect(html).toContain('IVR Flows');
+    expect(html).toContain('Deployment Dashboard');
     expect(html.includes('Diagnostics')).toBe(role === 'SUPER_ADMIN');
+    // The tab bar only appears with two tabs; tenant roles get no lone "IVR Flows" tab.
+    expect(html.includes('IVR Flows')).toBe(role === 'SUPER_ADMIN');
   });
 });
 
