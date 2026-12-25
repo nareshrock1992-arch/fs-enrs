@@ -38,9 +38,11 @@ const PLATFORM_KEYS = new Set([
   'reload', 'reload_message', 'restore_reload', 'esl_message', 'esl_warning', 'esl_host', 'esl_port',
   'host', 'port', 'server', 'server_id', 'internal_key', 'scope_tenant_id', 'restored',
 ]);
-const ABSOLUTE_PATH = /^(\/|[a-z]:\\)/i;
+// A server path or a host:port anywhere in a text (e.g. inside a deploy error message).
+const EMBEDDED_PATH = /(?:[a-z]:\\|\/)(?:[\w.@~+-]+[\\/])+[\w.@~+-]*/gi;
+const ADDRESS = /\b(?:\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::\d{1,5})?\b/gi;
 
-/** A tenant admin's copy of `details`: platform keys dropped, any absolute path replaced. */
+/** A tenant admin's copy of `details`: platform keys dropped; server paths and addresses inside texts replaced. */
 export function tenantSafeDetails(value) {
   if (Array.isArray(value)) return value.map(tenantSafeDetails);
   if (value && typeof value === 'object') {
@@ -48,7 +50,7 @@ export function tenantSafeDetails(value) {
     for (const [k, v] of Object.entries(value)) if (!PLATFORM_KEYS.has(k)) out[k] = tenantSafeDetails(v);
     return out;
   }
-  if (typeof value === 'string' && ABSOLUTE_PATH.test(value)) return '[server path]';
+  if (typeof value === 'string') return value.replace(EMBEDDED_PATH, '[server path]').replace(ADDRESS, '[server]');
   return value;
 }
 
@@ -68,7 +70,7 @@ router.get('/', asyncHandler(async (req, res) => {
        AND ($2::date IS NULL OR a.created_at <  $2::date + interval '1 day')
        AND ($3::text IS NULL OR a.action = $3)
        AND ($4::text IS NULL OR a.entity_type = $4)
-       AND ($5::int  IS NULL OR a.user_id = $5)
+       AND ($5::int  IS NULL OR (a.user_id = $5 AND ($7::int IS NULL OR $5 IN (SELECT id FROM users WHERE tenant_id = $7))))
        AND ($6::int  IS NULL OR a.tenant_id = $6 OR (a.tenant_id IS NULL AND a.details->>'tenant_id' = $6::text))
        AND ($7::int  IS NULL OR a.tenant_id = $7)`;
   const { rows: [count] } = await query(`SELECT COUNT(*)::INT AS total FROM audit_logs a WHERE ${where}`, params);

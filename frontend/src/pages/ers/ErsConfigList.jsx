@@ -176,6 +176,9 @@ export default function ErsConfigList() {
   useEffect(() => { setModal(null); load(); }, [activeTenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const f = (k, v) => setForm(p => ({ ...p, [k]: v }));
+  // ISSUE-006: the trigger saved on the configuration being edited (null for a new one). "Moderator Joins"
+  // stays selectable only when it is the saved value, so an admin can switch away and back before saving.
+  const [savedTrigger, setSavedTrigger] = useState(null);
 
   const orgGroups = useMemo(
     () => groups.filter(g => !form.organization_id || g.organization_id === Number(form.organization_id))
@@ -238,7 +241,7 @@ export default function ErsConfigList() {
     } catch (e) { setError(e.message); } finally { setSaving(false); }
   }
 
-  function openCreate() { setForm(EMPTY); setModal({}); setError(''); }
+  function openCreate() { setForm(EMPTY); setSavedTrigger(null); setModal({}); setError(''); }
 
   async function openEdit(r) {
     try {
@@ -246,6 +249,7 @@ export default function ErsConfigList() {
         api.ers.get(r.id),
         api.ers.tierGroups(r.id),
       ]);
+      setSavedTrigger(full.recording_trigger ?? null);
       setForm({
         organization_id:              full.organization_id ?? '',
         name:                         full.name ?? '',
@@ -292,6 +296,7 @@ export default function ErsConfigList() {
         secondary_contact_ids:(tiers.secondary_contacts|| []).map(c => c.contact_id),
       });
     } catch {
+      setSavedTrigger(null);
       setForm({ ...EMPTY, organization_id: r.organization_id ?? '', name: r.name ?? '' });
     }
     setModal(r); setError('');
@@ -569,7 +574,7 @@ export default function ErsConfigList() {
                           <option value="CONFERENCE_CREATED">Conference Created</option>
                           <option value="FIRST_PARTICIPANT">First Participant Joins</option>
                           {/* ISSUE-006: no call starts recording on this trigger yet. Only a saved value stays selectable. */}
-                          <option value="MODERATOR_JOIN" disabled={form.recording_trigger !== 'MODERATOR_JOIN'}>
+                          <option value="MODERATOR_JOIN" disabled={savedTrigger !== 'MODERATOR_JOIN'}>
                             Moderator Joins — not available yet
                           </option>
                         </select>
@@ -600,19 +605,19 @@ export default function ErsConfigList() {
             {/* ── Advanced (ISSUE-007): stored, not enforced. Read-only; saved values are kept and sent back unchanged. ── */}
             <section aria-label="Advanced conference settings (not enforced yet)">
               <p className="text-xs font-bold text-text-secondary uppercase tracking-wider mb-3">Advanced · not enforced yet</p>
-              <p className="text-[11px] text-text-muted mb-3">
+              <p id="ers-advanced-note" className="text-[11px] text-text-muted mb-3">
                 Calls do not use these settings yet, so they cannot be changed. Saved values are kept as they are.
               </p>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="label">Max Participants (0 = unlimited)</label>
-                  <input className="input" type="number" min="0" disabled readOnly
-                         value={form.max_participants} />
+                  <label className="label" htmlFor="ers-max-participants">Max Participants (0 = unlimited)</label>
+                  <input id="ers-max-participants" className="input" type="number" min="0" disabled
+                         aria-describedby="ers-advanced-note" value={form.max_participants} />
                 </div>
                 <div>
-                  <label className="label">Bridge Timeout (s) — 0 = disabled</label>
-                  <input className="input" type="number" min="0" disabled readOnly
-                         value={form.bridge_timeout_sec} />
+                  <label className="label" htmlFor="ers-bridge-timeout">Bridge Timeout (s) — 0 = disabled</label>
+                  <input id="ers-bridge-timeout" className="input" type="number" min="0" disabled
+                         aria-describedby="ers-advanced-note" value={form.bridge_timeout_sec} />
                 </div>
                 <div className="col-span-2 flex flex-wrap gap-x-6 gap-y-2 pt-1">
                   {[
@@ -622,9 +627,9 @@ export default function ErsConfigList() {
                     ['allow_duplicate_responders', 'Allow same responder to join twice'],
                     ['moderator_required',         'Require moderator before audio opens'],
                   ].map(([key, label]) => (
-                    <label key={key} className="flex items-center gap-2 cursor-not-allowed opacity-70">
-                      <input type="checkbox" checked={form[key]} disabled readOnly />
-                      <span className="text-sm text-text-primary">{label}</span>
+                    <label key={key} className="flex items-center gap-2 cursor-not-allowed text-text-muted">
+                      <input type="checkbox" checked={form[key]} disabled aria-describedby="ers-advanced-note" />
+                      <span className="text-sm">{label}</span>
                     </label>
                   ))}
                 </div>

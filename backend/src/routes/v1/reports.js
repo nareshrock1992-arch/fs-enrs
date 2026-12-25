@@ -273,9 +273,11 @@ async function auditExport(req, report, filters, rows) {
   try {
     await query(
       `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, tenant_id)
-       VALUES ($1, 'report_exported', 'report', $2, $3, $4)`,
+       VALUES ($1, 'report_exported', 'report', $2, $3, (SELECT id FROM tenants WHERE id = $4::int))`,
+      // 0e: the tenant whose data was exported — the token tenant, or the tenant a Super Admin exported
+      // (the same scope the report query used). "All tenants" = platform record. Unknown id = NULL.
       [req.user?.id ?? null, report, JSON.stringify({ tenant_id: req.user?.tenantId ?? null, filters, rows }),
-       req.user?.role === 'SUPER_ADMIN' ? null : (req.user?.tenantId ?? null)]
+       effectiveTenantId(req)]
     );
     logger.info({ module: 'reporting', report, rows, tenantId: req.user?.tenantId ?? null }, 'Report exported');
   } catch (err) {

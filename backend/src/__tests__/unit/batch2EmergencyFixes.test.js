@@ -120,6 +120,22 @@ describe('0e audit view', () => {
       .toEqual({ tenant_id: 10, changed_fields: ['name'], caller: '0501234567' });
     expect(tenantSafeDetails({ p: 'C:\\fs\\x.lua' })).toEqual({ p: '[server path]' });
   });
+
+  it('tenantSafeDetails replaces paths and addresses INSIDE texts (deploy error messages)', () => {
+    expect(tenantSafeDetails({ message: "EACCES: open '/usr/share/freeswitch/scripts/ivr_executor.lua' failed" }))
+      .toEqual({ message: "EACCES: open '[server path]' failed" });
+    expect(tenantSafeDetails({ message: 'Audio file not found on disk: /var/lib/enrs/a.wav, check it' }).message)
+      .toBe('Audio file not found on disk: [server path], check it');
+    expect(tenantSafeDetails({ message: 'FreeSWITCH at 127.0.0.1:8021 did not answer' }).message).toBe('FreeSWITCH at [server] did not answer');
+    expect(tenantSafeDetails({ note: 'ratio 3/4, Service=English' }).note).toBe('ratio 3/4, Service=English');
+  });
+
+  it('tenant ADMIN: the user filter only matches users of its own tenant', async () => {
+    await request(app).get('/audit?user_id=1').set(as(A10));
+    const [sql, p] = listCall();
+    expect(p[4]).toBe(1);
+    expect(sql).toMatch(/\$5 IN \(SELECT id FROM users WHERE tenant_id = \$7\)/);
+  });
 });
 
 // ── 0e: writers ─────────────────────────────────────────────────────────────────────────────────────────
@@ -153,6 +169,33 @@ describe('0e audit writers', () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+});
+
+// ── 0e: records belong to the tenant that owns the affected object, also for a Super Admin's action ──────
+describe('0e owner tenant for Super Admin actions', () => {
+  it('conference control by a Super Admin is recorded for the room\'s tenant; a failed lookup = platform record', async () => {
+    vi.resetModules();
+    vi.doMock('../../services/conferenceOwnership.js', () => ({
+      findConferenceOwners: vi.fn(async (rooms) => new Map(rooms[0] === 'ers_73_p' ? [['ers_73_p', 472]] : [])),
+      canAccessConference: () => true,
+    }));
+    const { auditConferenceAction } = await import('../../middleware/conferenceAccess.js');
+    db.query.mockResolvedValue({ rows: [] });
+    const run = (room, user) => new Promise((resolve) => auditConferenceAction(
+      { method: 'POST', params: { room }, path: '/kick', user, headers: {} }, {}, resolve));
+    await run('ers_73_p', { id: 1, role: 'SUPER_ADMIN', tenantId: null });
+    await run('unknown_room', { id: 1, role: 'SUPER_ADMIN', tenantId: null });
+    await run('ers_73_p', { id: 3, role: 'ADMIN', tenantId: 472 });
+    const tenants = db.query.mock.calls.filter(([s]) => /conference_control/.test(s)).map(([, prm]) => prm[3]);
+    expect(tenants).toEqual([472, null, 472]);
+    vi.doUnmock('../../services/conferenceOwnership.js');
+  });
+
+  it('report export: the tenant whose data was exported, checked to exist', async () => {
+    const src = (await import('fs')).readFileSync(new URL('../../routes/v1/reports.js', import.meta.url), 'utf8');
+    expect(src).toMatch(/'report_exported', 'report', \$2, \$3, \(SELECT id FROM tenants WHERE id = \$4::int\)\)/);
+    expect(src).toMatch(/JSON\.stringify\(\{ tenant_id: req\.user\?\.tenantId \?\? null, filters, rows \}\),\s+effectiveTenantId\(req\)\]/);
   });
 });
 

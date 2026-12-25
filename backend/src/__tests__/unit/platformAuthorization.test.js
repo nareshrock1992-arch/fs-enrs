@@ -154,7 +154,7 @@ describe('SUPER_ADMIN is not blocked by ordinary role checks', () => {
 describe('audit log', () => {
   const audit = express();
   beforeEach(() => db.query.mockResolvedValue({ rows: [{ total: 0 }] }));
-  it('SUPER_ADMIN and tenant ADMIN only (0e: ADMIN is scoped to its own tenant, see auditTenantScope.test.js)', async () => {
+  it('SUPER_ADMIN and tenant ADMIN only (0e: ADMIN is scoped to its own tenant, see batch2EmergencyFixes.test.js)', async () => {
     audit.use('/audit', (await import('../../routes/v1/audit.js')).default);
     audit.use(errorHandler);
     for (const t of [SUP10, OP10, V10]) expect((await request(audit).get('/audit?audit_tenant_id=10').set(as(t))).status).toBe(403);

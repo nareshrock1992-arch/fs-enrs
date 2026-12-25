@@ -54,13 +54,16 @@ export default function AuditLog() {
 
   const f = (k, v) => setFilters((p) => ({ ...p, [k]: v }));
   const filtered = Object.values(filters).some(Boolean);
-  const tenantName = (id) => tenants.find((t) => String(t.id) === String(id))?.name;
+  // A tenant admin only ever sees its own tenant: say so instead of showing a bare tenant number.
+  const tenantName = platform
+    ? (id) => tenants.find((t) => String(t.id) === String(id))?.name
+    : Object.assign(() => 'Your organization', { withoutId: true });
 
   return (
     <div className="space-y-6">
       <PageHeader title="Audit Log" description={platform
         ? "Who changed, controlled or exported what, across all tenants. Times are shown in your browser's time zone."
-        : "Who changed, controlled or exported what in your organization. Records from before this view existed are kept for platform administrators. Times are shown in your browser's time zone."} icon={ScrollText} />
+        : "Who changed, controlled or exported what in your organization. Older records, from before this page opened to organization admins, are visible to platform administrators only. Times are shown in your browser's time zone."} icon={ScrollText} />
 
       <div className="filter-bar" role="search" aria-label="Filter audit records">
         <div className="flex flex-col gap-1">

@@ -27,7 +27,11 @@ const KEY_LABELS = { tenant_id: 'Tenant', role: 'Role', method: 'Method', comman
 
 function valueText(k, v, tenantName) {
   if (v === null || v === undefined || v === '') return '—';
-  if (k === 'tenant_id') return tenantName?.(v) ? `${tenantName(v)} (${v})` : String(v);
+  if (k === 'tenant_id') {
+    const name = tenantName?.(v);
+    if (!name) return String(v);
+    return tenantName.withoutId ? name : `${name} (${v})`;
+  }
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }

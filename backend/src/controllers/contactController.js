@@ -19,8 +19,9 @@ import {
 // scope_tenant_id is the caller's scope (null = SUPER_ADMIN under "All Tenants").
 // Only ids, counts and field names are recorded: never names, numbers, e-mail
 // addresses, file contents or tokens.
-// 0e: the tenant_id column comes from details.tenant_id, which every caller takes from the database
-// (the organization or the contact rows), never from the request.
+// 0e: the tenant_id column comes from details.tenant_id: the organization or contact rows from the database,
+// or the import's target tenant (a tenant user's token tenant; a Super Admin's tenant checked by
+// validateTargetTenant). Never a value a tenant user can choose.
 const auditTenant = (v) => (v != null && Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : null);
 async function auditContacts(req, action, entityId, details) {
   try {
@@ -555,7 +556,8 @@ export const bulkDeleteContacts = asyncHandler(async (req, res) => {
     if (!byTenant.has(r.tenant_id)) byTenant.set(r.tenant_id, []);
     byTenant.get(r.tenant_id).push(r.id);
   }
-  if (byTenant.size === 0) byTenant.set(tenantId, []);
+  // Nothing deleted: one record for the caller's scope (a Super Admin's = platform record, Super Admin only).
+  if (byTenant.size === 0) byTenant.set(req.user?.role === 'SUPER_ADMIN' ? null : tenantId, []);
   for (const [tid, deletedIds] of byTenant) {
     await auditContacts(req, 'contacts_bulk_deleted', null, {
       tenant_id: tid, requested: unique.length, deleted: deletedIds.length,
