@@ -370,3 +370,113 @@ export async function writeGatewayFile(filePath, xml, opts = {}) {
   }
   return { filePath, existed: Boolean(existing), changed: !(existing && seen.text != null && sameGatewayContent(seen.text, xml)) };
 }
+
+// ── D-2: the removal of a deleted gateway's file (FS-ENGINEERING/feature-briefs/0G1_D2_GATEWAY_CLEANUP_PLAN.md) ──
+// Only external/<name>.xml and its own backups .<name>.xml.<ms>.<12 hex>.removed are read, moved or
+// deleted; never a folder, never a link (AC13). FreeSWITCH loads external/*.xml without dotfiles, so a
+// backup is never loaded.
+
+/**
+ * Today's existingFileOwner for one path, with the lstat done here: { state, text, lstat }.
+ * state 'none' (nothing there) | 'ours' (regular file, ≤ 1 MB, FS-ENRS marker; text holds it) |
+ * 'not_ours' (no marker, a link, special or too large) | 'unreadable'. Never follows a link.
+ */
+export async function inspectGatewayFile(filePath) {
+  let lst;
+  try { lst = await fs.lstat(filePath); } catch (err) { return { state: err.code === 'ENOENT' ? 'none' : 'unreadable' }; }
+  const seen = {};
+  const owner = await existingFileOwner(filePath, lst, seen);
+  return { state: owner === 'gone' ? 'none' : owner, text: seen.text ?? null, lstat: lst };
+}
+
+const ownUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
+const sameEntry = (a, b) => Boolean(a && b && a.ino === b.ino && a.dev === b.dev && a.size === b.size && a.mtimeMs === b.mtimeMs);
+
+/** Backup names of this gateway: .<name>.xml.<ms>.<12 hex>.removed (the name matched exactly). */
+export function gatewayBackupPattern(name) {
+  return new RegExp(`^\\.${name}\\.xml\\.(\\d+)\\.[0-9a-f]{12}\\.removed$`);   // name: [A-Za-z0-9_-] only
+}
+
+/**
+ * This gateway's own backups in the folder of filePath, newest first: only regular files of this
+ * process's user carrying the FS-ENRS marker count ({ path, ms, text }); anything else of that name
+ * pattern is reported in `others` ({ path, ms }) and never touched.
+ */
+export async function findGatewayBackups(filePath, name) {
+  const dir = path.posix.dirname(filePath);
+  const re = gatewayBackupPattern(name);
+  let names;
+  try { names = await fs.readdir(dir); } catch { return { backups: [], others: [], unreadable: true }; }
+  const backups = [];
+  const others = [];
+  const uid = ownUid();
+  for (const n of names) {
+    const m = re.exec(n);
+    if (!m) continue;
+    const p = path.posix.join(dir, n);
+    const info = await inspectGatewayFile(p);
+    if (info.state === 'none') continue;
+    if (info.state !== 'ours' || (uid != null && info.lstat.uid !== uid)) { others.push({ path: p, ms: Number(m[1]) }); continue; }
+    backups.push({ path: p, ms: Number(m[1]), text: info.text, lstat: info.lstat });
+  }
+  backups.sort((a, b) => b.ms - a.ms);
+  return { backups, others, unreadable: false };
+}
+
+/**
+ * Moves the checked gateway file aside to its backup name (same folder, same mode — no new folder,
+ * F8). `checked` is the lstat taken when its content was checked: if the entry at the path is not
+ * that one any more, nothing is moved ('changed'). atMs: the time in the backup name (the D-2 removal
+ * passes the database clock). Returns { moved: true, backup, lstat } or
+ * { moved: false, reason: 'changed' | 'error', code }.
+ */
+export async function moveGatewayFileAside(filePath, checked, atMs = Date.now()) {
+  let now;
+  try { now = await fs.lstat(filePath); } catch (err) { return { moved: false, reason: 'changed', code: err.code }; }
+  if (!now.isFile() || !sameEntry(now, checked)) return { moved: false, reason: 'changed' };
+  const backup = path.posix.join(path.posix.dirname(filePath),
+    `.${path.posix.basename(filePath)}.${Math.trunc(atMs)}.${crypto.randomBytes(6).toString('hex')}.removed`);
+  try {
+    await fs.rename(filePath, backup);                   // the entry itself; never follows a link
+  } catch (err) {
+    return { moved: false, reason: 'error', code: err.code };
+  }
+  let lst = null;
+  try { lst = await fs.lstat(backup); } catch { /* checked by the caller */ }
+  return { moved: true, backup, lstat: lst };
+}
+
+/**
+ * Puts a backup back at the gateway's path, never over another file: a hard link that fails when
+ * anything is at the path, then the backup name is removed. Where hard links are not allowed, a
+ * rename after an lstat that found nothing. Returns true when the file is back.
+ */
+export async function restoreGatewayFile(backup, filePath) {
+  try {
+    await fs.link(backup, filePath);
+  } catch (err) {
+    if (err.code === 'EEXIST') return false;
+    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK'].includes(err.code)) return false;
+    try { await fs.lstat(filePath); return false; } catch (e) { if (e.code !== 'ENOENT') return false; }
+    try { await fs.rename(backup, filePath); return true; } catch { return false; }
+  }
+  await fs.unlink(backup).catch(() => {});              // the file is back; the second name only goes
+  return true;
+}
+
+/** Deletes one backup (it holds the SIP password; owner decision 2). Returns the error code or null. */
+export async function deleteGatewayBackup(backup) {
+  try {
+    const lst = await fs.lstat(backup);
+    if (!lst.isFile()) return 'NOT_FILE';
+    await fs.unlink(backup);                             // the entry only; never follows a link
+    return null;
+  } catch (err) {
+    return err.code === 'ENOENT' ? null : (err.code || 'ERROR');
+  }
+}
+
+/** Is anything (file, link, anything) at this path? true | false | null (cannot tell). */
+export async function pathOccupied(filePath) {
+  try { await fs.lstat(filePath); return true; } catch (err) { return err.code === 'ENOENT' ? false : null; }
+}

@@ -10,9 +10,12 @@ router.use(requireAuth);
 // gateway from it). Changing, deploying or deleting a gateway changes live FreeSWITCH
 // configuration and is limited to ADMIN and SUPER_ADMIN (0-G1, owner direction D9).
 router.get('/',              ctrl.listGateways);
+// D-2: deleted gateways still on FreeSWITCH (before any '/:id' route), and the retry by row id.
+router.get('/held',          superAdminOrAdmin, ctrl.listHeldGateways);
 router.post('/',             superAdminOrAdmin, ctrl.createGateway);
 router.put('/:id',           superAdminOrAdmin, ctrl.updateGateway);
 router.delete('/:id',        superAdminOrAdmin, ctrl.deleteGateway);
 router.post('/:id/deploy',   superAdminOrAdmin, ctrl.deployGatewayRoute);
+router.post('/:id/remove-from-server', superAdminOrAdmin, ctrl.removeFromServerRoute);
 
 export default router;

@@ -337,6 +337,9 @@ export const api = {
     update: (id, d)  => request('PUT',    `/gateways/${id}`, d),
     remove: (id)     => request('DELETE', `/gateways/${id}`),
     deploy: (id)     => request('POST',   `/gateways/${id}/deploy`),
+    // D-2: deleted gateways still on FreeSWITCH, and the retry of one removal (by row id).
+    held:             ()   => request('GET',  '/gateways/held'),
+    removeFromServer: (id) => request('POST', `/gateways/${id}/remove-from-server`),
   },
 
   // IVR flows

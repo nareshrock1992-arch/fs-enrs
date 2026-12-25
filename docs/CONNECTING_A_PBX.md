@@ -38,16 +38,36 @@ FreeSWITCH XML editing:
      removed from FreeSWITCH. Cannot be changed after creation (it's the
      file name on disk too).
 
-     **Limitation until automatic gateway clean-up is available:** deleting
-     a gateway does not yet remove it from FreeSWITCH. If you delete a
-     gateway that was deployed and add a new one with the same name, the
-     new gateway is saved but its deploy is refused
-     (`PREVIOUS_GATEWAY_STILL_ON_SERVER`) — FS-ENRS will not overwrite the
-     old gateway's file on the server. Until then: to change a trunk,
-     **edit** the gateway instead of deleting and re-adding it, or give the
-     new gateway a different name. Removing the old file by hand on the
-     server does **not** unblock the deploy (only the clean-up records the
-     removal). A gateway re-created and deployed before this version keeps
+     **Deleting a deployed gateway removes it from FreeSWITCH** (D-2). The
+     delete is saved first; then FS-ENRS checks that the file on the server
+     is still the one it wrote, moves it aside, has FreeSWITCH read its
+     configuration (`reloadxml`), removes that one gateway (`killgw`, never
+     a profile restart), confirms FreeSWITCH no longer runs it and the file
+     is gone, and only then frees the name. New calls that name this gateway
+     (`sofia/gateway/<name>/...`) then fail with `INVALID_GATEWAY`. The
+     answer says "Removed from FreeSWITCH", or why it was not removed:
+     - **waiting** — try again later: FreeSWITCH is busy with another
+       gateway change or did not answer, the server is not set up yet, or an
+       ENS / ERS configuration or a running ENS campaign of your tenant still
+       dials the gateway by name (the answer names it: choose another gateway
+       there first);
+     - **kept** — FS-ENRS will not touch it: an active gateway of the same
+       name runs from that file, the file was changed outside FS-ENRS or
+       cannot be checked, FreeSWITCH runs the name in another SIP profile, or
+       another SIP profile file defines it. Ask the server operator.
+     A dialplan or IVR flow that names the gateway in a dial string only
+     gives a warning. Any failure after the file was moved puts it back and
+     FreeSWITCH runs the gateway as before; if even that fails, the answer
+     says it could not be put back (ask the server operator). A deleted
+     gateway that is still on FreeSWITCH (also one deleted before this
+     version) is listed under **Deleted — still on FreeSWITCH** with
+     **Remove from FreeSWITCH** (API: `GET /api/v1/gateways/held`,
+     `POST /api/v1/gateways/<id>/remove-from-server`). A re-created gateway
+     with the same name can be deployed once the old one is removed; until
+     then its deploy is refused (`PREVIOUS_GATEWAY_STILL_ON_SERVER`).
+     Removing the old file by hand on the server does **not** unblock it —
+     use **Remove from FreeSWITCH** (it then finds nothing left and frees the
+     name). A gateway re-created and deployed before migration 055 keeps
      working: it already owns its file.
 
      A gateway cannot be deleted while it is being deployed
@@ -159,7 +179,8 @@ FreeSWITCH XML editing:
    - another gateway in FS-ENRS (also in another tenant) has the same name —
      since migration 055 this is refused already when the gateway is added;
    - a deleted gateway with the same name is still set up on FreeSWITCH
-     (`PREVIOUS_GATEWAY_STILL_ON_SERVER`, see the limitation above);
+     (`PREVIOUS_GATEWAY_STILL_ON_SERVER`: remove the deleted one from
+     FreeSWITCH first, see above);
    - an ENS campaign (queued, running or paused) still has calls to place
      through the gateway — deploy after it finishes (ERS calls are not
      checked: avoid deploying a trunk edit during an emergency);

@@ -1,13 +1,15 @@
 import { notify } from '../../components/ui/Toast.jsx';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Pencil, Trash2, UploadCloud, CheckCircle, XCircle, Star, Network } from 'lucide-react';
 import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import Modal from '../../components/ui/Modal.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
-import { confirmAction } from '../../components/ui/ConfirmDialog.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import { gatewayPayload } from './gatewayForm.js';
+import { canManageGateways, deleteConfirmMessage, wasDeployed, removalNotice, deployNote, isSlowAnswer, SLOW_ANSWER } from './gatewayCleanup.js';
+import HeldGateways from './HeldGateways.jsx';
 
 const EMPTY = {
   name: '', type: 'generic_sip', host: '', port: 5060,
@@ -20,7 +22,13 @@ const TYPE_LABELS = { avaya: 'Avaya Aura', cisco: 'Cisco UC', generic_sip: 'Gene
 
 export default function TelephonyGateways() {
   const activeTenantId = useAuthStore(s => s.activeTenantId);
+  const canManage = canManageGateways(useAuthStore(s => s.user?.role));
   const [rows,  setRows]  = useState([]);
+  const [held,  setHeld]  = useState([]);          // D-2: deleted, still on FreeSWITCH
+  const [confirmDel, setConfirmDel] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [removing, setRemoving] = useState(null);
+  const busy = useRef(false);                    // one delete / removal request at a time (no double submit)
   const [modal, setModal] = useState(null);
   const [form,  setForm]  = useState(EMPTY);
   const [saving, setSaving] = useState(false);
@@ -32,7 +40,24 @@ export default function TelephonyGateways() {
       const r = await api.gateways.list();
       setRows(r.gateways || []);
     } catch (e) { notify(e.message); }
+    loadHeld();
   }
+  async function loadHeld() {
+    if (!canManage) { setHeld([]); return; }
+    try {
+      const r = await api.gateways.held();
+      setHeld(r.gateways || []);
+    } catch (e) { notify(`Deleted gateways still on FreeSWITCH could not be loaded: ${e.message}`); }
+  }
+  const showNotice = (result, mode, gw) => {
+    const n = removalNotice(result, mode, gw);
+    notify(n.message, n.type, n.detail);
+  };
+  // No answer in time (proxy timeout) or the network dropped: the server may still finish the removal.
+  const showFailure = (e) => (isSlowAnswer(e) ? notify(SLOW_ANSWER, 'warning') : notify(e.message));
+  // Stable, so the open dialog does not re-run its focus effect on every render (review F-L5).
+  const cancelDelete = useCallback(() => { if (!busy.current) setConfirmDel(null); }, []);
+  const working = deleting || removing != null;
   useEffect(() => { setModal(null); load(); }, [activeTenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const f = (k, v) => setForm(p => ({ ...p, [k]: v }));
@@ -59,9 +84,27 @@ export default function TelephonyGateways() {
     setModal(r); setError('');
   }
 
-  async function del(r) {
-    if (!(await confirmAction({ title: 'Delete gateway', message: `Delete gateway "${r.name}"? Calls using it will fall back to internal dialing.`, confirmLabel: 'Delete' }))) return;
-    try { await api.gateways.remove(r.id); load(); } catch (e) { notify(e.message); }
+  // D-2: deleting a deployed gateway also removes it from FreeSWITCH in the same request (up to ~45 s),
+  // so the dialog stays open with a busy button until the answer is in.
+  async function confirmDelete() {
+    const r = confirmDel;
+    if (!r || busy.current) return;
+    busy.current = true; setDeleting(true);
+    try {
+      const result = await api.gateways.remove(r.id);
+      showNotice(result, 'delete');
+    } catch (e) { showFailure(e); }
+    finally { busy.current = false; setDeleting(false); setConfirmDel(null); load(); }
+  }
+
+  async function removeFromServer(g) {
+    if (busy.current) return;
+    busy.current = true; setRemoving(g.id);
+    try {
+      const result = await api.gateways.removeFromServer(g.id);
+      showNotice(result, 'retry', g);
+    } catch (e) { showFailure(e); }
+    finally { busy.current = false; setRemoving(null); load(); }
   }
 
   // D-1: the plain message first; a FreeSWITCH that could not load the file is not "deployed".
@@ -112,6 +155,7 @@ export default function TelephonyGateways() {
                   : r.last_deployment_status === 'failed'
                   ? <span className="flex items-center gap-1 text-red-400 text-xs"><XCircle size={12} /> Failed</span>
                   : <span className="text-text-muted text-xs">Not deployed</span>}
+                {deployNote(r) && <p className="mt-0.5 max-w-xs whitespace-normal break-words text-[11px] leading-snug text-text-muted">{deployNote(r)}</p>}
               </Td>
               <Td>
                 <div className="flex gap-1 justify-end">
@@ -119,13 +163,26 @@ export default function TelephonyGateways() {
                     <UploadCloud size={13} />
                   </button>
                   <button type="button" onClick={() => openEdit(r)} className="btn-ghost p-1.5" aria-label={`Edit ${r.name}`} title="Edit"><Pencil size={13} aria-hidden="true" /></button>
-                  <button type="button" onClick={() => del(r)} className="btn-ghost p-1.5 text-red-500" aria-label={`Delete ${r.name}`} title="Delete"><Trash2 size={13} aria-hidden="true" /></button>
+                  <button type="button" onClick={() => setConfirmDel(r)} disabled={working} className="btn-ghost p-1.5 text-red-500" aria-label={`Delete ${r.name}`} title={working ? 'Wait until the current FreeSWITCH change has finished.' : 'Delete'}><Trash2 size={13} aria-hidden="true" /></button>
                 </div>
               </Td>
             </Tr>
           ))}
         </tbody>
       </Table>
+
+      <HeldGateways held={held} removing={removing} busy={working} onRemove={removeFromServer} />
+
+      <ConfirmDialog
+        open={!!confirmDel}
+        title="Delete gateway"
+        message={confirmDel ? deleteConfirmMessage(confirmDel) : ''}
+        confirmLabel="Delete"
+        loading={deleting}
+        loadingLabel={wasDeployed(confirmDel) ? 'Removing from FreeSWITCH…' : 'Deleting…'}
+        onConfirm={confirmDelete}
+        onCancel={cancelDelete}
+      />
 
       {modal && (
         <Modal title={modal.id ? 'Edit Gateway' : 'Add Gateway'} onClose={() => setModal(null)}>

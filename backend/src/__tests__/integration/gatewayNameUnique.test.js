@@ -126,14 +126,16 @@ describe('GN-2: deleted gateways (T8–T10)', () => {
   it('A deletes a deployed gateway: A may add the name again, B may not until D-2 releases it', async () => {
     const first = await create(tok.adminA, N('t8'));
     await markDeployed(first.body.id);
-    expect((await remove(tok.adminA, first.body.id)).status).toBe(204);
+    const del = await remove(tok.adminA, first.body.id);
+    expect(del.status).toBe(200);                                            // D-2: 200 with the removal result
+    expect(del.body).toMatchObject({ deleted: true, runtime: 'waiting' });   // no server recorded here: nothing removed
 
     expect((await create(tok.adminB, N('t8'))).body).toEqual(TAKEN);        // file may still run on FreeSWITCH
     const again = await create(tok.adminA, N('t8'));                         // same tenant re-creates (T8)
     expect(again.status).toBe(201);
     expect((await create(tok.adminB, N('t8'))).body).toEqual(TAKEN);        // now also held by the active row
 
-    expect((await remove(tok.adminA, again.body.id)).status).toBe(204);     // never deployed
+    expect((await remove(tok.adminA, again.body.id)).body).toMatchObject({ deleted: true, runtime: null });   // never deployed: no FreeSWITCH call
     expect((await create(tok.adminB, N('t8'))).body).toEqual(TAKEN);        // the first row still holds it
     await release(first.body.id);                                            // D-2: file gone (T9)
     expect((await create(tok.adminB, N('t8'))).status).toBe(201);
@@ -141,7 +143,7 @@ describe('GN-2: deleted gateways (T8–T10)', () => {
 
   it('a deleted gateway that was never deployed frees its name at once (T10)', async () => {
     const g = await create(tok.adminA, N('t10'));
-    expect((await remove(tok.adminA, g.body.id)).status).toBe(204);
+    expect((await remove(tok.adminA, g.body.id)).status).toBe(200);
     expect((await create(tok.adminB, N('t10'))).status).toBe(201);
   });
 });
@@ -274,7 +276,7 @@ describe('GN-7: delete while a deploy runs (review fix M2)', () => {
       await deployer.query(`SELECT pg_advisory_unlock_all()`).catch(() => {});
       deployer.release();
     }
-    expect((await remove(tok.adminA, g.body.id)).status).toBe(204);
+    expect((await remove(tok.adminA, g.body.id)).status).toBe(200);
   });
 
   it('another tenant\'s gateway id stays 404 (tenant scope unchanged)', async () => {

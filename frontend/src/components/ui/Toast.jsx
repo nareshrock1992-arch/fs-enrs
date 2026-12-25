@@ -1,4 +1,4 @@
-import { X, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { X, AlertCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { create } from 'zustand';
 
 // Non-blocking notices. A browser alert box stops the page until dismissed: wrong on a live
@@ -10,11 +10,13 @@ const useToasts = create((set) => ({
 }));
 
 let nextId = 1;
-export function notify(message, type = 'error') {
+// type: 'error' | 'warning' | 'success'. Only success notices close by themselves. detail: optional
+// secondary text (e.g. warnings), shown smaller under the message; line breaks are kept.
+export function notify(message, type = 'error', detail = '') {
   const text = String(message);
   if (useToasts.getState().toasts.some((t) => t.message === text)) return;   // already on screen
   const id = nextId++;
-  useToasts.getState().add({ id, message: text, type });
+  useToasts.getState().add({ id, message: text, type, detail: detail ? String(detail) : '' });
   if (type === 'success') setTimeout(() => useToasts.getState().remove(id), 5000);   // errors stay until read
 }
 
@@ -29,8 +31,13 @@ export function Toaster() {
              className="card flex items-start gap-2 border border-surface-border text-sm">
           {t.type === 'error'
             ? <AlertCircle size={16} className="mt-0.5 shrink-0 text-red-500" />
+            : t.type === 'warning'
+            ? <AlertTriangle size={16} className="mt-0.5 shrink-0 text-warning" />
             : <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-green-500" />}
-          <p className="flex-1 break-words text-text-primary">{t.message}</p>
+          <div className="min-w-0 flex-1">
+            <p className="break-words text-text-primary">{t.message}</p>
+            {t.detail && <p className="mt-1 whitespace-pre-line break-words text-xs text-text-muted">{t.detail}</p>}
+          </div>
           <button type="button" className="btn-ghost p-1" aria-label="Dismiss" onClick={() => remove(t.id)}><X size={14} /></button>
         </div>
       ))}
