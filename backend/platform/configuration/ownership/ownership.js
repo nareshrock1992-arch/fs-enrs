@@ -4,7 +4,8 @@
  * Classes:
  *   customer     — the customer's own configuration (DEFAULT whenever anything is unclear)
  *   sample       — stock FreeSWITCH sample/demo configuration (full signature match only)
- *   enrs         — FS-ENRS-managed: carries a valid FS-ENRS ownership marker
+ *   enrs         — FS-ENRS-managed: carries a valid FS-ENRS ownership marker (0c: the IVR files enrs_ivr.xml and
+ *                  ivr_executor.lua carry kind=ivr-dialplan / ivr-executor and stay view-only outside IVR Deploy)
  *   enrs-legacy  — written by FS-ENRS before markers existed (enrs_ivr.xml, recognised gateway files);
  *                  stays operational through its own pipeline but is NOT writable through any other path
  *   fscc         — FS-CC-managed (autoload_configs/callcenter.conf.xml; future FS-CC-marked files)
@@ -26,19 +27,56 @@ export const OWNER = Object.freeze({
 const MARKER_OWNERS = { 'fs-enrs': OWNER.ENRS, 'fs-cc': OWNER.FSCC };
 // The marker must be the first XML comment, before any element (an XML declaration may precede it).
 const MARKER_RE = /^\s*(?:<\?xml[^>]*\?>\s*)?<!--\s*MANAGED BY (FS-ENRS|FS-CC)\.([\s\S]*?)-->/;
+// 0c: the same marker as two Lua comment lines at the very top of a Lua file (ivr_executor.lua).
+const LUA_MARKER_RE = /^\s*-- MANAGED BY (FS-ENRS|FS-CC)\.([^\n]*\r?\n--[^\n]*)/;
+
+// 0c: marked files that only their own FS-ENRS pipeline writes (IVR Deploy). Recognised as FS-ENRS-owned, but
+// view-only for every other write path (Config Center, diagnostics): the database graph is their source.
+export const PIPELINE_ONLY_KINDS = Object.freeze({ 'ivr-dialplan': 'IVR Deploy', 'ivr-executor': 'IVR Deploy' });
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
 
-/** Content without the leading ownership marker comment, normalised for hashing. */
+/** Content without the leading ownership marker comment (XML or Lua form), normalised for hashing. */
 export function bodyOf(content) {
-  return String(content ?? '').replace(MARKER_RE, '').replace(/\r\n/g, '\n').trim();
+  return String(content ?? '').replace(MARKER_RE, '').replace(LUA_MARKER_RE, '').replace(/\r\n/g, '\n').trim();
 }
 
-/** Ownership marker text for a managed file (written by later phases; used by tests now). */
-export function formatMarker({ owner = 'fs-enrs', kind, version, generated, body }) {
+/**
+ * Ownership marker text for a managed file. syntax 'xml' (default): one XML comment; 'lua': two Lua comment
+ * lines. Both carry the same fields; sha256 is taken over bodyOf(body).
+ */
+export function formatMarker({ owner = 'fs-enrs', kind, version, generated, body, syntax = 'xml' }) {
   const who = owner === 'fs-cc' ? 'FS-CC' : 'FS-ENRS';
-  return `<!-- MANAGED BY ${who}. Do not edit: changes are overwritten.\n` +
-    `     owner=${owner} kind=${kind} version=${version} generated=${generated} sha256=${sha256(bodyOf(body))} -->`;
+  const fields = `owner=${owner} kind=${kind} version=${version} generated=${generated} sha256=${sha256(bodyOf(body))}`;
+  if (syntax === 'lua') return `-- MANAGED BY ${who}. Do not edit: changes are overwritten.\n--   ${fields}`;
+  return `<!-- MANAGED BY ${who}. Do not edit: changes are overwritten.\n     ${fields} -->`;
+}
+
+/**
+ * 0c: `content` with its ownership marker added, so that bodyOf(result) === bodyOf(content) and the marker's
+ * checksum is valid. XML: the marker goes right after a leading XML declaration (which must stay first);
+ * Lua: the marker is the first two lines. Everything else stays byte for byte as it was.
+ */
+export function withMarker(content, { owner = 'fs-enrs', kind, version = '1', generated, syntax = 'xml' }) {
+  const text = String(content);
+  if (syntax === 'lua') {
+    return `${formatMarker({ owner, kind, version, generated, body: text, syntax })}\n${text}`;
+  }
+  const decl = /^<\?xml[^>]*\?>\n/.exec(text);
+  const head = decl ? decl[0] : '';
+  const rest = text.slice(head.length);
+  return `${head}${formatMarker({ owner, kind, version, generated, body: rest })}\n${rest}`;
+}
+
+/** 0c: the content without its marker, byte for byte (the inverse of withMarker; not normalised). */
+export function withoutMarker(content) {
+  const text = String(content ?? '');
+  const lua = LUA_MARKER_RE.exec(text);
+  if (lua) return text.slice(lua[0].length).replace(/^\r?\n/, '');
+  const m = MARKER_RE.exec(text);
+  if (!m) return text;
+  const decl = /^\s*(<\?xml[^>]*\?>\s*)?/.exec(text)[0];
+  return decl + text.slice(m[0].length).replace(/^\r?\n/, '');
 }
 
 /**
@@ -47,7 +85,7 @@ export function formatMarker({ owner = 'fs-enrs', kind, version, generated, body
  *             checksumValid: boolean } | null}
  */
 export function parseMarker(content) {
-  const m = MARKER_RE.exec(String(content ?? ''));
+  const m = MARKER_RE.exec(String(content ?? '')) || LUA_MARKER_RE.exec(String(content ?? ''));
   if (!m) return null;
   const fields = {};
   for (const [, k, v] of m[2].matchAll(/([a-z][a-z0-9]*)=(\S+)/g)) fields[k] = v;
@@ -97,6 +135,10 @@ export function classifyFile(filePath, content, ctx = {}) {
     const owner = MARKER_OWNERS[marker.owner] || OWNER.CUSTOMER;
     if (!marker.checksumValid) {
       return { owner, reason: 'marker present but the file was changed by hand (drift)', writable: false, drift: true, marker };
+    }
+    if (owner === OWNER.ENRS && Object.hasOwn(PIPELINE_ONLY_KINDS, marker.kind)) {
+      return { owner, reason: `ownership marker (owner=fs-enrs, kind=${marker.kind}): changed only through ${PIPELINE_ONLY_KINDS[marker.kind]}`,
+        writable: false, pipeline: PIPELINE_ONLY_KINDS[marker.kind], marker };
     }
     return {
       owner,

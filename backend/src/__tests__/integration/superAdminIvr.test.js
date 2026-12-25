@@ -36,7 +36,8 @@ vi.mock('../../services/eslService.js', async (importOriginal) => {
   return {
     ...mod,
     connect: vi.fn(),
-    eslCommand: vi.fn(async (cmd) => (cmd === 'reloadxml' ? '+OK [Success]' : '')),
+    // 0c: the deploy first asks FreeSWITCH whether it has FS_INTERNAL_KEY ("lua ~…" → yes)
+    eslCommand: vi.fn(async (cmd) => (cmd === 'reloadxml' ? '+OK [Success]' : cmd.startsWith('lua ~') ? 'yes' : '')),
     verifyExtensionLoaded: vi.fn(async (name) => ({ loaded: true, raw: `<extension name="${name}"/>`, attempts: 1 })),
     getConferenceMemberCount: vi.fn(async () => 0),
   };

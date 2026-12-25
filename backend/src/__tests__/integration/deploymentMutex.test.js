@@ -9,7 +9,7 @@
  * Test 9 (full suite) must be run separately on the dev server.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync } from 'fs';
 import { promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -49,6 +49,7 @@ vi.mock('../../services/eslService.js', async (importOriginal) => {
         }
         return eslState.reloadxmlResult;
       }
+      if (cmd.startsWith('lua ~')) return 'yes';   // 0c: FreeSWITCH has FS_INTERNAL_KEY
       return '';
     }),
     verifyExtensionLoaded: vi.fn(async (extensionName) => ({
@@ -173,36 +174,47 @@ describe('Test 1 — normal atomic deployment', () => {
 });
 
 // ── TEST 2 — writeFile failure ────────────────────────────────────────────────
+// 0c: files are written through the managed writer (private temp file via its handle). The second temp
+// write (enrs_ivr.xml) fails; the executor written just before is put back.
+
+async function fileHandleProto() {
+  await fsp.mkdir(dialplanDir, { recursive: true });
+  const probe = await fsp.open(path.join(scratch, 'probe'), 'w');
+  const FH = Object.getPrototypeOf(probe);
+  await probe.close();
+  await fsp.unlink(path.join(scratch, 'probe'));
+  return FH;
+}
+const luaFile = () => path.posix.join(process.env.FS_SCRIPT_DIR, 'ivr_executor.lua');
 
 describe('Test 2 — writeFile failure', () => {
-  it('target XML unchanged, lock released, subsequent deployment succeeds', async () => {
-    // Write a known sentinel XML first so we can verify it is unchanged
-    await fsp.mkdir(dialplanDir, { recursive: true });
-    const sentinelContent = '<!-- sentinel -->';
-    await fsp.writeFile(xmlPath, sentinelContent, 'utf8');
+  it('target XML unchanged, executor put back, lock released, subsequent deployment succeeds', async () => {
+    // A deploy first, so both files are FS-ENRS files we can compare with
+    expect((await deployFlow(flowUuid, { deployedBy: null, tenantId })).status).toBe('success');
+    const sentinelXml = readFileSync(xmlPath, 'utf8');
+    const sentinelLua = readFileSync(luaFile(), 'utf8');
 
-    // Spy on fs.writeFile for the tmp path only and make it throw once
-    const orig = fsp.writeFile.bind(fsp);
-    let firstCall = true;
-    vi.spyOn(fsp, 'writeFile').mockImplementation(async (p, ...args) => {
-      if (firstCall && String(p).endsWith('.tmp')) {
-        firstCall = false;
-        throw new Error('Simulated ENOSPC on writeFile');
-      }
-      return orig(p, ...args);
+    const FH = await fileHandleProto();
+    const orig = FH.writeFile;
+    let calls = 0;
+    vi.spyOn(FH, 'writeFile').mockImplementation(async function (...args) {
+      calls++;
+      if (calls === 2) throw Object.assign(new Error('Simulated ENOSPC on writeFile'), { code: 'ENOSPC' });
+      return orig.apply(this, args);
     });
 
     try {
       const report = await deployFlow(flowUuid, { deployedBy: null, tenantId });
       expect(report.status).toBe('failed');
+      expect(report.outcome).toBe('failed_restored');
       expect(report.errors.join(' ')).toContain('ENOSPC');
     } finally {
       vi.restoreAllMocks();
     }
 
-    // Target XML must be unchanged
-    const current = readFileSync(xmlPath, 'utf8');
-    expect(current).toBe(sentinelContent);
+    // Target XML unchanged; the executor written before the failure is back byte for byte
+    expect(readFileSync(xmlPath, 'utf8')).toBe(sentinelXml);
+    expect(readFileSync(luaFile(), 'utf8')).toBe(sentinelLua);
 
     // Lock must have released — a subsequent deployment must succeed
     resetEslState();
@@ -214,10 +226,10 @@ describe('Test 2 — writeFile failure', () => {
 // ── TEST 3 — rename failure ───────────────────────────────────────────────────
 
 describe('Test 3 — rename failure', () => {
-  it('target XML unchanged, lock released, subsequent deployment succeeds', async () => {
-    await fsp.mkdir(dialplanDir, { recursive: true });
-    const sentinelContent = '<!-- sentinel-rename -->';
-    await fsp.writeFile(xmlPath, sentinelContent, 'utf8');
+  it('target files unchanged, lock released, subsequent deployment succeeds', async () => {
+    expect((await deployFlow(flowUuid, { deployedBy: null, tenantId })).status).toBe('success');
+    const sentinelXml = readFileSync(xmlPath, 'utf8');
+    const sentinelLua = readFileSync(luaFile(), 'utf8');
 
     const orig = fsp.rename.bind(fsp);
     let firstCall = true;
@@ -237,9 +249,10 @@ describe('Test 3 — rename failure', () => {
       vi.restoreAllMocks();
     }
 
-    // Target XML must be unchanged
-    const current = readFileSync(xmlPath, 'utf8');
-    expect(current).toBe(sentinelContent);
+    // Target files must be unchanged, no temp file left
+    expect(readFileSync(xmlPath, 'utf8')).toBe(sentinelXml);
+    expect(readFileSync(luaFile(), 'utf8')).toBe(sentinelLua);
+    expect(readdirSync(process.env.FS_SCRIPT_DIR).filter(n => n.endsWith('.tmp'))).toEqual([]);
 
     // Lock must have released
     resetEslState();
@@ -262,8 +275,9 @@ describe('Test 4 — ESL reload failure', () => {
     const xml = readFileSync(xmlPath, 'utf8');
     expect(xml).toContain('enrs_ivr_62000');
 
-    // Report has warnings about ESL, not a hard failure
-    expect(report.warnings.some(w => w.includes('ESL'))).toBe(true);
+    // Report has warnings about ESL, not a hard failure — and it is not a success either (0c, C-D4)
+    expect(report.warnings.some(w => w.includes('FreeSWITCH did not answer the reload'))).toBe(true);   // round 2: plain words, raw ESL text in log/audit only
+    expect(report.status).toBe('written_not_loaded');
 
     // Lock released — next deployment must succeed
     resetEslState();
@@ -320,6 +334,7 @@ describe('Test 5 — concurrent deployFlow + redeployAll', () => {
         // At this point, the last write must have been by the current lock-holder
         return eslState.reloadxmlResult;
       }
+      if (cmd.startsWith('lua ~')) return 'yes';   // 0c: FreeSWITCH has FS_INTERNAL_KEY
       return '';
     });
 
@@ -385,6 +400,8 @@ describe('Test 7 — deployFlow step regression', () => {
       'validate_graph',
       'validate_audio_files',
       'ensure_directories',
+      'check_internal_key',
+      'check_ivr_files',
       'deploy_lua_executor',
       'deploy_dialplan_xml',
       'reloadxml',
@@ -408,7 +425,7 @@ describe('Test 7 — deployFlow step regression', () => {
     const reloadStep = report.steps.find(s => s.name === 'reloadxml');
     // ESL failure is a warning, not a step failure
     expect(reloadStep.status).toBe('ok');
-    expect(report.warnings.some(w => w.includes('ESL'))).toBe(true);
+    expect(report.warnings.some(w => w.includes('FreeSWITCH did not answer the reload'))).toBe(true);   // round 2: plain words, raw ESL text in log/audit only
   });
 });
 

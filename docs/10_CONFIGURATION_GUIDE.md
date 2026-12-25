@@ -114,7 +114,8 @@ Lua scripts read these variables at runtime. Set them in FreeSWITCH's `freeswitc
 ```xml
 <!-- /etc/freeswitch/freeswitch.xml -->
 <X-PRE-PROCESS cmd="set" data="ENRS_INTERNAL_API=http://127.0.0.1:4100"/>
-<X-PRE-PROCESS cmd="set" data="FS_INTERNAL_KEY=your-internal-api-key"/>
+<!-- FS_INTERNAL_KEY: NOT here. A "set" in vars.xml/freeswitch.xml does not reach the Lua scripts (they use os.getenv).
+     Put it in the FreeSWITCH service environment instead (systemd drop-in or container env) and restart FreeSWITCH. -->
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_ENGINE=flite"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_TTS_VOICE=kal"/>
 <X-PRE-PROCESS cmd="set" data="ENRS_ERS_REC_DIR=/var/lib/freeswitch/recordings/ers"/>
