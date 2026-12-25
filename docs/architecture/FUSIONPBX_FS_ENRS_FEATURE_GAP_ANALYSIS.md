@@ -5,6 +5,13 @@ Research date 2026-12-23. FusionPBX `master` 39274834 (5.7.2-12); FS-ENRS main 9
 file list: [FUSIONPBX_SOURCE_REFERENCE_INDEX.md](FUSIONPBX_SOURCE_REFERENCE_INDEX.md). Recommendations are
 proposals, not approved requirements.
 
+**Revision 2026-12-24.** The owner approved the product direction (D1, ADR-16): FS-ENRS becomes one unified
+communications platform with **general-purpose PBX features and Emergency Services**. Every PBX feature marked
+"Missing" below is therefore a **planned future FS-ENRS capability**, not an exclusion. A planned capability is not
+permission to change a customer-owned FreeSWITCH: in Model A, FS-ENRS writes only resources the customer assigns
+(target architecture §0.5). Safety findings from the 2026-12-23 audit are in §2a. How these features should be presented to non-developers
+(Track U) is in [FS_ENRS_CONFIGURATION_USABILITY_RESEARCH.md](FS_ENRS_CONFIGURATION_USABILITY_RESEARCH.md).
+
 **Classes (FS-ENRS now):** Already implemented · Partially · Missing · Experimental · Not suitable ·
 Needs redesign. **Priority:** P0 (foundation, blocks others) · P1 (next) · P2 (later) · P3 (advanced / optional).
 
@@ -34,15 +41,48 @@ here proposes SUPER_ADMIN, OPERATOR, VIEWER or tenants for FS-CC.
 | Dialplan model | `v_dialplans` + `v_dialplan_details` rendered by `dialplan::xml()` into stored `dialplan_xml`; served per context by `dialplan.lua` | **Partially** — R1 only: ownership classes, read-only inspector, write guards (`EN:backend/platform/configuration/.../DialplanInspector.js`, `ownership.js`); R2–R8 designed only (`docs/dialplan-management/IMPLEMENTATION-PLAN.md`) | No routing model or generator | Typed route model (not raw XML rows) → generator → FS-ENRS-owned files (ADR-2) | P0 |
 | Inbound (DID) | `v_destinations` → dialplan rows in `public` | **Partially** — `emergency_numbers` service registry (ENS/ERS/IVR/REJOIN/OPEN_ACCESS); only IVR numbers get generated dialplan; ENS/ERS extensions hand-deployed | Manual dialplan for ENS/ERS; no general DID → destination | Number inventory + destinations generated for every service type | P0 |
 | Outbound routes | Patterns + up to 3 gateways, `continue_on_fail` causes (`FP:app/dialplan_outbound`) | **Partially** — `dialResolver.js` picks one gateway or default; ENS originate only | No patterns, failover, LCR | Outbound route table with ordered gateways and cause-based failover (ADR-13) | P1 |
-| Gateways / trunks | `v_gateways` → `sofia.conf` handler (+ legacy file writer); `rescan`/`killgw` via ESL | **Partially** — CRUD + file deploy (`gatewayXmlGenerator.js`, `gatewayDeployment.js`), per tenant (mig 015); plaintext password; non-atomic; list open to any signed-in role (tenant-scoped [?] password in response not checked) | Safety + secrets | Move gateway write into Config Center pipeline; encrypt secrets (ADR-4, ADR-13) | P0 |
+| Gateways / trunks | `v_gateways` → `sofia.conf` handler (+ legacy file writer); `rescan`/`killgw` via ESL | **Needs redesign (unsafe)** — CRUD + file deploy (`gatewayXmlGenerator.js`, `gatewayDeployment.js`), per tenant (mig 015); overwrites `sip_profiles/external/<name>.xml` with no ownership check or backup; plaintext password; SUPERVISOR can deploy; delete leaves the gateway live (findings G1–G8, §2a) | Safety + secrets | **0-G gateway safety first**: pipeline, ownership check, prefixed tenant-unique names, backup, rollback, encrypted secrets, lifecycle (ADR-4, ADR-13, ADR-17) | **P0, first** |
 | SIP profiles | `v_sip_profiles` (global) | **Already implemented (file-level)** — Config Center sofia provider, SUPER_ADMIN | — | Keep global, SUPER_ADMIN only | — |
-| Extensions / directory | `v_extensions` → directory XML via Lua (`FP:.../directory/`) | **Missing (by design so far)** — FS-ENRS reads registrations only (`registrationService.js`) | Needed for "enterprise PBX" goal | New PBX module: users/extensions → directory (file or xml_curl) (ADR-1, ADR-7) | P1 |
+| Extensions / directory | `v_extensions` → directory XML via Lua (`FP:.../directory/`) | **Missing (planned PBX capability, D1)** — FS-ENRS reads registrations only (`registrationService.js`) | Needed for the approved PBX scope | New PBX module: users/extensions → FS-ENRS-owned directory files through the pipeline (ADR-1 files; xml_curl only after a frozen-spec change); Model A only inside an ownership grant (ADR-17) | P1 |
 | Forward / DND / follow-me | Directory variables + Lua at call time (`FP:app/call_forward`, `follow_me`) | **Missing** | — | Per-extension call-handling rules evaluated by one runtime script | P1 |
 | Ring groups | Thin dialplan stub → `ring_groups` Lua reads DB at call time | **Missing** (ERS ring-all exists for responders: `EN:ersRingService.js`) | — | Reuse ERS ring engine ideas; generic hunt groups | P2 |
 | Pickup / park / intercept | Stock global dialplan feature codes | **Missing** (SEC-8 disabled stock spy codes on lab) | Feature codes must respect SEC-8 policy | Feature-code registry with permission and tenant checks (R3) | P2 |
 | Time conditions / holidays | Dialplan conditions from presets | **Already implemented (via FS-CC)** — M4c business hours node uses FS-CC calendar (`EN:fsccClient.js`, `ensCallWindow.js`) | Hours depend on FS-CC being reachable (fail-soft) | Keep one calendar owner; expose as a routing condition too | P2 |
 | Call block / restrictions | `call_block` Lua (hard-coded domain fallback), `toll_allow` | **Missing** | — | Policy rules in the route model (ADR-2) | P2 |
-| Failover | ordered bridges + causes; no health | **Missing** | — | Gateway health from `sofia xmlstatus` + ordered failover | P1 |
+| Failover | ordered bridges + causes; no health | **Missing** | — | Gateway health from `sofia xmlstatus` + ordered failover (after 0-G) | P1 |
+| Call waiting, speed dial, paging / intercom | Not studied in this research [?] | **Missing (planned PBX capability)** | — | Part of the call-features module; feature codes under SEC-8 policy | P2 |
+| Caller ID management | Caller-ID settings per extension and route (research Part 2 §5) | **Missing** as a managed feature [?] (ENS caller ID not re-checked) | — | Caller-ID rules per extension and outbound route (ADR-2) | P1 |
+| Music on hold | Music-on-hold app (research C4) | **Missing** as a managed resource [?] | — | MOH classes as a managed resource through the pipeline | P2 |
+| Voicemail / voicemail to email | Voicemail tied to the extension directory (Part 2 §4); `email_queue` service (A9) | **Missing (planned PBX capability)** | — | Voicemail module with tenant storage and retention; email via the platform notification service | P2 |
+| Operator / switchboard panel | `operator_panel` over websocket | **Missing** | — | Later, on the platform event log (ADR-8) with tenant checks on every action | P3 |
+
+## 2a. Safety findings in today's code (2026-12-23 audit, verified)
+
+**Status 2026-12-25:** the gateway findings below (0-G track) are addressed by 0-G1, merged as fs-enrs PR #20, #21 (migration 055) and #22 (D-2 removal), main 02f7b89, lab check PASS 2026-12-25. Password encryption at rest (G4, database part) stays with 0-G2. G9–G10 (IVR files) are milestone 0c.
+
+| # | Finding | Evidence | Track |
+|---|---|---|---|
+| G1 | Gateway deploy writes `sip_profiles/external/<name>.xml` with plain `writeFile`: no existence/ownership check, no backup, no temp + rename | `EN:backend/src/services/gatewayDeployment.js:18-34` | 0-G |
+| G2 | File name = gateway name only; uniqueness is per (tenant, name), so tenants and customer files can collide | `gatewayDeployment.js:19`; `migrations/046_gateway_soft_delete_fix.sql:16-18` | 0-G |
+| G3 | Every deploy runs `reloadxml` + `sofia profile external rescan` on the live server | `gatewayDeployment.js:39,43` | 0-G |
+| G4 | Gateway password plain text in DB and in a 0644 file | `gatewayController.js:15,50`; `gatewayXmlGenerator.js:27`; `gatewayDeployment.js:34` | 0-G |
+| G5 | Delete soft-deletes the row only; the file stays and the gateway stays registered | `gatewayController.js:104-113` | 0-G |
+| G6 | SUPERVISOR can create/edit/deploy/delete gateways; any signed-in role can list | `routes/v1/gateways.js:9-13`; `rbac.js:25` | 0-G |
+| G7 | Config Center (SUPER_ADMIN only, `routes/v1/platformConfig.js:76`) can also write gateway/profile files, incl. discovered customer files and FS-ENRS-generated gateway files; no ownership guard outside dialplan paths; no lock shared with the gateway writer. Risk: a SUPER_ADMIN edits a customer file in Model A, or two writers on one gateway file | `platform/configuration/deploy/AtomicWriter.js:32-35`; `DeploymentManager.js:478-489`; `providers/index.js:41-121` | 0-G |
+| G4b | Create and update return the whole row, **password included** (`RETURNING *`) | `controllers/gatewayController.js:52,91` | 0-G |
+| G8 | Gateway files are never classed FS-ENRS-owned (no caller passes `gatewayNames`) | `platform/configuration/ownership/ownership.js:115` | 0-G |
+| G9 | IVR deploy overwrites `enrs_ivr.xml` (atomic) and `ivr_executor.lua` (plain) with no ownership check, backup or rollback; files stay when verify fails; ESL failure only a warning | `services/deploymentEngine.js:165-188,239-240,332-375` | 0c |
+| G10 | Internal API key embedded in the generated Lua (0640) | `utils/luaGenerator.js:51,64`; `deploymentEngine.js:168` | 0c |
+| G11 | Docs contradict the gateway code (restart vs external rescan; internal vs external profile) | `docs/21-organization-guide.md:173`; `docs/03_API_REFERENCE.md:641`; `docs/06-xml-generation-pipeline.md:172` | 0h docs |
+| G13 | Profile fixed to `external` in code, against the frozen "never hardcode paths" rule and the 2026-12-06 decision | `gatewayDeployment.js:19` | 0-G |
+| G14 | No audit record for any gateway action | `gatewayController.js` (no audit call) | 0-G |
+| G15 | Deploy "success" whenever the name appears in `sofia status gateway` output, whatever the state | `gatewayDeployment.js:50-60` | 0-G |
+| G16 | Inactive gateway can still be deployed | `gatewayDeployment.js:23-27` (no `is_active` check) | 0-G |
+| G17 | After a gateway edit, `rescan` alone may not apply changed settings (FreeSWITCH documents `killgw` + `rescan` for changes) [?] — to prove in the lab | `gatewayDeployment.js:43` | 0-G |
+| G18 | Gateway file is 0644 and `applyFsGroup` is not used (IVR Lua uses 0640 + `FS_GID`) | `gatewayDeployment.js:34`; `deploymentEngine.js:140-160` | 0-G |
+| G19 | API allows renaming a gateway on update (`name = COALESCE($3, name)`), though the screen disables it; a rename breaks ENS/ERS name references and the file mapping | `gatewayController.js:62-90`; `TelephonyGateways.jsx:130` | 0-G1 |
+| G20 | Setting a default outbound gateway as SUPER_ADMIN in All Tenants clears `is_default_outbound` on **every tenant's** gateways (`$1::int IS NULL OR tenant_id = $1` with a null tenant) — changes other tenants' ENS default dialling | `gatewayController.js:68-73` | 0-G1 |
+| G12 | Safe today: dialplan writes via Config Center (marker + checksum, refuse customer files); legacy-extension disable checks ownership; audio/recording paths guarded | `ownership.js:96-106`; `diagnosticsService.js:325-330`; `mediaDependencyService.js:782-788` | — |
 
 ## 3. IVR / call flow (area C)
 
@@ -105,7 +145,11 @@ here proposes SUPER_ADMIN, OPERATOR, VIEWER or tenants for FS-CC.
 
 | Domain | FusionPBX | FS-ENRS now | Gap | Recommended adoption | Priority |
 |---|---|---|---|---|---|
-| Tenant identity | `domain_name` = SIP realm + dialplan context; shared `global`/`public` contexts; global profiles and ACLs | **Already implemented (stronger)** — `tenant_id` from JWT, `tenantScope.js` (`effectiveTenantId`, `requireTenantForWrite`, `resolveCreateTenant`), SUPER_ADMIN All Tenants | `tenant_id` nullable on parents, absent on children; `audit_logs` global | Make tenant_id NOT NULL where possible; tenant audit (ADR-6) | P0 |
+| Tenant identity | `domain_name` = SIP realm + dialplan context; shared `global`/`public` contexts; global profiles and ACLs | **Already implemented (stronger)** — integer `tenant_id` (`schema.sql:24`) from JWT, `tenantScope.js` (`effectiveTenantId`, `requireTenantForWrite`, `resolveCreateTenant`), SUPER_ADMIN All Tenants | `tenant_id` nullable on parents, absent on children (locations, departments, contacts, groups rely on joining `organizations`); `audit_logs` global | Make tenant_id NOT NULL where possible; isolation test for every by-id lookup; tenant audit (ADR-6) | P0 |
+| Organisations | Sub-domains (`domain_parent_uuid`) | **Already implemented** — each organisation belongs to exactly one tenant (`schema.sql:56`, `tenantScope.js:114`); `tenant_mappings` M:N dropped by migration 041; not a security boundary | Org create skips `validateTargetTenant` (`organizationController.js:77`) | Keep organisations; no collapse into tenants (tenant-unification Part 2 not needed) | P2 |
+| Sites | — | **Missing** — no site concept; locations are building/floor/room/address under an organisation | Needed for site-aware emergency and PBX routing | Optional Site level (D3 open, ADR-19); locations keep their meaning | P1 after D3 |
+| Contact identity across tenants | — | **Needs decision** — migration 051 makes contact mobile/extension unique platform-wide | Cross-tenant hint; same person cannot be a contact in two tenants | Owner decision D4 (keep or per tenant) | P2 |
+| Module entitlements | Not in core | **Missing** (`feature_flags` inert) | Needed for PBX-only / Emergency-only / both | Future design brief (ADR-18); entitlement + role check in the backend | P3 (future) |
 | Tenant on FreeSWITCH | Context per domain | **Missing** — generated dialplan has no tenant context model | Needed for PBX | Context per tenant + numbers assigned by SUPER_ADMIN (decision 2026-11-28) | P1 |
 | Limits | Row counts checked in page code only (`FP:app/extensions/extension_edit.php`); `domain_limits` = widget | **Missing** | — | Limits enforced in the API/DB layer, not pages | P2 |
 | Admin leaks | — | **Partially** — `/deployment/diagnostics`, `/paths`, `/esl` (GET) open to tenant ADMIN/OPERATOR (`routes/v1/deployment.js`, `adminOrOp`), showing FreeSWITCH paths and ESL host; tenant ADMINs read global `system_settings` **by design** (`routes/v1/settings.js` comment) | Platform details visible to tenants | Proposal: diagnostics → SUPER_ADMIN only (changes what tenant admins see today: owner approval); keep settings read, but mask anything sensitive | P0 |
@@ -137,8 +181,9 @@ here proposes SUPER_ADMIN, OPERATOR, VIEWER or tenants for FS-CC.
 
 ## 12. Top gaps in order (feeds the roadmap)
 
+0. **P0, first — gateway safety 0-G (G1–G8), then IVR files through the pipeline 0c (G9–G10).**
 1. P0 — One safe publish pipeline for every generated file; secrets encrypted; tenant isolation gaps closed.
-2. P0 — Routing model R2 (numbers → destinations, generated per tenant context) and gateway write safety.
+2. P0 — Routing model R2 (numbers → destinations, generated per tenant context).
 3. P1 — PBX core: extensions/directory, forwarding/DND, outbound routes with failover, CDR spool ingest.
 4. P1 — IVR live-version pointer, rollback and diff; executor atomic write.
 5. P1 — Recording lifecycle (retention, purge, legal hold, hash) on FS-CC's design; session revocation.
@@ -164,6 +209,7 @@ the classification below.
 | Structured logging, audit | Incomplete | `infrastructure/logger.js`, `routes/v1/audit.js` |
 | Metrics, Redis, event bus | Experimental (unused) | `infrastructure/metrics.js`, `redis/client.js`, `InProcessEventBus.js` |
 | Feature flags | Simulated (nothing reads them) | `routes/v1/settings.js` |
-| Extensions/directory, queues/agents, WebRTC, provisioning, CDR import, AI beyond TTS, HA | Absent | — |
+| Extensions/directory, WebRTC, provisioning, CDR import, AI beyond TTS, HA | Absent (PBX items are planned capabilities, D1) | — |
+| Queues/agents | Absent by design (FS-CC owns them) | — |
 | Open issues | ISSUE-002 live (now authenticated), ISSUE-006/007 open, ISSUE-008/009 partly mitigated (`recoverStaleDialing`), ISSUE-010 fixed | `routes/v1/contacts.js`, `campaignEngine.js`, `socketService.js` |
 | Stale docs | `docs/03-freeswitch-integration.md` (7 vs 14 subscriptions, `ENS_ORIGINATE_MODE`), `CONNECTING_A_PBX.md` fallback, `IVRArchitecture.md`, `docs/index.md` (33 tables / 17 nodes), dialplan plan header | — |

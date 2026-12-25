@@ -49,6 +49,15 @@ function, table and column names) are quoted only to make findings checkable.
    plaintext SIP and API secrets, provisioning open by default, a domain-name-as-tenant model with shared
    global contexts, and live control actions that do not check the call belongs to the caller's tenant.
 
+5. **Product direction (owner decision D1, 2026-12-24).** FS-ENRS will itself become the unified communications
+   platform, with FusionPBX-class PBX features **and** its Emergency Services, in this one repository and
+   application (no separate PBX product). So point 3 is a list of **future FS-ENRS capabilities**, built our way
+   (learn, not copy; no FusionPBX code). Customer-owned FreeSWITCH resources stay protected (Model A), file-based
+   configuration stays (mode X / `mod_xml_curl` was approved on 2026-11-28 for separate servers, but its
+   implementation is deferred until it is reconciled with the frozen spec, D6), FS-CC stays separate, and gateway safety
+   (0-G) was the first implementation task (0-G1 merged 2026-12-25 as fs-enrs PR #20–#22, main 02f7b89, lab PASS). Details: target architecture §0, decision register ADR-16 to
+   ADR-19, roadmap tracks.
+
 ## Licensing (verified in the clone; not legal advice)
 
 **Facts [V]:**
@@ -377,7 +386,7 @@ Legacy page `app/calls_active/` polls with `calls_exec.php` (HTML post, token, r
 8. Domain rename rewrites files and strings (domain_edit L590-605) - tenant name is both identity and key (cache keys, dialplan contexts, recordings dir), so rename is risky [V].
 
 **Lesson for FS-ENRS (I)** [I]
-- Use an immutable `tenant_id` (UUID) as identity and a separate mutable `domain_name`/context. FusionPBX uses domain_name for identity; renames are painful.
+- Use an immutable `tenant_id` as identity (in FS-ENRS an integer, `tenants.id SERIAL`; corrected 2026-12-24) and a separate mutable `domain_name`/context. FusionPBX uses domain_name for identity; renames are painful.
 - Enforce `tenant_id` in one place (repository/DB layer or Postgres row-level security), not in each page. Add RLS or a mandatory scope wrapper; add tests that every query on tenant tables includes tenant.
 - Make live-call actions (hangup/eavesdrop/barge/transfer) look up the channel's `domain_uuid` / context before acting (channel var `domain_uuid` is exported in directory XML) - FusionPBX's newer websocket path misses this.
 - Separate "platform trunks" from tenant trunks explicitly (owner column + visibility flag) and namespace gateway names with tenant id.
