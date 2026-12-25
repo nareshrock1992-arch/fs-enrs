@@ -371,7 +371,7 @@ async function start() {
   // `npm run seed` step. Never overwrites an existing user's password.
   await ensureAdminUser();
 
-  // 0-G2 Stage A: encrypt / repair stored trunk passwords and key the gateway fingerprints (idempotent).
+  // 0-G2 Stage A: encrypt / repair stored trunk passwords (idempotent; fingerprints stay plain until Stage B).
   // Runs after validateSchema (so migration 059 is in place) and is not awaited: it never delays or stops
   // the start-up; without GATEWAY_KEY_FILE it only logs a code.
   reconcileGatewayPasswordsAtStartup();
