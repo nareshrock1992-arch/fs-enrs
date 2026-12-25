@@ -5,6 +5,8 @@ import { effectiveTenantId, requireTenantForWrite, validateTargetTenant } from '
 import { deployGateway } from '../services/gatewayDeployment.js';
 import { GATEWAY_NAME_LOCK_SQL } from '../services/gatewayRuntime.js';
 import { removeGatewaySafely, CLEANUP_FILE_LEFT } from '../services/gatewayRemoval.js';
+import { encryptGatewayPassword, canEncryptGatewayPasswords, KEY_MISSING_SAVE_MESSAGE } from '../services/gatewayPassword.js';
+import { writeAudit } from '../services/fsServerService.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
 
@@ -57,6 +59,19 @@ const NAME_CONSTRAINTS = new Set([
 export const isNameConflict = (err) =>
   (err?.code === '23505' || err?.code === '23P01') && NAME_CONSTRAINTS.has(err?.constraint);
 
+// 0-G2 Stage A: a new trunk password is stored encrypted (password_enc) next to the plain column, so it
+// needs the key. Without the key the save is refused before anything is written; a save without a password
+// change needs no key.
+function requireKeyForPassword(d) {
+  if (d.password != null && !canEncryptGatewayPasswords()) {
+    throw apiError(400, 'GATEWAY_KEY_MISSING', KEY_MISSING_SAVE_MESSAGE);
+  }
+}
+
+// Audit: that the password changed — never the value (plan §5).
+const auditPasswordChanged = (tq, req, row) => writeAudit(tq, req.user?.id, 'gateway.password_changed', 'sip_gateway',
+  row.id, { gateway: row.name, password_changed: true }, row.tenant_id);
+
 // GET /api/v1/gateways
 export const listGateways = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
@@ -77,6 +92,7 @@ export const listGateways = asyncHandler(async (req, res) => {
 export const createGateway = asyncHandler(async (req, res) => {
   const d = GatewaySchema.parse(req.body);
   const tenantId = requireTenantForWrite(req);
+  requireKeyForPassword(d);
 
   const gw = await withTransaction(async tq => {
     if (req.user?.role === 'SUPER_ADMIN') await validateTargetTenant(tq, tenantId);
@@ -108,6 +124,13 @@ export const createGateway = asyncHandler(async (req, res) => {
          d.register, d.caller_id_in_from, d.sip_domain ?? null,
          d.is_default_outbound, d.is_active]
       );
+      if (d.password != null) {
+        // The associated data names the row id, known only now: same transaction, so never a row
+        // with a password but without its encrypted copy.
+        await tq(`UPDATE sip_gateways SET password_enc = $2 WHERE id = $1`,
+          [row.id, encryptGatewayPassword(d.password, row)]);
+        await auditPasswordChanged(tq, req, row);
+      }
       return row;
     } catch (err) {
       // A parallel create won the name between the check and the INSERT: the database refused it.
@@ -132,6 +155,7 @@ export const createGateway = asyncHandler(async (req, res) => {
 export const updateGateway = asyncHandler(async (req, res) => {
   const d = GatewaySchema.partial().parse(req.body);
   const tenantId = effectiveTenantId(req);
+  requireKeyForPassword(d);
 
   const gw = await withTransaction(async tq => {
     // Read first without a lock (to learn the tenant), then lock in one fixed order:
@@ -165,7 +189,7 @@ export const updateGateway = asyncHandler(async (req, res) => {
     }
 
     const { rows: [locked] } = await tq(
-      `SELECT id, is_default_outbound FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT id, is_default_outbound, password FROM sip_gateways WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
       [current.id]
     );
     if (!locked) return null;   // deleted meanwhile
@@ -196,6 +220,7 @@ export const updateGateway = asyncHandler(async (req, res) => {
          sip_domain          = CASE WHEN $12::boolean THEN $9 ELSE sip_domain END,
          is_default_outbound = COALESCE($10, is_default_outbound),
          is_active           = COALESCE($11, is_active),
+         password_enc        = COALESCE($13, password_enc),
          updated_at          = now()
        WHERE id = $1
        RETURNING ${PUBLIC_COLUMNS}`,
@@ -208,8 +233,12 @@ export const updateGateway = asyncHandler(async (req, res) => {
        d.is_active,
        // the SIP domain changes only when the request sends the field; "" or null clears it,
        // a request without it keeps the stored domain (0-G1, F5 / G21)
-       Object.prototype.hasOwnProperty.call(req.body ?? {}, 'sip_domain')]
+       Object.prototype.hasOwnProperty.call(req.body ?? {}, 'sip_domain'),
+       // 0-G2: a new password is stored encrypted too (bound to this row and its tenant); none = unchanged
+       d.password != null ? encryptGatewayPassword(d.password, current) : null]
     );
+    // Audit only a real change (the stored value is compared here, never logged or returned).
+    if (row && d.password != null && d.password !== locked.password) await auditPasswordChanged(tq, req, row);
     return row;
   });
 

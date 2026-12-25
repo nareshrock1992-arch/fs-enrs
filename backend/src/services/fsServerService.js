@@ -16,6 +16,7 @@ import path from 'path';
 import { query } from '../db/pool.js';
 import { fsPathService } from './freeSwitchPathService.js';
 import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
+import { gatewayXmlInput } from './gatewayPassword.js';
 
 export const ENRS_GATEWAY_MARKER = 'ENRS SIP Gateway:';
 const ACTIVE_CAMPAIGN = `('queued','running','paused')`;
@@ -74,8 +75,9 @@ const withoutTimestamp = s => String(s).replace(/\r\n/g, '\n').replace(/^\s*Gene
 /**
  * Read-only inventory of gateway files under sip_profiles/<profile>/*.xml.
  * kind: legacy (FS-ENRS file, matches the saved gateway) · edited (FS-ENRS marker, content
- * differs or no saved gateway) · customer (no FS-ENRS marker) · missing (gateway was
- * deployed but its file is gone).
+ * differs or no saved gateway) · unknown (0-G2: FS-ENRS file of a saved gateway whose stored
+ * password cannot be read — key missing — so it cannot be compared) · customer (no FS-ENRS
+ * marker) · missing (gateway was deployed but its file is gone).
  */
 export async function gatewayInventory() {
   const root = fsPathService.getSipProfileDir();
@@ -109,7 +111,14 @@ export async function gatewayInventory() {
       const gw = byName.get(gwName);
       let kind = 'customer';
       if (text.includes(ENRS_GATEWAY_MARKER)) {
-        kind = gw && withoutTimestamp(text) === withoutTimestamp(generateGatewayXml(gw)) ? 'legacy' : 'edited';
+        let expected = null;
+        if (gw) {
+          try { expected = generateGatewayXml(gatewayXmlInput(gw)); }
+          catch { kind = 'unknown'; }              // 0-G2: no guess when the password cannot be read
+        }
+        if (kind !== 'unknown') {
+          kind = expected != null && withoutTimestamp(text) === withoutTimestamp(expected) ? 'legacy' : 'edited';
+        }
       }
       if (gw && kind !== 'customer') seen.add(gw.id);
       files.push({ file: rel, profile, kind, gateway_id: kind === 'customer' ? null : gw?.id ?? null,

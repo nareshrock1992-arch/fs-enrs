@@ -38,6 +38,7 @@ import {
   withGatewayLocks, removeLoadedGateway, waitGatewayGone, settleAfterRemoval, loadGateway,
 } from './gatewayRuntime.js';
 import { generateGatewayXml, gatewayContentChecksum } from '../utils/gatewayXmlGenerator.js';
+import { gatewayXmlInput, gatewayChecksumMatches } from './gatewayPassword.js';
 import { logger } from '../infrastructure/logger.js';
 
 // Shown (deploy_message) on a released gateway whose backup could not be deleted after the removal.
@@ -421,8 +422,14 @@ async function removeLocked(first, lockq, { userId, started }) {
     let matched = null;
     if (file.state === 'ours') {
       const sum = gatewayContentChecksum(file.text);
-      if (gw.deployed_checksum && sum === gw.deployed_checksum) matched = 'deployed_checksum';
-      else if (sum === gatewayContentChecksum(generateGatewayXml(gw))) matched = 'current_settings';   // R-3 amendment (owner)
+      // 0-G2: the stored fingerprint may be keyed (current or previous key) or plain (before the key).
+      // The saved settings are compared only when the stored password can be read; without the key the
+      // removal goes by the stored fingerprint / marker alone (never throws).
+      let current = null;
+      try { current = gatewayContentChecksum(generateGatewayXml(gatewayXmlInput(gw))); }
+      catch (err) { logger.warn({ ...log, code: err?.code }, 'Gateway removal: the stored trunk password cannot be read; the saved settings are not compared'); }
+      if (gw.deployed_checksum && gatewayChecksumMatches(file.text, gw.deployed_checksum)) matched = 'deployed_checksum';
+      else if (current != null && sum === current) matched = 'current_settings';   // R-3 amendment (owner)
       else if (!gw.deployed_checksum) {
         matched = 'marker_only';
         logger.warn({ ...log }, 'Gateway removal: the gateway has no recorded fingerprint (deployed before 054 or never verified); its file is taken on the FS-ENRS marker only');

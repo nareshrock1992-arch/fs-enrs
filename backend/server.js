@@ -45,6 +45,7 @@ import { canViewMedia } from './src/middleware/rbac.js';
 import { serveUpload } from './src/middleware/uploadsAccess.js';
 import { checkNodeTypeApiEndpoints } from './src/nodeTypes/selfCheck.js';
 import { scheduleStartupUsageSync } from './src/services/scheduleUsageSync.js';
+import { reconcileGatewayPasswordsAtStartup } from './src/services/gatewayPasswordReconcile.js';
 
 const app    = express();
 const server = http.createServer(app);
@@ -369,6 +370,11 @@ async function start() {
   // This ensures login always works on first boot without requiring a manual
   // `npm run seed` step. Never overwrites an existing user's password.
   await ensureAdminUser();
+
+  // 0-G2 Stage A: encrypt / repair stored trunk passwords and key the gateway fingerprints (idempotent).
+  // Runs after validateSchema (so migration 059 is in place) and is not awaited: it never delays or stops
+  // the start-up; without GATEWAY_KEY_FILE it only logs a code.
+  reconcileGatewayPasswordsAtStartup();
 
   // Start listening
   server.listen(config.port, () => {

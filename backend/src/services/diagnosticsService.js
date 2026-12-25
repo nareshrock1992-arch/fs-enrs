@@ -21,6 +21,8 @@ import { eslCommand, eslStatus } from './eslService.js';
 import { query } from '../db/pool.js';
 import { classifyFile, readOnlyError } from '../../platform/configuration/ownership/ownership.js';
 import { auditLogger } from '../../platform/configuration/audit/AuditLogger.js';
+import { gatewayKeyHealth, decryptSecret } from './secretBox.js';
+import { GATEWAY_PASSWORD_LABEL } from './gatewayPassword.js';
 
 // R1 A3 (KF-18): the Diagnostics "disable legacy extension" change is recorded in the same config_audit_log as
 // Config Center deploys. The table allows only read|preview|deploy|rollback (no migration in R1), so the attempt is
@@ -425,6 +427,43 @@ async function checkFreeswitchPermissions(label, dirPath) {
   );
 }
 
+// 0-G2: the trunk password key (plan §3 "Health warning to Super Admin only"). Yes/no answers and one count;
+// never the key, its id, its path, a gateway id or a value. Diagnostics are SUPER_ADMIN only (0a).
+export async function checkGatewayKey() {
+  const label = 'Trunk Password Key (GATEWAY_KEY_FILE)';
+  const key = gatewayKeyHealth();
+  let unreadable = null;
+  try {
+    const { rows } = await query(
+      `SELECT id, tenant_id, password_enc FROM sip_gateways
+        WHERE deleted_at IS NULL AND password_enc IS NOT NULL AND password_enc <> ''`);
+    unreadable = 0;
+    for (const r of rows) {
+      let current = false;
+      try { current = decryptSecret(r.password_enc, { label: GATEWAY_PASSWORD_LABEL, rowId: r.id, tenantId: r.tenant_id }).current; }
+      catch { current = false; }
+      if (!current) unreadable++;
+    }
+  } catch { unreadable = null; }   // e.g. migration 059 not applied: the count is unknown, the check still answers
+  const gateway_key = { ...key, gateways_unreadable_with_current_key: unreadable };
+  const counted = unreadable == null ? ' The gateways could not be counted.'
+    : unreadable ? ` ${unreadable} gateway password(s) cannot be read with the current key.` : '';
+  let result;
+  if (!key.configured) {
+    result = warn(label, `Not set. New trunk passwords cannot be saved; calls are not affected.${counted}`,
+      'Create a key file with 64 hex characters (openssl rand -hex 32), readable only by the backend user, and set GATEWAY_KEY_FILE.');
+  } else if (!key.readable || !key.valid) {
+    result = fail(label, `${key.readable ? 'The key file does not hold exactly 64 hex characters.' : 'The key file cannot be read by the backend.'}${counted}`,
+      'Fix the key file (64 hex characters, owned by the backend user, mode 0400) and restart the backend.');
+  } else if (key.permissions_too_open || unreadable) {
+    result = warn(label, `Key loaded.${key.permissions_too_open ? ' Other users of this server can read the key file.' : ''}${counted}`,
+      key.permissions_too_open ? 'chmod 0400 the key file.' : 'Enter those trunk passwords again, or run npm run gateway:rekey with the previous key as GATEWAY_KEY_FILE_OLD.');
+  } else {
+    result = pass(label, `Key loaded${key.old_key_present ? '; the previous key is also loaded (rotation)' : ''}.${counted}`);
+  }
+  return { ...result, gateway_key };
+}
+
 // ── Main diagnostic runner ────────────────────────────────────────────────────
 
 export async function runDiagnostics() {
@@ -495,6 +534,10 @@ export async function runDiagnostics() {
   const pathChecks = await checkFsGlobalVars();
   checks.push(...pathChecks);
 
+  // 8. 0-G2 trunk password key
+  const gatewayKeyCheck = await checkGatewayKey();
+  checks.push(gatewayKeyCheck);
+
   const pass_count = checks.filter(c => c.status === 'pass').length;
   const warn_count = checks.filter(c => c.status === 'warn').length;
   const fail_count = checks.filter(c => c.status === 'fail').length;
@@ -513,6 +556,7 @@ export async function runDiagnostics() {
     dialplan_target_dir: dialplanTargetDir,
     conflicts: conflictCheck.conflicts,
     paths: fsPathService.getSummary(),
+    gateway_key: gatewayKeyCheck.gateway_key,
   };
 }
 

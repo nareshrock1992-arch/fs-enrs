@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync, readFileSync, symlinkSync, chmodSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 
 const scratch = mkdtempSync(path.join(tmpdir(), 'gw-removal-'));
 const root = path.join(scratch, 'sip_profiles').replace(/\\/g, '/');
@@ -675,5 +675,63 @@ describe('review round 2 (S2-L1, A2-L2)', () => {
     db.active = { id: 9, name: 'zz_gw' };
     await run();
     expect(db.messageSql.at(-1)).not.toMatch(/deploy_message IS NULL/);
+  });
+});
+
+// ── 0-G2 Stage A: keyed fingerprints and encrypted-only passwords (plan §3, AC3) ─────────────────────────────
+describe('0-G2: content proof with keyed fingerprints and encrypted passwords', () => {
+  let config; let secretBox; let gp; let keyFile;
+  const ids = { label: 'sip_gateways.password:v1', rowId: 7, tenantId: 3 };
+  beforeEach(async () => {
+    ({ config } = await import('../../config/index.js'));
+    secretBox = await import('../../services/secretBox.js');
+    gp = await import('../../services/gatewayPassword.js');
+    keyFile = `${scratch}/test-gateway.key`;
+    writeFileSync(keyFile, randomBytes(32).toString('hex'), { mode: 0o400 });
+    config.gatewaySecrets.keyFile = keyFile; secretBox.resetSecretBoxCache();
+  });
+  afterEach(() => { config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache(); rmSync(keyFile, { force: true }); });
+
+  it('a keyed deployed fingerprint (Stage B) matches the file (deployed_checksum)', async () => {
+    useRow({ ...base, deployed_checksum: gp.keyedGatewayChecksum(generateGatewayXml(base)) });
+    const r = await run();
+    expect(r.runtime).toBe('removed');
+    expect(db.audit.details.content_match).toBe('deployed_checksum');
+  });
+
+  it('a plain fingerprint from before the key still matches (Stage A)', async () => {
+    useRow({ ...base });                                     // deployed_checksum = plain SHA-256
+    expect((await run()).runtime).toBe('removed');
+    expect(db.audit.details.content_match).toBe('deployed_checksum');
+  });
+
+  it('encrypted-only password with the key: the saved settings are compared as before (current_settings)', async () => {
+    useRow({ ...base, password: null, password_enc: secretBox.encryptSecret(base.password, ids),
+      deployed_checksum: checksumOf(generateGatewayXml({ ...base, host: '10.5.5.5' })) });
+    const r = await run();
+    expect(r.runtime).toBe('removed');
+    expect(db.audit.details.content_match).toBe('current_settings');
+  });
+
+  it('key missing + encrypted-only: falls back to the stored fingerprint, never throws, logs a code only', async () => {
+    const encRow = { ...base, password: null, password_enc: secretBox.encryptSecret(base.password, ids) };
+    config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache();
+    useRow({ ...encRow });                                   // plain fingerprint of the file
+    const r = await run();
+    expect(r.runtime).toBe('removed');
+    expect(db.audit.details.content_match).toBe('deployed_checksum');
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('GATEWAY_KEY_MISSING');
+    expect(logged).not.toContain(base.password);
+  });
+
+  it('key missing + encrypted-only + a fingerprint that does not match: kept (no guess)', async () => {
+    const encRow = { ...base, password: null, password_enc: secretBox.encryptSecret(base.password, ids),
+      deployed_checksum: checksumOf(generateGatewayXml({ ...base, host: '10.5.5.5' })) };
+    config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache();
+    useRow(encRow);
+    const r = await run();
+    expect(r.runtime).toBe('kept');
+    expect(existsSync(file())).toBe(true);
   });
 });

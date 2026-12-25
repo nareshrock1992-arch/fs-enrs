@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { createFakeSofia } from '../fixtures/fakeSofia.js';
 import { generateGatewayXml } from '../../utils/gatewayXmlGenerator.js';
 
@@ -772,5 +772,79 @@ describe('T24 (review fixes): R-8 query, FreeSWITCH down, and the M1 "file may e
     writeGatewayFile.mockImplementationOnce(async () => { throw new Error('EIO'); });
     await expect(deployGateway(7)).rejects.toThrow('EIO');
     expect(events).toEqual(['mark']);
+  });
+});
+
+// ── 0-G2 Stage A: encrypted trunk passwords (plan §3 "Missing or wrong key", AC2, AC5) ─────────────────────
+describe('0-G2: deploy with encrypted trunk passwords', () => {
+  let config; let secretBox; let keyFile;
+  const ids = { label: 'sip_gateways.password:v1', rowId: 7, tenantId: 3 };
+  beforeEach(async () => {
+    ({ config } = await import('../../config/index.js'));
+    secretBox = await import('../../services/secretBox.js');
+    keyFile = path.join(dir, 'test-gateway.key');
+    writeFileSync(keyFile, randomBytes(32).toString('hex'), { mode: 0o400 });
+    config.gatewaySecrets.keyFile = keyFile; config.gatewaySecrets.oldKeyFile = ''; secretBox.resetSecretBoxCache();
+  });
+  afterEach(() => { config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache(); rmSync(keyFile, { force: true }); });
+  const encOnly = () => ({ ...base, tenant_id: 3, password: null, password_enc: secretBox.encryptSecret(base.password, ids) });
+
+  it('key missing + password only encrypted: refused before FreeSWITCH is asked and before any file write', async () => {
+    row = encOnly();
+    config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache();
+    const err = await runWithTimers(deployGateway(7)).catch(e => e);
+    expect(err).toMatchObject({ status: 409, httpBody: { code: 'GATEWAY_KEY_MISSING',
+      error: 'Trunk passwords cannot be read: the encryption key is missing. Gateways already loaded keep working.' } });
+    expect(writes).toEqual([]);
+    expect(events).toEqual([]);                              // not even the M1 mark
+    expect(cmds()).toEqual([]);                              // FreeSWITCH not asked
+    expect(updates.at(-1)).toEqual([7, err.httpBody.error]); // kept on the row as a refusal
+  });
+
+  it('a password encrypted for another row (copied value) is refused the same way, nothing written', async () => {
+    row = { ...encOnly(), password_enc: secretBox.encryptSecret(base.password, { ...ids, rowId: 8 }) };
+    const err = await runWithTimers(deployGateway(7)).catch(e => e);
+    expect(err).toMatchObject({ status: 409, httpBody: { code: 'GATEWAY_SECRET_UNREADABLE' } });
+    expect(writes).toEqual([]);
+    expect(JSON.stringify(err.httpBody)).not.toContain(base.password);
+  });
+
+  it('key missing but the plain password is there (Stage A): deploys exactly as before, plain fingerprint', async () => {
+    row = { ...base, password_enc: 'v1:deadbeef:x:y:z' };   // even an unreadable encrypted copy does not matter
+    config.gatewaySecrets.keyFile = ''; secretBox.resetSecretBoxCache();
+    writeResult = { changed: true, existed: false };
+    const res = await runWithTimers(deployGateway(7));
+    expect(res.status).toBe('success');
+    expect(updates.at(-1)[3]).toBe(checksumOf(base));
+  });
+
+  it('encrypted-only with the key: FreeSWITCH gets the decrypted password; the file equals the plain row\'s; plain fingerprint (Stage A)', async () => {
+    row = encOnly();
+    writeResult = { changed: true, existed: false };
+    const res = await runWithTimers(deployGateway(7));
+    expect(res.status).toBe('success');
+    expect(sofia.loaded.get('zz_gw').password).toBe(base.password);
+    const written = readFileSync(writes[0], 'utf8');
+    expect(written.replace(/^ {2}Generated: [^\n]*\n/m, '')).toBe(generateGatewayXml(base).replace(/^ {2}Generated: [^\n]*\n/m, ''));
+    expect(updates.at(-1)[3]).toBe(checksumOf(base));        // Stage A: exactly what older code writes and reads
+  });
+
+  it('a gateway deployed by older code (plain SHA-256), key present: not pending, not re-registered, fingerprint unchanged', async () => {
+    await loadInto(sofia, base);
+    row = { ...base };                                       // deployed_checksum = plain SHA of this file
+    writeResult = { changed: false, existed: true };
+    const res = await runWithTimers(deployGateway(7));
+    expect(res.status).toBe('success');
+    expect(killed()).toBe(false);
+    expect(updates.at(-1)[3]).toBe(checksumOf(base));        // byte-for-byte what older code wrote
+  });
+
+  it('a keyed fingerprint (as Stage B will write) is recognised too: not re-registered', async () => {
+    const gp = await import('../../services/gatewayPassword.js');
+    await loadInto(sofia, base);
+    row = { ...base, deployed_checksum: gp.keyedGatewayChecksum(generateGatewayXml(base)) };
+    writeResult = { changed: false, existed: true };
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    expect(killed()).toBe(false);
   });
 });

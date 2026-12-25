@@ -15,6 +15,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, renameSync, chmodSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { randomBytes } from 'crypto';
 
 process.env.NODE_ENV = 'test';
 process.env.INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || 'test-internal-key-32chars-padding!';
@@ -27,6 +28,9 @@ process.env.FS_DIALPLAN_DIR    = path.join(scratch, 'dialplan').replace(/\\/g, '
 process.env.FS_SCRIPT_DIR      = path.join(scratch, 'scripts').replace(/\\/g, '/');
 process.env.FS_SOUND_DIR       = path.join(scratch, 'sounds').replace(/\\/g, '/');
 process.env.FS_RECORDING_DIR   = path.join(scratch, 'recordings').replace(/\\/g, '/');
+// 0-G2: a new trunk password is stored encrypted and needs the key file; a generated test key, never a real one.
+writeFileSync(path.join(scratch, 'gateway.key'), randomBytes(32).toString('hex'), { mode: 0o400 });
+process.env.GATEWAY_KEY_FILE = path.join(scratch, 'gateway.key');
 
 const { createFakeSofia } = await import('../fixtures/fakeSofia.js');
 const ext = path.join(profiles, 'external').replace(/\\/g, '/');
