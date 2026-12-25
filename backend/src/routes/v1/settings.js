@@ -10,9 +10,20 @@ import { logger } from '../../infrastructure/index.js';
 const router = Router();
 router.use(requireAuth);
 
+// Settings a tenant ADMIN may read: the seeded, non-secret keys (001, 014). Any other
+// row (SUPER_ADMIN can add any key with PUT) is returned with value/value_json null and
+// masked: true, so a key added later never leaks to tenant admins. SUPER_ADMIN: full rows.
+export const TENANT_READABLE_SETTINGS = new Set([
+  'app_name', 'app_version', 'esl_reconnect_ms', 'jwt_access_expiry', 'jwt_refresh_expiry',
+  'max_login_attempts', 'default_retry_count', 'test_mode_enabled', 'test_mode_caller_id',
+]);
+
 router.get('/', adminOnly, asyncHandler(async (req, res) => {
   const { rows } = await query(`SELECT * FROM system_settings ORDER BY key`);
-  res.json(rows);
+  if (req.user.role === 'SUPER_ADMIN') return res.json(rows);
+  res.json(rows.map(r => (TENANT_READABLE_SETTINGS.has(r.key)
+    ? r
+    : { ...r, value: null, value_json: null, masked: true })));
 }));
 
 // Available to every authenticated role — the "TEST MODE ACTIVE" banner must
@@ -70,7 +81,8 @@ router.put('/:key', superAdminOnly, asyncHandler(async (req, res) => {
   res.json(rows[0]);
 }));
 
-router.get('/esl/status', adminOnly, asyncHandler(async (req, res) => {
+// Phone server ESL host/port: platform detail, SUPER_ADMIN only (0a).
+router.get('/esl/status', superAdminOnly, asyncHandler(async (req, res) => {
   res.json(eslStatus());
 }));
 

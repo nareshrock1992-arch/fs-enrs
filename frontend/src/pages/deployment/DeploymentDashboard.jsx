@@ -378,9 +378,11 @@ export default function DeploymentDashboard() {
     }
   };
 
+  // Diagnostics show the phone server's paths, ESL host and every tenant's extensions: SUPER_ADMIN only.
+  const showDiagnostics = can(user, 'deployment.diagnostics');
   const TABS = [
     { id: 'flows',       label: 'IVR Flows',   icon: Rocket },
-    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal },
+    ...(showDiagnostics ? [{ id: 'diagnostics', label: 'Diagnostics', icon: Terminal }] : []),
   ];
 
   return (
@@ -480,7 +482,7 @@ export default function DeploymentDashboard() {
         </div>
       )}
 
-      {tab === 'diagnostics' && <DiagnosticsPanel />}
+      {showDiagnostics && tab === 'diagnostics' && <DiagnosticsPanel />}
     </div>
   );
 }

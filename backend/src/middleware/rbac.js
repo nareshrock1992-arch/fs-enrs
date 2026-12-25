@@ -1,5 +1,6 @@
 // Role-Based Access Control middleware
 // Usage: router.delete('/users/:id', requireAuth, adminOnly, handler)
+import { keysMatch } from './internalAuth.js';
 
 export function requireRole(...roles) {
   return (req, res, next) => {
@@ -35,10 +36,12 @@ export const canViewMedia       = requireRole('SUPER_ADMIN', 'ADMIN', 'OPERATOR'
 export const canExportReports   = requireRole('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'OPERATOR');
 export const anyRole            = requireRole('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'OPERATOR', 'VIEWER');
 
-// Internal key guard — for Lua script endpoints only
+// Internal key guard — for Lua script endpoints only. Timing-safe (sha256 + timingSafeEqual,
+// same as internalAuth.js). Unset INTERNAL_API_KEY still refuses every key with 401.
 export function requireInternalKey(req, res, next) {
   const key = req.headers['x-internal-key'];
-  if (!key || key !== process.env.INTERNAL_API_KEY) {
+  const expected = process.env.INTERNAL_API_KEY;
+  if (!key || !expected || !keysMatch(key, expected)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   next();

@@ -19,6 +19,8 @@ export const CAPABILITIES = Object.freeze({
   'ivr.deploy':          ['SUPER_ADMIN', 'ADMIN'],               // routes/v1/deployment.js: adminOnly
   'contacts.view':       ['SUPER_ADMIN', 'ADMIN', 'OPERATOR'],   // routes/v1/contacts.js: adminOrOp (list, export)
   'contacts.edit':       ['SUPER_ADMIN', 'ADMIN'],               // routes/v1/contacts.js: adminOnly (create, edit, delete, upload)
+  'deployment.diagnostics': ['SUPER_ADMIN'],                     // routes/v1/deployment.js: superAdminOnly (GET /diagnostics*)
+  'settings.esl':        ['SUPER_ADMIN'],                        // routes/v1/settings.js: superAdminOnly (GET /esl/status)
 });
 
 /** True when `user` (shape { role }) holds `capability`. Unknown capabilities are denied. */
