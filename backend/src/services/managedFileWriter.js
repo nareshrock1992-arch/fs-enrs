@@ -333,7 +333,9 @@ export async function restoreManagedFile(result, spec) {
   const { filePath, backup, written } = result;
   let now;
   try { now = await fs.lstat(filePath); } catch (err) { return { restored: false, reason: err.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
-  if (!now.isFile() || !sameInode(now, written)) return { restored: false, reason: 'changed' };
+  // Same inode is not enough: a file deleted and re-created by someone else often gets the freed inode back
+  // (ext4, CI runners). Size + mtime must also still be ours, as for the backup move (sameEntry).
+  if (!now.isFile() || !sameEntry(now, written)) return { restored: false, reason: 'changed' };
   if (result.previous == null && !backup) {
     try { await fs.unlink(filePath); return { restored: true, how: 'removed' }; } catch (err) { return { restored: false, reason: err.code || 'error' }; }
   }

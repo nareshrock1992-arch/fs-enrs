@@ -289,6 +289,13 @@ describe('restore and backups (C3)', () => {
     expect(readFileSync(xmlPath, 'utf8')).toBe('someone else');
   });
 
+  it('restore does nothing when the file was rewritten in place (same inode, other content)', async () => {
+    const w = await ivr.writeIvrFile(ivr.IVR_KIND.dialplan, xmlPath, XML);
+    writeFileSync(xmlPath, 'edited on the server, same inode');
+    expect(await ivr.restoreIvrFile(w)).toMatchObject({ restored: false, reason: 'changed' });
+    expect(readFileSync(xmlPath, 'utf8')).toBe('edited on the server, same inode');
+  });
+
   it('EPERM on link (lab: protected_hardlinks=1, enrs_ivr.xml owned by root): private 0600 copy; restore and prune still work', async () => {
     writeFileSync(xmlPath, LAB_XML, { mode: 0o644 });                                          // the legacy lab file
     const link = vi.spyOn(fsp, 'link').mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
