@@ -14,11 +14,13 @@ export default function ConfirmDialog({
   cancelLabel  = 'Cancel',
   variant      = 'danger',
   loading      = false,
+  loadingLabel = 'Working…',
   onConfirm,
   onCancel,
 }) {
   const cancelBtnRef = useRef(null);
   const confirmBtnRef = useRef(null);
+  const panelRef = useRef(null);
   const titleId = useId();
   const messageId = useId();
 
@@ -30,6 +32,12 @@ export default function ConfirmDialog({
     const t = setTimeout(() => (variant === 'info' ? confirmBtnRef : cancelBtnRef).current?.focus(), 30);
     return () => { clearTimeout(t); window.removeEventListener('keydown', handler); };
   }, [open, onCancel, variant]);
+
+  // While loading both buttons are disabled; keep the focus inside the dialog instead of letting it
+  // fall back to the page behind it.
+  useEffect(() => {
+    if (open && loading) panelRef.current?.focus();
+  }, [open, loading]);
 
   if (!open) return null;
 
@@ -49,7 +57,7 @@ export default function ConfirmDialog({
         aria-describedby={message ? messageId : undefined}
         className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none"
       >
-        <div className="card w-full max-w-md p-5 pointer-events-auto shadow-lg">
+        <div ref={panelRef} tabIndex={-1} className="card w-full max-w-md p-5 pointer-events-auto shadow-lg outline-none">
           <div className="flex gap-3 items-start mb-3">
             <div className="shrink-0 mt-0.5">{icon}</div>
             <div className="min-w-0">
@@ -61,8 +69,8 @@ export default function ConfirmDialog({
             <button ref={cancelBtnRef} type="button" className="btn-secondary btn-sm" onClick={onCancel} disabled={loading}>
               {cancelLabel}
             </button>
-            <button ref={confirmBtnRef} type="button" className={`${confirmClass} btn-sm`} onClick={onConfirm} disabled={loading}>
-              {loading ? 'Working…' : confirmLabel}
+            <button ref={confirmBtnRef} type="button" className={`${confirmClass} btn-sm`} onClick={onConfirm} disabled={loading} aria-busy={loading || undefined}>
+              {loading ? loadingLabel : confirmLabel}
             </button>
           </div>
         </div>

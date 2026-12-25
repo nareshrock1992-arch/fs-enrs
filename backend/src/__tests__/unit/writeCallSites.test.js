@@ -30,7 +30,8 @@ const REVIEWED = {
   'src/services/campaignEngine.js': 2,                     // TTS audio cache
   'src/services/deploymentEngine.js': 7,                   // IVR pipeline: ivr_executor.lua + enrs_ivr.xml only (W5)
   'src/services/diagnosticsService.js': 1,                 // disable-legacy-extension: guarded (W4)
-  'src/services/gatewayFileWriter.js': 7,                  // sip_profiles/external/<gateway>.xml only: open private temp 'wx', write, fchown to FS_GID, fchmod 0640 (via the handle), rename, unlink own temp, sweep own stale temps (W6; 0-G1 Stage C, reviewed 2026-12-24)
+  'src/services/gatewayFileWriter.js': 12,                 // sip_profiles/external/<gateway>.xml only: open private temp 'wx', write, fchown to FS_GID, fchmod 0640 (via the handle), rename, unlink own temp, sweep own stale temps (W6; 0-G1 Stage C, reviewed 2026-12-24)
+                                                           // + D-2 (reviewed 2026-12-25, security): rename the checked gateway file aside to its own .<name>.xml.<ms>.<hex>.removed backup, put it back (link that fails on any existing entry, rename fallback, unlink of the second name), unlink its own backup after the release
   'src/services/mediaDependencyService.js': 3,             // media quarantine moves
   'src/services/piperClient.js': 1,                        // TTS audio
 };

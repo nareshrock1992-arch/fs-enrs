@@ -267,7 +267,9 @@ describe('SRV-5: adoption', () => {
     expect((await deploy(r1.id)).body).toMatchObject({ status: 'success', verified: true });
     const file = fileOf(r1.name);
     const before = readFileSync(file, 'utf8');
-    expect((await request(server).delete(`/api/v1/gateways/${r1.id}`).set(auth(tok.admin))).status).toBe(204);
+    // Deleted before D-2 existed (as the lab's zz_test_055): only marked deleted, the file left running.
+    // (Since D-2 the delete route removes it at once — gatewayRemoval.test.js.)
+    await query(`UPDATE sip_gateways SET deleted_at = now(), is_active = false WHERE id = $1`, [r1.id]);
 
     // the same tenant adds the name again: allowed (database level)
     const r2 = await request(server).post('/api/v1/gateways').set(auth(tok.admin)).send({ name: r1.name, host: '10.0.0.77' });

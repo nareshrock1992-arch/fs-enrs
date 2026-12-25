@@ -130,7 +130,8 @@ describe('GW-1: only ADMIN and SUPER_ADMIN change gateways (D9)', () => {
     const d = await request(server).post(`/api/v1/gateways/${c.body.id}/deploy`).set(auth(tok.adminA));
     expect(d.status).toBe(200);
     const x = await request(server).delete(`/api/v1/gateways/${c.body.id}`).set(auth(tok.adminA));
-    expect(x.status).toBe(204);
+    expect(x.status).toBe(200);                        // D-2: 200 { deleted: true, runtime: null } (never deployed)
+    expect(x.body).toMatchObject({ deleted: true, runtime: null });
   });
 });
 

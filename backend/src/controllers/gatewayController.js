@@ -3,6 +3,8 @@ import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { effectiveTenantId, requireTenantForWrite, validateTargetTenant } from '../middleware/tenantScope.js';
 import { deployGateway } from '../services/gatewayDeployment.js';
+import { GATEWAY_NAME_LOCK_SQL } from '../services/gatewayRuntime.js';
+import { removeGatewaySafely, CLEANUP_FILE_LEFT } from '../services/gatewayRemoval.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
 
@@ -25,7 +27,7 @@ const GatewaySchema = z.object({
 // needs to know whether one is stored.
 const PUBLIC_COLUMNS = `id, tenant_id, name, type, host, port, username, register,
   caller_id_in_from, sip_domain, is_default_outbound, is_active,
-  last_deployed_at, last_deployment_status, created_at, updated_at,
+  last_deployed_at, last_deployment_status, deploy_state, deploy_message, created_at, updated_at,
   (password IS NOT NULL AND password <> '') AS password_set`;
 
 // Serialise "default outbound" changes per tenant with a transaction-scoped advisory lock,
@@ -35,6 +37,8 @@ const lockTenantGateways = (tq, tenantId) => tq(
   `SELECT pg_advisory_xact_lock(hashtext('fs-enrs:sip_gateways:default_outbound'), $1)`,
   [tenantId]
 );
+
+const GATEWAY_ADMIN_ROLES = new Set(['ADMIN', 'SUPER_ADMIN']);
 
 const apiError = (status, code, message, extra = {}) =>
   Object.assign(new Error(message), { status, httpBody: { error: message, code, ...extra } });
@@ -63,6 +67,9 @@ export const listGateways = asyncHandler(async (req, res) => {
      ORDER BY name`,
     [tenantId]
   );
+  // Review S-L3: deploy_message is for the admins who deploy (it can hold FreeSWITCH detail); every other
+  // role of the tenant (ENS/ERS pickers) gets null.
+  if (!GATEWAY_ADMIN_ROLES.has(req.user?.role)) for (const r of rows) r.deploy_message = null;
   res.json({ gateways: rows });
 });
 
@@ -215,6 +222,10 @@ export const updateGateway = asyncHandler(async (req, res) => {
 // Review fix M2 (migration 055): a gateway is not deleted while it is being deployed. The deploy holds
 // the per-name try-lock until FreeSWITCH has been reloaded and the result recorded; deleting in between
 // could leave a written file that its deleted row does not reserve. A try-lock: never waits.
+// D-2 (owner decision 1): the soft delete commits first, unchanged; a gateway that was deployed is then
+// removed from FreeSWITCH in the same request (services/gatewayRemoval.js). The removal never undoes the
+// delete. 200 { deleted: true, runtime, reason, warnings }; runtime null when it was never deployed (no
+// FreeSWITCH call).
 export const deleteGateway = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
   const deleted = await withTransaction(async tq => {
@@ -224,21 +235,23 @@ export const deleteGateway = asyncHandler(async (req, res) => {
       [req.params.id, tenantId]
     );
     if (!gw) return false;
-    const { rows: [lock] } = await tq(
-      `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1))) AS ok`, [gw.name]);
+    const { rows: [lock] } = await tq(GATEWAY_NAME_LOCK_SQL, [gw.name]);
     if (!lock?.ok) {
       throw apiError(409, 'GATEWAY_DEPLOY_RUNNING',
-        `Gateway "${gw.name}" is being deployed right now. Nothing was deleted. Wait a few seconds and try again.`);
+        `Another change to gateway "${gw.name}" is running (a deploy, or its removal from FreeSWITCH). Nothing was deleted. Wait a few seconds and try again.`);
     }
-    const { rowCount } = await tq(
+    const { rows: [row] } = await tq(
       `UPDATE sip_gateways SET deleted_at = now(), is_active = false
-       WHERE id = $1 AND deleted_at IS NULL`,
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING id, last_deployed_at`,
       [gw.id]
     );
-    return rowCount > 0;
+    return row || null;
   });
   if (!deleted) return res.status(404).json({ error: 'Gateway not found' });
-  res.status(204).end();
+  if (deleted.last_deployed_at == null) return res.json({ deleted: true, runtime: null, reason: null, warnings: [] });
+  const r = await removeGatewaySafely(deleted.id, { userId: req.user?.id });
+  res.json({ deleted: true, ...r });
 });
 
 // POST /api/v1/gateways/:id/deploy
@@ -260,4 +273,47 @@ export const deployGatewayRoute = asyncHandler(async (req, res) => {
 
   const result = await deployGateway(req.params.id);
   res.status(result.status === 'success' ? 200 : 422).json(result);
+});
+
+// ── D-2: deleted gateways still on FreeSWITCH ─────────────────────────────────────────────────────
+
+const idParam = (v) => (/^\d{1,9}$/.test(String(v)) ? Number(v) : null);
+
+// GET /api/v1/gateways/held — the scope's deleted gateways that FreeSWITCH may still run (deployed, name
+// not released yet), plus released ones whose clean-up file could not be deleted. For the gateway screen's
+// "Deleted — still on FreeSWITCH" section. Tenant ADMIN: own tenant; SUPER_ADMIN: all, or the selected one.
+// reason (review F-L3): only a message written after the delete counts — every removal outcome writes one
+// (updated_at > deleted_at; the delete itself does not touch updated_at). An older one is a deploy's message
+// from before the delete, so a gateway not tried yet (e.g. deleted before D-2) gets a neutral reason.
+export const NOT_TRIED_REASON = 'Not removed from FreeSWITCH yet. Use "Remove from FreeSWITCH" to remove it and free its name.';
+export const listHeldGateways = asyncHandler(async (req, res) => {
+  const tenantId = effectiveTenantId(req);
+  const { rows } = await query(
+    `SELECT id, tenant_id, name, deleted_at, last_deployed_at,
+            CASE WHEN updated_at > deleted_at THEN deploy_message END AS deploy_message,
+            (runtime_released_at IS NOT NULL) AS cleanup_file_left
+       FROM sip_gateways
+      WHERE ($1::int IS NULL OR tenant_id = $1)
+        AND deleted_at IS NOT NULL AND last_deployed_at IS NOT NULL
+        AND (runtime_released_at IS NULL OR deploy_message = $2)
+      ORDER BY name, id`,
+    [tenantId, CLEANUP_FILE_LEFT]
+  );
+  res.json({ gateways: rows.map(r => ({ ...r, reason: r.deploy_message || NOT_TRIED_REASON })) });
+});
+
+// POST /api/v1/gateways/:id/remove-from-server — retry the removal of a DELETED gateway, by row id
+// (never by name, R-6). Idempotent: a gateway already released answers runtime 'released'.
+export const removeFromServerRoute = asyncHandler(async (req, res) => {
+  const tenantId = effectiveTenantId(req);
+  const id = idParam(req.params.id);
+  if (id == null) return res.status(404).json({ error: 'Gateway not found' });
+  const { rows: [gw] } = await query(
+    `SELECT id FROM sip_gateways
+      WHERE id = $1 AND ($2::int IS NULL OR tenant_id = $2) AND deleted_at IS NOT NULL`,
+    [id, tenantId]
+  );
+  if (!gw) return res.status(404).json({ error: 'Gateway not found' });
+  const r = await removeGatewaySafely(gw.id, { userId: req.user?.id });
+  res.json({ id: gw.id, ...r });
 });

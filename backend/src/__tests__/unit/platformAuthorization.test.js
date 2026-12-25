@@ -17,7 +17,7 @@ const handled = vi.hoisted(() => (req, res) => res.json({ reached: true }));
 const stubAll = vi.hoisted(() => (names) => Object.fromEntries(names.map(n => [n, handled])));
 vi.mock('../../controllers/ivrController.js', () => stubAll(['bindNumber','createFlow','deleteFlow','getFlowById','getVersion','listFlows','listVersions','publishFlow','unbindNumber','updateFlow','validateFlow']));
 vi.mock('../../controllers/ivrTemplates.js', () => ({ BUILTIN_IVR_TEMPLATES: {}, listTemplates: handled, createFromTemplate: handled }));
-vi.mock('../../controllers/gatewayController.js', () => stubAll(['createGateway','deleteGateway','deployGatewayRoute','listGateways','updateGateway']));
+vi.mock('../../controllers/gatewayController.js', () => stubAll(['createGateway','deleteGateway','deployGatewayRoute','listGateways','updateGateway','listHeldGateways','removeFromServerRoute']));
 vi.mock('../../controllers/deploymentController.js', () => stubAll(['listCategories', 'listAudio', 'scanAudio', 'uploadAudio', 'audioUploadMiddleware', 'deployAudio',
   'streamAudio', 'deleteAudio', 'listFlowStatus', 'previewDeploy', 'triggerDeploy', 'deployHistory', 'triggerRedeployAll', 'getDiagnostics', 'triggerReloadXml',
   'getPaths', 'getEslStatus', 'disableLegacyExtensionRoute']));
@@ -92,6 +92,7 @@ describe('SUPER_ADMIN is not blocked by ordinary role checks', () => {
   // Gateway changes reach live FreeSWITCH configuration: ADMIN and SUPER_ADMIN only (0-G1, owner direction D9).
   const GATEWAY_WRITES = [
     ['post', '/gateways'], ['put', '/gateways/1'], ['delete', '/gateways/1'], ['post', '/gateways/1/deploy'],
+    ['post', '/gateways/1/remove-from-server'], ['get', '/gateways/held'],   // D-2
   ];
   it.each(ROUTES)('%s %s reaches the handler', async (m, p) => {
     expect((await request(app)[m](p).set(as(SA)).send({})).status).toBe(200);

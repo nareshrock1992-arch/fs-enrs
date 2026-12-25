@@ -223,7 +223,8 @@ describe('W5/W6 — pipelines that stay unchanged (source checks)', () => {
   });
 
   it('W6: gateway files stay inside sip_profiles/external/<name>.xml', () => {
-    const s = src('../../services/gatewayDeployment.js');
+    // D-2: the path helper moved to gatewayRuntime.js (shared by deploy and the removal of a deleted gateway).
+    const s = src('../../services/gatewayRuntime.js');
     expect(s).toMatch(/path\.posix\.join\(fsPathService\.getSipProfileDir\(\),\s*'external',\s*`\$\{name\}\.xml`\)/);
   });
 });

@@ -8,90 +8,24 @@
  * second deployment path.
  */
 
-import path from 'path';
-import { fsPathService } from './freeSwitchPathService.js';
 import { generateGatewayXml, gatewayContentChecksum } from '../utils/gatewayXmlGenerator.js';
 import { eslCommand } from './eslService.js';
 import { query, withTransaction } from '../db/pool.js';
 import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
 import { writeGatewayFile, otherFileDefinesGateway } from './gatewayFileWriter.js';
 import { logger } from '../infrastructure/logger.js';
+import path from 'path';
+import {
+  DEPLOY_PROFILE, RELOADXML_OK, gatewayStatus, liveMatches, gatewayNameAllowed, gatewayFilePath,
+  withGatewayLocks, removeLoadedGateway, settleAfterRemoval, rescanProfile, verifyLoaded, loadGateway,
+} from './gatewayRuntime.js';
 
-// The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
-const DEPLOY_PROFILE = 'external';
-
-// D-1: how long to wait for FreeSWITCH to drop / load a gateway, and how often to look.
-// FreeSWITCH removes a gateway on its next profile tick (about 1–3 s measured), so the removal
-// wait has headroom for a busy switch.
-export const GATEWAY_REMOVE_WAIT_MS = 10000;
-export const GATEWAY_LOAD_WAIT_MS = 5000;
-export const GATEWAY_POLL_MS = 250;
-// After killgw of a registering gateway: time for FreeSWITCH to send its UN-REGISTER and delete it
-// (once-a-second gateway loop) before the new one exists. Otherwise the old expires=0 can reach the
-// carrier after the new REGISTER — same Contact — and remove the new binding (FreeSWITCH review R2-1).
-export const UNREGISTER_SETTLE_MS = 3000;
-const STATUS_TIMEOUT_MS = 3000;            // one "sofia status gateway" while polling
-// One gateway reload per SIP profile at a time (audit F3). A deploy of another gateway waits for
-// its turn without holding a database connection — it tries the locks again every GATEWAY_POLL_MS —
-// at most profileWaitMs; at most maxWaiting deploys wait in one backend process, more are refused
-// at once. A crashed backend releases the locks with its database connection. An object so tests
-// can change it.
-export const deployLimits = { profileWaitMs: 20000, maxWaiting: 3 };
-let waitingDeploys = 0;
-const PROFILE_BUSY = Symbol('profile busy');
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const RELOADXML_OK = /^\s*\+OK \[Success\]\s*$/;   // mod_commands: "+OK [%s]" with "Success" or the error
-
-// Names FreeSWITCH gives a meaning of its own: "killgw _all_" removes every gateway of the profile.
-const GATEWAY_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-export function gatewayNameAllowed(name) {
-  return typeof name === 'string' && GATEWAY_NAME_RE.test(name) && !/^_all_$/i.test(name);
-}
-
-async function waitFor(check, ms) {
-  const until = Date.now() + ms;
-  for (;;) {
-    if (await check()) return true;
-    if (Date.now() >= until) return false;
-    await new Promise(r => setTimeout(r, GATEWAY_POLL_MS));
-  }
-}
-
-/**
- * What FreeSWITCH is running for this gateway, from "sofia status gateway <name>"
- * (lines "Key<tab>Value"; an unknown gateway gives "Invalid Gateway!"). The password is not read.
- * Gateway names are global in FreeSWITCH: the gateway found may be in another SIP profile.
- */
-export function parseGatewayStatus(raw, name) {
-  const text = typeof raw === 'string' ? raw : '';
-  const field = (key) => {
-    const m = text.match(new RegExp(`^${key}[ \\t]+(\\S.*?)\\s*$`, 'm'));
-    return m ? m[1] : null;
-  };
-  const loaded = field('Name') === name;
-  return { loaded, raw: text, profile: field('Profile'), proxy: field('Proxy'), username: field('Username'),
-    realm: field('Realm'), state: field('State') };
-}
-
-async function gatewayStatus(name) {
-  return parseGatewayStatus(await eslCommand(`sofia status gateway ${name}`, STATUS_TIMEOUT_MS), name);
-}
-
-/** Do FreeSWITCH's live settings match the saved gateway (what generateGatewayXml writes)? */
-export function liveMatches(live, gw) {
-  if (!live.loaded) return false;
-  if (live.profile != null && live.profile !== DEPLOY_PROFILE) return false;
-  const proxy = `${gw.host}:${gw.port || 5060}`;
-  if (live.proxy !== `sip:${proxy}` && live.proxy !== proxy) return false;
-  if (live.username !== (gw.username || gw.name)) return false;
-  if (live.realm !== gw.host) return false;
-  if (live.state != null && (live.state === 'NOREG') === Boolean(gw.register)) return false;
-  return true;
-}
-
-function gatewayFilePath(name) {
-  return path.posix.join(fsPathService.getSipProfileDir(), 'external', `${name}.xml`);
-}
+// D-2 plan §3.2: the FreeSWITCH helpers, wait times and the lock rule live in gatewayRuntime.js (shared
+// with the removal of a deleted gateway); exported here as before.
+export {
+  GATEWAY_REMOVE_WAIT_MS, GATEWAY_LOAD_WAIT_MS, GATEWAY_POLL_MS, UNREGISTER_SETTLE_MS, deployLimits,
+  gatewayNameAllowed, parseGatewayStatus, liveMatches,
+} from './gatewayRuntime.js';
 
 function conflict(code, message) {
   return Object.assign(new Error(message), { status: 409, httpBody: { error: message, code } });
@@ -142,38 +76,17 @@ export async function deployGateway(gatewayId) {
   // checked (about 1–5 s; longer only when FreeSWITCH is slow, each ESL command being bounded by its
   // own timeout). Lock order: name, profile, then the shared server lock in deployLocked; Super
   // Admin server changes take only the server lock.
-  const until = Date.now() + deployLimits.profileWaitMs;
-  let waiting = false;
-  try {
-    for (;;) {
-      const result = await withTransaction(async (lockq) => {
-        const { rows: [lock] } = await lockq(
-          `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-deploy'), hashtext(lower($1))) AS ok`, [first.name]);
-        if (!lock?.ok) {
-          throw conflict('GATEWAY_DEPLOY_RUNNING', `Gateway "${first.name}" is being deployed already. Wait a few seconds and try again.`);
-        }
-        const { rows: [turn] } = await lockq(
-          `SELECT pg_try_advisory_xact_lock(hashtext('fs-enrs:gateway-reload'), hashtext($1)) AS ok`, [DEPLOY_PROFILE]);
-        if (!turn?.ok) return PROFILE_BUSY;
-        const gw = await deployableGateway(gatewayId, lockq);   // as it is now, not as it was before a wait
-        if (gw.name !== first.name) {
-          throw conflict('GATEWAY_DEPLOY_RUNNING',
-            `Gateway "${first.name}" was renamed while it waited to be deployed. Nothing was changed. Deploy it again.`);
-        }
-        return deployLocked(gw);
-      });
-      if (result !== PROFILE_BUSY) return result;
-      if (!waiting) {
-        if (waitingDeploys >= deployLimits.maxWaiting) throw profileBusy(first.name);
-        waitingDeploys++;
-        waiting = true;
-      }
-      if (Date.now() >= until) throw profileBusy(first.name);
-      await sleep(GATEWAY_POLL_MS);
+  return withGatewayLocks(first.name, async (lockq) => {
+    const gw = await deployableGateway(gatewayId, lockq);   // as it is now, not as it was before a wait
+    if (gw.name !== first.name) {
+      throw conflict('GATEWAY_DEPLOY_RUNNING',
+        `Gateway "${first.name}" was renamed while it waited to be deployed. Nothing was changed. Deploy it again.`);
     }
-  } finally {
-    if (waiting) waitingDeploys--;
-  }
+    return deployLocked(gw);
+  }, {
+    nameBusy: () => conflict('GATEWAY_DEPLOY_RUNNING', `Another change to gateway "${first.name}" is running (a deploy, or its removal from FreeSWITCH). Nothing was changed. Wait a few seconds and try again.`),
+    profileBusy: () => profileBusy(first.name),
+  });
 }
 
 async function recordRefusal(tq, gatewayId, r) {
@@ -201,8 +114,8 @@ async function previousGatewayRefusal(gw, tq) {
     [gw.name, gw.id]);
   if (held?.id == null) return null;
   return { code: 'PREVIOUS_GATEWAY_STILL_ON_SERVER', message:
-    `A deleted gateway named "${gw.name}" is still set up on FreeSWITCH. It must be removed from the server first; ` +
-    'deploy again after that. Until automatic clean-up is available, edit the existing gateway instead of deleting and adding it again, or use a different name.' };
+    `A deleted gateway named "${gw.name}" is still set up on FreeSWITCH. ` +
+    'Remove the deleted gateway from FreeSWITCH first (section "Deleted — still on FreeSWITCH"), then deploy again.' };
 }
 
 async function deployLocked(gw) {
@@ -370,36 +283,22 @@ async function deployLocked(gw) {
 
     let gone = true;
     let after = { loaded: false, raw: '' };
-    const look = async () => {
-      try { after = await gatewayStatus(gw.name); } catch { return false; }   // keep looking until the wait ends
-      return liveMatches(after, gw);
-    };
-    const settle = () => (before?.state !== 'NOREG' ? sleep(UNREGISTER_SETTLE_MS) : null);
-    const goneNow = () => waitFor(async () => {
-      try { return !(await gatewayStatus(gw.name)).loaded; } catch { return false; }
-    }, GATEWAY_REMOVE_WAIT_MS);
-    let settled = !refresh;
     try {
       if (refresh) {
         removed = true;                                    // also if killgw times out after FreeSWITCH ran it
-        await eslCommand(`sofia profile ${DEPLOY_PROFILE} killgw ${gw.name}`);
-        gone = await goneNow();
-        await settle();
-        settled = true;
+        // killgw → wait gone → settle (gatewayRuntime). A killgw that failed (timed out) may still have been
+        // run by FreeSWITCH: the removal wait and the 3 s un-REGISTER wait come first then too (review R2-1).
+        gone = await removeLoadedGateway(gw.name, before);
       }
     } finally {
-      // A killgw that failed (timed out) may still have been run by FreeSWITCH: the removal wait and
-      // the 3 s un-REGISTER wait come first here too (review R2-1). Then the rescan always runs, so
-      // the gateway is never left removed.
-      if (!settled) { await goneNow(); await settle(); }
-      await eslCommand(`sofia profile ${DEPLOY_PROFILE} rescan`);
+      // The rescan always runs, so the gateway is never left removed.
+      await rescanProfile();
     }
-    await waitFor(look, GATEWAY_LOAD_WAIT_MS);
+    after = await verifyLoaded(gw, { last: after });
     if (refresh && !after.loaded) {
       gone = true;                                                          // removed late: load it now
-      await settle();
-      await eslCommand(`sofia profile ${DEPLOY_PROFILE} rescan`);
-      await waitFor(look, GATEWAY_LOAD_WAIT_MS);
+      await settleAfterRemoval(before);
+      after = await loadGateway(gw, { last: after });
     }
     verifyRaw = after.raw;
     if (refresh && !gone && after.loaded) {
