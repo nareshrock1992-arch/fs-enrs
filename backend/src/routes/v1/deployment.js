@@ -60,11 +60,13 @@ router.get('/flows/:uuid/history',    adminOrOp, deployHistory);
 router.post('/redeploy-all',          superAdminOnly, triggerRedeployAll);
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
+// SUPER_ADMIN only (0a): the results show the phone server's ESL host:port, its file
+// paths and every tenant's dialplan extensions (conflict scan).
 
-router.get('/diagnostics',            adminOrOp, getDiagnostics);
+router.get('/diagnostics',            superAdminOnly, getDiagnostics);
 router.post('/diagnostics/reloadxml', superAdminOnly, triggerReloadXml);
-router.get('/diagnostics/paths',      adminOrOp, getPaths);
-router.get('/diagnostics/esl',        adminOrOp, getEslStatus);
+router.get('/diagnostics/paths',      superAdminOnly, getPaths);
+router.get('/diagnostics/esl',        superAdminOnly, getEslStatus);
 router.post('/diagnostics/disable-legacy-extension', superAdminOnly, disableLegacyExtensionRoute);
 
 export default router;
