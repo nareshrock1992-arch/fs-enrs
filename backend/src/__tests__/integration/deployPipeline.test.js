@@ -41,6 +41,7 @@ vi.mock('../../services/eslService.js', async (importOriginal) => {
     connect: vi.fn(),
     eslCommand: vi.fn(async (cmd) => {
       if (cmd === 'reloadxml') return eslState.reloadxmlResult;
+      if (cmd.startsWith('lua ~')) return 'yes';   // 0c: FreeSWITCH has FS_INTERNAL_KEY
       return '';
     }),
     verifyExtensionLoaded: vi.fn(async (extensionName) => ({

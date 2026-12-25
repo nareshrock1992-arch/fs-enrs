@@ -28,12 +28,22 @@ const REVIEWED = {
   'src/controllers/deploymentController.js': 2,            // IVR audio copy into the sounds dir
   'src/controllers/mediaLibraryController.js': 3,          // media library audio
   'src/services/campaignEngine.js': 2,                     // TTS audio cache
-  'src/services/deploymentEngine.js': 7,                   // IVR pipeline: ivr_executor.lua + enrs_ivr.xml only (W5)
   'src/services/diagnosticsService.js': 1,                 // disable-legacy-extension: guarded (W4)
-  'src/services/gatewayFileWriter.js': 12,                 // sip_profiles/external/<gateway>.xml only: open private temp 'wx', write, fchown to FS_GID, fchmod 0640 (via the handle), rename, unlink own temp, sweep own stale temps (W6; 0-G1 Stage C, reviewed 2026-12-24)
+  // 0c (C-D1, 2026-12-25): the 0-G1 gateway writer generalised; gatewayFileWriter.js (0 now) and the IVR pipeline
+  // (deploymentEngine.js, was 7; ivrFiles.js) write only through it. Files: sip_profiles/external/<gateway>.xml,
+  // <dialplan target>/enrs_ivr.xml, <scripts>/ivr_executor.lua and their own temp / backup names.
+  'src/services/managedFileWriter.js': 20,                 // open private temp 'wx', write, fchown to FS_GID, fchmod (via the handle), rename, unlink own temp, sweep own stale temps (W6; 0-G1 Stage C, reviewed 2026-12-24)
                                                            // + D-2 (reviewed 2026-12-25, security): rename the checked gateway file aside to its own .<name>.xml.<ms>.<hex>.removed backup, put it back (link that fails on any existing entry, rename fallback, unlink of the second name), unlink its own backup after the release
+                                                           // + 0c: hard-link backup of the checked file (.<name>.<ms>.<hex>[.legacy].bak; 'wx' 0600 copy where links fail), unlink of that backup when nothing was written, restore (temp → rename; unlink of a new file that had no predecessor), pruning of own old .bak backups
   'src/services/mediaDependencyService.js': 3,             // media quarantine moves
   'src/services/piperClient.js': 1,                        // TTS audio
+};
+
+// Reviewed ESL commands that run code on the FreeSWITCH host. Count = lines.
+const REVIEWED_ESL = {
+  // 0c (C-D2, 2026-12-25): fixed inline Lua that only reports whether FS_INTERNAL_KEY is set ("yes"/"no");
+  // no input, no file access, the key itself never leaves FreeSWITCH.
+  'src/services/ivrFiles.js': 1,
 };
 
 function walk(dir, out = []) {
@@ -73,7 +83,7 @@ describe('file-write call sites', () => {
     expect(scan(EXEC_CALL)).toEqual(REVIEWED_EXEC);
   });
 
-  it('no ESL command runs a program or script on the FreeSWITCH host', () => {
-    expect(scan(ESL_WRITE)).toEqual({});
+  it('no ESL command runs a program or script on the FreeSWITCH host (except the reviewed list)', () => {
+    expect(scan(ESL_WRITE)).toEqual(REVIEWED_ESL);
   });
 });

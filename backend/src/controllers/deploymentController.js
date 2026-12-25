@@ -409,7 +409,8 @@ export const triggerDeploy = asyncHandler(async (req, res) => {
     deployedBy: req.user.id,
     tenantId,
   });
-  const status = report.status === 'success' ? 200 : 422;
+  // 0c (C-D4): "written, not loaded" (FreeSWITCH did not answer the reload) is 202, not a success.
+  const status = report.status === 'success' ? 200 : report.status === 'written_not_loaded' ? 202 : 422;
   res.status(status).json(report);
 });
 
@@ -429,8 +430,8 @@ export const deployHistory = asyncHandler(async (req, res) => {
 
 /** POST /deployment/redeploy-all */
 export const triggerRedeployAll = asyncHandler(async (req, res) => {
-  const result = await redeployAll();
-  res.json(result);
+  const result = await redeployAll({ userId: req.user?.id ?? null });
+  res.status(result.status === 'failed' ? 422 : result.status === 'written_not_loaded' ? 202 : 200).json(result);
 });
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────

@@ -72,11 +72,13 @@ function makeSession({ vars = {}, digits = [], readyAfter = Infinity } = {}) {
  *   files       optional map of path -> file text. When given, io.open (read) and
  *               dofile read from this map instead of the disk (a missing path is
  *               "No such file"), e.g. to load fs-cc's cc_hours.lua and hours files.
+ *   internalKey FreeSWITCH's FS_INTERNAL_KEY environment value, read by the executor with os.getenv
+ *               (0c, C-D2: the key is never written into the generated file); null = not set
  * @returns { calls, vars, logs, httpLog }
  */
 export function runExecutor({
   graph, vars = {}, http = {}, digits = [], now = 1_000_000,
-  advanceOnPoll = 0, readyAfter = Infinity, globalVars = {}, files = null,
+  advanceOnPoll = 0, readyAfter = Infinity, globalVars = {}, files = null, internalKey = 'test-env-key',
 } = {}) {
   const { session, calls, state } = makeSession({ vars, digits, readyAfter });
   const logs = [];
@@ -153,6 +155,8 @@ export function runExecutor({
     os.time    = function() return H:clock() end
     os.execute = function() return 0 end
     os.remove  = function() return true end
+    -- Pure Lua (a JS null would arrive as a truthy userdata): only FS_INTERNAL_KEY is set.
+    os.getenv  = function(k) if k == "FS_INTERNAL_KEY" then return ${internalKey == null ? 'nil' : JSON.stringify(String(internalKey))} end return nil end
   `;
   const fileBootstrap = files ? `
     local H = __harness
@@ -173,7 +177,7 @@ export function runExecutor({
     throw new Error('harness bootstrap failed: ' + to_jsstring(lua.lua_tostring(L, -1)));
   }
 
-  const src = generateIvrExecutorLua({ apiBase: 'http://127.0.0.1:4100', apiKey: 'test', piperUrl: '' });
+  const src = generateIvrExecutorLua({ apiBase: 'http://127.0.0.1:4100', piperUrl: '' });
   const loadStatus = lauxlib.luaL_loadstring(L, to_luastring(src));
   if (loadStatus !== lua.LUA_OK) {
     const err = to_jsstring(lua.lua_tostring(L, -1));

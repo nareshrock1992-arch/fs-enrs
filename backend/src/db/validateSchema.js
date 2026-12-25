@@ -48,6 +48,11 @@ const REQUIRED = {
   sip_gateway_versions: [
     'id', 'gateway_id', 'tenant_id', 'version', 'snapshot', 'file_name', 'checksum', 'outcome',
   ],
+  // Migration 056 (0c IVR files on the managed-file writer): the IVR deploy records its state here.
+  fs_managed_files: [
+    'id', 'server_id', 'module', 'kind', 'file_path', 'checksum', 'state', 'backup_path', 'message',
+    'deployed_by', 'deployed_at', 'updated_at',
+  ],
 };
 
 export async function validateSchema() {

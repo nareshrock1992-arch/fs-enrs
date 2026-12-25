@@ -19,13 +19,17 @@ function StatusChip({ status }) {
     fail:    { icon: XCircle,       cls: 'bg-red-500/15   text-red-400    border-red-500/20',     label: 'FAIL' },
     success: { icon: CheckCircle,   cls: 'bg-green-500/15 text-green-500  border-green-500/20',   label: 'OK'   },
     failed:  { icon: XCircle,       cls: 'bg-red-500/15   text-red-400    border-red-500/20',     label: 'FAIL' },
-    partial: { icon: AlertTriangle, cls: 'bg-amber-500/15 text-amber-500  border-amber-500/20',   label: 'PARTIAL'},
+    // 0c: a deploy whose files were written while FreeSWITCH did not answer the reload (stored as 'partial').
+    partial: { icon: AlertTriangle, cls: 'bg-amber-500/15 text-amber-500  border-amber-500/20',   label: 'NOT LOADED',
+               title: 'Files written, not loaded: FreeSWITCH did not answer. Deploy again when it is connected.' },
+    written_not_loaded: { icon: AlertTriangle, cls: 'bg-amber-500/15 text-amber-500  border-amber-500/20', label: 'NOT LOADED',
+               title: 'Files written, not loaded: FreeSWITCH did not answer. Deploy again when it is connected.' },
     pending: { icon: Clock,         cls: 'bg-surface-hover text-text-muted border-surface-border', label: 'PENDING'},
   };
   const cfg = map[status] || map.pending;
   const Icon = cfg.icon;
   return (
-    <span className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-full border font-medium ${cfg.cls}`}>
+    <span title={cfg.title} className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-full border font-medium ${cfg.cls}`}>
       <Icon size={9} /> {cfg.label}
     </span>
   );
@@ -35,6 +39,15 @@ function fmtDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
   return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+// 0c: the deploy result in plain words.
+function deployResultTitle(report) {
+  if (report.status === 'success') return 'Deployment succeeded';
+  if (report.status === 'written_not_loaded') return 'Files written, not loaded (FreeSWITCH did not answer)';
+  if (report.outcome === 'refused') return 'Deployment refused: nothing was changed';
+  if (report.outcome === 'failed_restored') return 'Deployment failed: the previous IVR files were put back';
+  return 'Deployment failed';
 }
 
 // ── Deployment Status Badge (for flows) ──────────────────────────────────────
@@ -372,7 +385,8 @@ export default function DeploymentDashboard() {
       setReport(r);
       loadFlows();
     } catch (e) {
-      setReport({ status: 'failed', errors: [e.message], steps: [], warnings: [] });
+      // A refused or failed deploy answers 422 with its report (plain-words reason, restored files).
+      setReport(Array.isArray(e.data?.steps) ? e.data : { status: 'failed', errors: [e.message], steps: [], warnings: [] });
     } finally {
       setDeploying(d => ({ ...d, [uuid]: false }));
     }
@@ -414,14 +428,20 @@ export default function DeploymentDashboard() {
       {/* Deploy report */}
       {report && (
         <div className={`px-4 py-3 rounded-lg border ${
-          report.status === 'success' ? 'bg-green-500/10 border-green-500/20' : 'bg-red-500/10 border-red-500/20'
+          report.status === 'success' ? 'bg-green-500/10 border-green-500/20'
+            : report.status === 'written_not_loaded' ? 'bg-amber-500/10 border-amber-500/20'
+            : 'bg-red-500/10 border-red-500/20'
         }`}>
           <div className="flex items-center justify-between mb-2">
             <p className={`text-xs font-bold flex items-center gap-1.5 ${
-              report.status === 'success' ? 'text-green-500' : 'text-red-400'
+              report.status === 'success' ? 'text-green-500'
+                : report.status === 'written_not_loaded' ? 'text-amber-500'
+                : 'text-red-400'
             }`}>
-              {report.status === 'success' ? <CheckCircle size={13} /> : <XCircle size={13} />}
-              Deployment {report.status === 'success' ? 'succeeded' : 'failed'}
+              {report.status === 'success' ? <CheckCircle size={13} />
+                : report.status === 'written_not_loaded' ? <AlertTriangle size={13} />
+                : <XCircle size={13} />}
+              {deployResultTitle(report)}
             </p>
             <button onClick={() => setReport(null)} className="text-text-muted hover:text-text-primary text-[10px]">Dismiss</button>
           </div>
