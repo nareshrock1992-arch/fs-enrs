@@ -20,8 +20,8 @@ function escapeXml(s) {
     .replace(/'/g,  '&apos;');
 }
 
-// The file without its "Generated: <time>" line.
-const gatewayBody = (x) => String(x).replace(/^ {2}Generated: [^\n]*\n/m, '');
+// The file without its "Generated: <time>" line. (0-G2: also the input of the keyed fingerprint.)
+export const gatewayBody = (x) => String(x).replace(/^ {2}Generated: [^\n]*\n/m, '');
 
 /**
  * Same gateway file apart from its "Generated: <time>" line? (D-1: an unchanged gateway is not

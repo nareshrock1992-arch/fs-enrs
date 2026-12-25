@@ -141,7 +141,7 @@ export const adopt = asyncHandler(async (req, res) => {
     await tq(`UPDATE freeswitch_servers SET adopted_at = now(), updated_at = now() WHERE id = $1`, [srv.id]);
     const count = k => inventory.files.filter(f => f.kind === k).length;
     await writeAudit(tq, req.user.id, srv.adopted_at ? 'fs_server_readopted' : 'fs_server_adopted', 'freeswitch_server', srv.id, {
-      legacy: count('legacy'), edited: count('edited'), customer: count('customer'), missing: inventory.missing.length,
+      legacy: count('legacy'), edited: count('edited'), unknown: count('unknown'), customer: count('customer'), missing: inventory.missing.length,
     });
   });
   res.json({ ...(await status()), inventory });

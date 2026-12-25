@@ -12,7 +12,8 @@
  *  GW-6  SUPER_ADMIN All Tenants / selected tenant, tenant ADMIN isolation, invalid ids (GOVERNANCE §8)
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { randomBytes } from 'crypto';
 import { tmpdir } from 'os';
 import path from 'path';
 
@@ -25,6 +26,9 @@ process.env.FS_DIALPLAN_DIR  = path.join(scratch, 'dialplan').replace(/\\/g, '/'
 process.env.FS_SCRIPT_DIR    = path.join(scratch, 'scripts').replace(/\\/g, '/');
 process.env.FS_SOUND_DIR     = path.join(scratch, 'sounds').replace(/\\/g, '/');
 process.env.FS_RECORDING_DIR = path.join(scratch, 'recordings').replace(/\\/g, '/');
+// 0-G2: a new trunk password is stored encrypted and needs the key file; a generated test key, never a real one.
+writeFileSync(path.join(scratch, 'gateway.key'), randomBytes(32).toString('hex'), { mode: 0o400 });
+process.env.GATEWAY_KEY_FILE = path.join(scratch, 'gateway.key');
 
 // The deploy service writes FreeSWITCH files and talks to ESL; WP1 only tests the API in front of it.
 const deployGateway = vi.fn(async () => ({ status: 'success' }));

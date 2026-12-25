@@ -35,11 +35,12 @@ const REQUIRED = {
   ],
   // Migration 057 (0e tenant audit): every audit writer names this column, so new code must not run without it.
   audit_logs: ['id', 'action', 'entity_type', 'details', 'created_at', 'tenant_id'],
-  // Migrations 054 (0-G1 gateway safety) and 055 (global gateway names): new code must not run without them.
+  // Migrations 054 (0-G1 gateway safety), 055 (global gateway names) and 059 (0-G2 encrypted trunk
+  // passwords): new code must not run without them.
   sip_gateways: [
     'id', 'tenant_id', 'name', 'host', 'password', 'is_active', 'is_default_outbound', 'deleted_at',
     'sip_profile', 'deploy_state', 'deploy_message', 'deployed_file', 'deployed_checksum', 'config_version',
-    'name_key', 'runtime_released_at',
+    'name_key', 'runtime_released_at', 'password_enc',
   ],
   freeswitch_servers: [
     'id', 'name', 'deployment_model', 'connection_mode', 'adopted_at', 'deleted_at',

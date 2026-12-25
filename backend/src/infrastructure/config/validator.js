@@ -65,6 +65,15 @@ const RULES = [
     message: 'ESL_PASSWORD is the public engine default. Change before Internet-facing deployment.',
     severity: 'warn', // Never fatal — valid on many on-prem deployments
   },
+
+  // 0-G2: key file for the encrypted SIP trunk passwords. Optional, never fatal: without it the backend
+  // starts and calls work; only saving a new trunk password and deploying an encrypted-only one are refused.
+  {
+    key: 'GATEWAY_KEY_FILE',
+    required: false,
+    message: 'Without it, new SIP trunk passwords cannot be saved. Point it to a file with 64 hex characters (openssl rand -hex 32), mode 0400.',
+    severity: 'warn',
+  },
 ];
 
 // ── Validation logic ─────────────────────────────────────────────────────────

@@ -8,7 +8,8 @@
  * second deployment path.
  */
 
-import { generateGatewayXml, gatewayContentChecksum } from '../utils/gatewayXmlGenerator.js';
+import { generateGatewayXml } from '../utils/gatewayXmlGenerator.js';
+import { gatewayXmlInput, deployKeyRefusal, storedGatewayChecksum, gatewayChecksumMatches } from './gatewayPassword.js';
 import { eslCommand } from './eslService.js';
 import { query, withTransaction } from '../db/pool.js';
 import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
@@ -120,6 +121,20 @@ async function previousGatewayRefusal(gw, tq) {
 
 async function deployLocked(gw) {
   const gatewayId = gw.id;
+  // 0-G2: the generator input with the plain password resolved, first of all: a password that exists only
+  // encrypted and cannot be read (key missing, other key) refuses the deploy before FreeSWITCH is asked
+  // anything and before any file is written. Never a file without its password.
+  let xmlInput;
+  try {
+    xmlInput = gatewayXmlInput(gw);
+  } catch (err) {
+    const r = deployKeyRefusal(err);
+    if (!r) throw err;
+    logger.warn({ module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name, code: err.code },
+      'Gateway deploy refused: the stored trunk password cannot be read');
+    await recordRefusal(query, gatewayId, r);
+    throw conflict(r.code, r.message);
+  }
   // M-1 first: until the server is set up (and on model A, the profile approved), FreeSWITCH is
   // not even asked. Checked again under the lock below, before the file is written.
   const early = await withTransaction(async (tq) => {
@@ -152,8 +167,10 @@ async function deployLocked(gw) {
   // The check and the file write run under the server lock (shared), so a Super Admin cannot
   // withdraw the approval or change the server in between. The lock is released before the
   // FreeSWITCH reload, which can take seconds.
-  const xml = generateGatewayXml(gw);
-  const checksum = gatewayContentChecksum(xml);   // what FreeSWITCH should run (fix round 2, H1)
+  const xml = generateGatewayXml(xmlInput);
+  // What FreeSWITCH should run (fix round 2, H1). 0-G2 Stage A: still today's plain SHA-256, so a rollback
+  // to older code or a key rotation never makes the gateway look changed. TODO(0-G2 Stage B): keyed.
+  const checksum = storedGatewayChecksum(xml);
   const filePath = gatewayFilePath(gw.name);
   let written = null;
   const refusal = await withTransaction(async (tq) => {
@@ -262,7 +279,8 @@ async function deployLocked(gw) {
     // judging by the file, the next deploy would skip the refresh, and a password or
     // caller-id-in-from change, which "sofia status" does not show, would be reported as applied.
     // Gateways deployed by an earlier FS-ENRS version have no checksum: they are refreshed once.
-    const pending = Boolean(written.changed || gw.deployed_checksum !== checksum);
+    // 0-G2: plain and keyed (current or previous key) fingerprints both count (Stage B switches the writer).
+    const pending = Boolean(written.changed || !gatewayChecksumMatches(xml, gw.deployed_checksum));
     const refresh = Boolean(before?.loaded && written.existed && (pending || failing || !liveMatches(before, gw)));
 
     // Audit F1: FreeSWITCH reads the XML first, before anything is removed. When any XML file on

@@ -51,6 +51,15 @@ export const config = {
 
   fs: fsConfig,
 
+  // 0-G2: key file for SIP trunk passwords stored encrypted (services/secretBox.js). Optional — the
+  // backend starts without it; then new trunk passwords cannot be saved and encrypted-only ones cannot
+  // be deployed. The file holds 64 hex characters (openssl rand -hex 32), readable only by the backend.
+  // GATEWAY_KEY_FILE_OLD: the previous key during a rotation (npm run gateway:rekey).
+  gatewaySecrets: {
+    keyFile:    process.env.GATEWAY_KEY_FILE     || '',
+    oldKeyFile: process.env.GATEWAY_KEY_FILE_OLD || '',
+  },
+
   freeswitch: {
     // URL that FreeSWITCH Lua scripts use to reach this backend
     apiUrl:         process.env.ENRS_API_URL       || `http://127.0.0.1:${Number(process.env.PORT) || 4100}`,
