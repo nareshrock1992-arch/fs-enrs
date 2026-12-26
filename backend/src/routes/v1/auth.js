@@ -1,11 +1,15 @@
 import { Router } from 'express';
 import rateLimit  from 'express-rate-limit';
-import { requireAuth, requireAuthSelf } from '../../middleware/auth.js';
+import jwt        from 'jsonwebtoken';
+import { requireAuth } from '../../middleware/auth.js';
 import * as ctrl from '../../controllers/authController.js';
+import { isSid } from '../../services/sessionService.js';
+import { config } from '../../config/index.js';
+import { JWT_VERIFY_OPTIONS } from '../../middleware/auth.js';
 
 const router = Router();
 
-const loginLimiter = rateLimit({
+export const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,  // 15 minutes
   max: 10,
   message: { error: 'Too many login attempts, please try again later' },
@@ -13,11 +17,34 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// 0d: refresh has its own limit (before: only the global 300/min). Counted PER SESSION, not per address: behind
+// nginx a whole floor shares one address, and after a restart every tab refreshes at once. The bucket is the sid in
+// the refresh cookie, taken only from a cookie signed with the server's refresh key (expiry ignored: an expired
+// cookie still names its session). A forged or unreadable cookie → per address, so nobody can push requests into
+// another session's bucket. A session refreshes about every 15 min per tab (plus socket re-authentication), so 30 per
+// 5 min is generous for one person and still stops a replay loop.
+export function refreshLimitKey(req) {
+  try {
+    const sid = jwt.verify(String(req.cookies?.refresh_token ?? ''), config.jwt.refreshSecret,
+      { ...JWT_VERIFY_OPTIONS, ignoreExpiration: true })?.sid;
+    if (isSid(sid)) return `sid:${sid.toLowerCase()}`;
+  } catch { /* forged, unreadable or missing cookie: fall back to the address */ }
+  return `ip:${req.ip}`;
+}
+export const refreshLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 30,
+  keyGenerator: refreshLimitKey,
+  message: { error: 'Too many session refreshes, please try again shortly', code: 'rate_limited' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 router.post('/login',           loginLimiter, ctrl.login);
-router.post('/refresh',         ctrl.refresh);
-// Logout only clears the caller's own refresh token, so it stays available to an
-// account without a tenant (least privilege: /me and change-password do not).
-router.post('/logout',          requireAuthSelf, ctrl.logout);
+router.post('/refresh',         refreshLimiter, ctrl.refresh);
+// Logout ends the session named by the refresh cookie (or by a valid access token when there is no cookie), so it
+// works with an expired access token and for an account without a tenant. No other route is reachable that way.
+router.post('/logout',          ctrl.logout);
 router.get( '/me',              requireAuth, ctrl.me);
 router.post('/change-password', requireAuth, ctrl.changePassword);
 

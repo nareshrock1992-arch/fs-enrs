@@ -17,6 +17,9 @@ vi.mock('../../services/eslService.js', () => ({
   eslStatus: () => ({ connected: false }), confList: vi.fn(), confKick: vi.fn(), confMute: vi.fn(), confUnmute: vi.fn(), confPlay: vi.fn(),
 }));
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');
 const auditRouter = (await import('../../routes/v1/audit.js')).default;

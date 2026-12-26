@@ -33,6 +33,9 @@ vi.mock('../../infrastructure/index.js', () => {
   return { logger: { info: rec('info'), warn: rec('warn'), error: rec('error'), debug: rec('debug') } };
 });
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const fscc = await import('../../services/fsccClient.js');
 const { syncScheduleUsage, buildEnrsUsage, businessHoursScheduleIds, scheduleStartupUsageSync, STARTUP_SYNC_DELAY_MS } = await import('../../services/scheduleUsageSync.js');

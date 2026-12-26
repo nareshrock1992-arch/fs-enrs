@@ -12,6 +12,18 @@ The server validates the token via `requireAuth` equivalent in `socketService.js
 **Namespace:** Default (`/`)  
 **Broadcast:** `emitInternal(event, data)` — broadcasts to **all** authenticated sockets (no room-based filtering, tenant filtering is done client-side or by data shape).
 
+**Sessions (0d, 2026-12-26):** the client sends `authenticate { token }`; the server checks the token (HS256) **and its session**
+(`user_sessions`), then joins `authenticated`, `user:<id>`, `role:<role>`, `tenant:<id>` and `session:<sid>`.
+
+| Server → client | When | Client does |
+|---|---|---|
+| `authenticated { userId, role }` | session live | — |
+| `auth.error "Invalid token"` / `"No token"` / `"Tenant context required"` | bad, expired or missing token; also at token expiry | get a fresh token from the page's shared refresh, authenticate again |
+| `client:revoked { reason }` then disconnect | the session ended (`signed_out`: sign-out in another tab of this browser; cut-off, idle, maximum, refresh re-use); `reason` = `ended` \| `signed_out` \| `expired` \| `idle` \| `revoked` \| `no_session` | sign in again (no automatic reconnect) |
+| `auth.unavailable` (no payload) | the session could not be checked (database unreachable) | keep the session, retry with back-off |
+
+A socket whose check passed just before its session ended is still cut off: ended session ids are remembered for one access-token lifetime and checked right before and after joining. Revocations reach sockets through the in-memory adapter: one backend process. With a second instance, its sockets would only lose access at token expiry (≤ 15 min).
+
 ---
 
 ## Frontend Listener Registration

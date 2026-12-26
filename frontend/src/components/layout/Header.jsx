@@ -14,7 +14,9 @@ export default function Header({ onMenuToggle, menuOpen }) {
   const navigate = useNavigate();
 
   async function handleLogout() {
-    try { await api.logout(); } catch {}
+    // 503: the server could not sign out; stay signed in (the notice under the header says why).
+    const r = await api.logout().catch(() => null);
+    if (r?.unavailable) return;
     logout();
     navigate('/login');
   }

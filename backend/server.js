@@ -34,6 +34,7 @@ import { fsPathService } from './src/services/freeSwitchPathService.js';
 import { scanRecordingDirectory } from './src/controllers/recordingController.js';
 import { initSocket }  from './src/services/socketService.js';
 import { startEngine, stopEngine, onCallAnswer, onCallHangup } from './src/services/campaignEngine.js';
+import { startSessionJobs, stopSessionJobs } from './src/services/sessionService.js';
 import v1Routes        from './src/routes/v1/index.js';
 import internalRoutes  from './src/routes/internal/index.js';
 import { internalAuth, internalRateLimit } from './src/middleware/internalAuth.js';
@@ -51,6 +52,13 @@ import { reconcileConfigSecretsAtStartup } from './platform/configuration/secret
 const app    = express();
 const server = http.createServer(app);
 
+// ── Reverse proxy (optional, default off) ────────────────────
+// TRUST_PROXY unset = unchanged (req.ip is the direct peer, e.g. nginx). Set it only when the backend is reachable
+// ONLY through your proxy: a hop count 1–5 or loopback / uniquelocal / linklocal (validated in config: anything else
+// is ignored with a warning). Then the session IP, audit IP and per-address rate limits use the client address from
+// X-Forwarded-For. Owner decision.
+if (config.trustProxy !== undefined) app.set('trust proxy', config.trustProxy);
+
 // ── Socket.IO ────────────────────────────────────────────────
 initSocket(server);
 
@@ -61,6 +69,10 @@ app.use(helmet());
 app.use(cors({
   origin:      config.cors.origins,
   credentials: true,
+  // 0d: allowed request headers are reflected from the preflight (cors default), which already admits
+  // X-User-Active; an explicit list would narrow what API clients may send today. The session end time must
+  // be readable by the browser.
+  exposedHeaders: ['X-Session-Expires-At'],
 }));
 
 // ── Body parsing ─────────────────────────────────────────────
@@ -397,6 +409,8 @@ async function start() {
   // (not at module load time) so that scripts/tests that import eslService
   // don't inherit intervals that outlive their pool.
   startBackgroundJobs();
+  // 0d: every 10 min end expired / idle sessions (audited); daily purge of session history older than 90 days.
+  startSessionJobs();
 
   // M4c: resend the business-hours schedule usage to fs-cc once, ~30 s after start
   // (fail-soft, single attempt; skipped when FSCC_* is not configured).
@@ -443,6 +457,7 @@ async function start() {
   const gracefulShutdown = async (signal) => {
     console.log(`[boot] ${signal} received — shutting down gracefully`);
     stopEngine();
+    stopSessionJobs();
     // Disconnect Redis client (Sprint 0 infrastructure)
     try {
       const { disconnect: redisDisconnect } = await import('./src/infrastructure/redis/client.js');

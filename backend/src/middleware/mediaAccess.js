@@ -20,7 +20,11 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { query } from '../db/pool.js';
 import { effectiveTenantId, hasTenantContext, TENANT_CONTEXT_REQUIRED } from './tenantScope.js';
-import { requireAuthOrToken } from './auth.js';
+import { requireAuthOrToken, JWT_VERIFY_OPTIONS } from './auth.js';
+import { checkAccess, revokedBody, UNAVAILABLE_BODY } from '../services/sessionService.js';
+import { logger } from '../infrastructure/logger.js';
+
+const log = logger.forModule('auth');
 
 export const MEDIA_ACCESS_TTL_SEC = 3600;          // long enough to seek through a long recording
 export const MEDIA_ACCESS_PURPOSES = ['stream', 'download'];
@@ -41,7 +45,8 @@ export function signMediaAccess({ user, resource, id, purpose }) {
   if (!RESOURCES[resource]) throw new Error(`unknown media resource: ${resource}`);
   if (!MEDIA_ACCESS_PURPOSES.includes(purpose)) throw new Error(`unknown media purpose: ${purpose}`);
   return jwt.sign(
-    { typ: 'media-access', sub: String(user.id ?? ''), role: user.role, tid: user.tenantId ?? null },
+    // 0d (D0d-6): the link carries the session id and is refused once that session has ended.
+    { typ: 'media-access', sub: String(user.id ?? ''), role: user.role, tid: user.tenantId ?? null, sid: user.sid ?? null },
     signingKey(),
     { audience: audience(resource, id, purpose), issuer: ISSUER, expiresIn: MEDIA_ACCESS_TTL_SEC },
   );
@@ -55,19 +60,32 @@ export function requireMediaAccess(resource, purpose) {
   return (req, res, next) => {
     const sig = req.query?.sig;
     if (!sig) return requireAuthOrToken(req, res, next);
+    let p;
     try {
-      const p = jwt.verify(String(sig), signingKey(), {
-        audience: audience(resource, req.params.id, purpose), issuer: ISSUER,
+      p = jwt.verify(String(sig), signingKey(), {
+        ...JWT_VERIFY_OPTIONS, audience: audience(resource, req.params.id, purpose), issuer: ISSUER,
       });
       if (p.typ !== 'media-access') throw new Error('wrong token type');
-      req.user = { id: p.sub ? Number(p.sub) || p.sub : null, role: p.role, tenantId: p.tid ?? null, viaMediaSignature: true };
-      // Same fail-closed rule as requireAuth: a signature for an identity without a
-      // tenant (non-SUPER_ADMIN) never reaches the tenant-scoped handler.
-      if (!hasTenantContext(req.user)) return res.status(403).json(TENANT_CONTEXT_REQUIRED);
-      return next();
     } catch (err) {
       return res.status(401).json({ error: err.name === 'TokenExpiredError' ? 'Media link expired' : 'Invalid media link' });
     }
+    const claims = { id: p.sub ? Number(p.sub) || p.sub : null, role: p.role, tenantId: p.tid ?? null, sid: p.sid };
+    // Same fail-closed rule as requireAuth: a signature for an identity without a
+    // tenant (non-SUPER_ADMIN) never reaches the tenant-scoped handler.
+    if (!hasTenantContext(claims)) return res.status(403).json(TENANT_CONTEXT_REQUIRED);
+    // 0d (D0d-6): the link works only while the session that asked for it is live (no sid → refused).
+    return checkAccess(claims, { active: false })
+      .then((result) => {
+        if (!result.ok) {
+          return res.status(401).json({ ...revokedBody(result.reason), error: 'This media link is no longer valid. Please sign in again.' });
+        }
+        req.user = { ...result.user, viaMediaSignature: true };
+        return next();
+      })
+      .catch((err) => {
+        log.error('Session check failed — media request refused (503)', { code: err.code, message: err.message });
+        res.status(503).json(UNAVAILABLE_BODY);
+      });
   };
 }
 

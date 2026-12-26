@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { authenticateSocket, deauthenticateSocket } from '../api/socket.js';
 import { isTokenExpired, refreshAccessToken } from '../api/client.js';
+import { forgetEndReason, noteEndReason, clearSessionState, resetSignOut } from '../api/session.js';
 
 const TOKEN_KEY         = 'enrs_token';
 const USER_KEY          = 'enrs_user';
@@ -36,6 +37,8 @@ export const useAuthStore = create((set) => ({
     localStorage.setItem(USER_KEY, JSON.stringify(user));
     // Clear any previously selected tenant on fresh login
     localStorage.removeItem(ACTIVE_TENANT_KEY);
+    forgetEndReason();
+    resetSignOut();
     // Live events are per identity: a socket opened before sign-in has no rooms yet.
     authenticateSocket(token);
     set({ token, user, activeTenantId: null, activeTenantName: null });
@@ -43,6 +46,7 @@ export const useAuthStore = create((set) => ({
 
   logout: () => {
     deauthenticateSocket();
+    clearSessionState();
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     localStorage.removeItem(ACTIVE_TENANT_KEY);
@@ -77,6 +81,8 @@ export async function restoreSession() {
   if (!token || !isTokenExpired(token)) return 'valid';
   const renewed = await refreshAccessToken();      // shared with API calls made during page load
   if (renewed.status === 401 || renewed.status === 403) {
+    // "Your session has ended" on the login page, with the server's reason (0d).
+    if (renewed.code === 'session_revoked') noteEndReason(renewed.reason);
     if (useAuthStore.getState().token) useAuthStore.getState().logout();
     return 'signed-out';
   }

@@ -69,6 +69,9 @@ vi.mock('../../db/pool.js', () => ({
   withTransaction: vi.fn(), pool: { connect: vi.fn() },
 }));
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const { requireAuthOrToken } = await import('../../middleware/auth.js');
 const { canViewMedia } = await import('../../middleware/rbac.js');

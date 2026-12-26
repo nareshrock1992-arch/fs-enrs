@@ -22,6 +22,9 @@ vi.mock('../../controllers/deploymentController.js', () => stubAll(['listCategor
   'streamAudio', 'deleteAudio', 'listFlowStatus', 'previewDeploy', 'triggerDeploy', 'deployHistory', 'triggerRedeployAll', 'getDiagnostics', 'triggerReloadXml',
   'getPaths', 'getEslStatus', 'disableLegacyExtensionRoute']));
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');
 const { requireInternalKey } = await import('../../middleware/rbac.js');
