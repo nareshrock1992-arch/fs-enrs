@@ -22,8 +22,10 @@ const REVIEWED_EXEC = {
 
 // Reviewed 2026-11-28 (R1). Count = lines with a write call. What each writes:
 const REVIEWED = {
-  'platform/configuration/deploy/AtomicWriter.js': 5,     // guarded writer (managed dialplan files only; other config)
-  'platform/configuration/deploy/BackupManager.js': 1,     // backups in PLATFORM_DATA_DIR
+  'platform/configuration/deploy/AtomicWriter.js': 8,     // guarded writer (managed dialplan files only; other config)
+                                                           // + D4 (2026-12-25): temp opened 'wx' 0600, chown of the open temp (handle, never a path) to the existing file's owner + group / FS_GID (review round 1: owner kept too), chmod of the temp to the existing mode & 0777 (new: 0640) before the rename
+  'platform/configuration/deploy/BackupManager.js': 4,     // backups in PLATFORM_DATA_DIR
+                                                           // + D4 (2026-12-25): backup opened 'wx' 0600 + chmod; chmod 0700 of its own backup folders
   'platform/health/PlatformHealthChecker.js': 1,           // backup-volume sentinel in PLATFORM_DATA_DIR
   'src/controllers/deploymentController.js': 2,            // IVR audio copy into the sounds dir
   'src/controllers/mediaLibraryController.js': 3,          // media library audio

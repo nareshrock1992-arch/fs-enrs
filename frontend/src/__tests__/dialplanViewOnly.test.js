@@ -25,7 +25,8 @@ describe('Config Center — view-only banner', () => {
 
   it('ConfigPage shows the banner and offers no Deploy bar when the file is view-only', () => {
     const page = read('platform/config/ConfigPage.jsx');
-    expect(page).toMatch(/\{readOnly && \(\s*<div[^>]*data-testid="view-only-banner"/s);
+    // D4-d: a tenant gateway file gets its own note ("Managed on the Gateways screen") instead of this banner.
+    expect(page).toMatch(/\{readOnly && !gatewayManaged && \(\s*<div[^>]*data-testid="view-only-banner"/s);
     expect(page).toMatch(/\{!readOnly && <ChangesBar/);
   });
 });

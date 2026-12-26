@@ -4,6 +4,8 @@ import { versionManager } from './history/VersionManager.js';
 import { auditLogger } from './audit/AuditLogger.js';
 import { backupManager } from './deploy/BackupManager.js';
 import { query } from '../../src/db/pool.js';
+import { maskEntries, maskDiffLines, maskDeep, maskError, maskText, secretValuesOf } from './secrets/secretFields.js';
+import { configChecksum, exactContentOrNull } from './secrets/versionSecrets.js';
 
 /**
  * ConfigurationManager — top-level orchestrator for all configuration operations.
@@ -13,6 +15,9 @@ import { query } from '../../src/db/pool.js';
  * DeploymentManager for all I/O.
  *
  * Constructed once at startup and exported as a singleton.
+ *
+ * D4: everything returned from here is masked (secret values → ••••, see secrets/secretFields.js), and the
+ * returned fingerprint is keyed when the encryption key is loaded.
  */
 export class ConfigurationManager {
 
@@ -74,8 +79,8 @@ export class ConfigurationManager {
     return {
       providerId,
       filePath,
-      entries:    parsed.entries  ?? [],
-      checksum:   parsed.checksum ?? null,
+      entries:    maskEntries(parsed.entries ?? [], providerId),
+      checksum:   configChecksum(rawContent),
       parsedAt:   new Date().toISOString(),
       // Pass raw catalog if available (the UI uses it for descriptions)
       catalog:    provider.catalog ?? {},
@@ -155,10 +160,25 @@ export class ConfigurationManager {
       throw Object.assign(new Error('Cannot diff versions from different providers'), { statusCode: 400 });
     }
     const provider = this.#registry.get(v1.provider_id);
+    // D4: compared on the exact copies when BOTH can be read (so a changed secret shows as "•••• (changed)");
+    // when one side has only its masked copy, both sides are compared masked (no false "•••• (changed)" because
+    // one side holds •••• and the other the value). The result is masked either way.
+    const e1 = exactContentOrNull(v1);
+    const e2 = exactContentOrNull(v2);
+    const exact = e1 != null && e2 != null;
+    const a = exact ? e1 : maskText(e1 ?? v1.xml_content ?? '', provider.id);
+    const b = exact ? e2 : maskText(e2 ?? v2.xml_content ?? '', provider.id);
+    let diff;
+    try {
+      diff = maskDiffLines(provider.diff(a, b), provider.id);
+    } catch (err) {
+      throw Object.assign(new Error(maskError(err.message, { secrets: [...secretValuesOf(a, provider.id), ...secretValuesOf(b, provider.id)], providerId: provider.id })),
+        { statusCode: err.statusCode ?? 500 });
+    }
     return {
       v1:    { id: v1.id, versionNum: v1.version_num, deployedAt: v1.deployed_at },
       v2:    { id: v2.id, versionNum: v2.version_num, deployedAt: v2.deployed_at },
-      diff:  provider.diff(v1.xml_content, v2.xml_content),
+      diff,
     };
   }
 
@@ -166,9 +186,11 @@ export class ConfigurationManager {
 
   async getAuditLog(providerId, opts = {}) {
     if (providerId) this.#registry.get(providerId); // validate
-    return providerId
-      ? auditLogger.getProviderLog(providerId, opts)
-      : auditLogger.getGlobalLog(opts);
+    const rows = providerId
+      ? await auditLogger.getProviderLog(providerId, opts)
+      : await auditLogger.getGlobalLog(opts);
+    // D4: masked on the way out too (rows written before the start-up reconcile ran).
+    return rows.map((r) => maskDeep(r, r.provider_id ?? providerId));
   }
 
   // ── Summary (dashboard) ───────────────────────────────────────────────────────
@@ -255,7 +277,7 @@ export class ConfigurationManager {
           return {
             id:   p.id,
             name: p.name,
-            ...validation,
+            ...maskDeep(validation, p.id, { secrets: secretValuesOf(rawContent, p.id) }),
             filePath,
           };
         } catch (err) {
@@ -263,7 +285,7 @@ export class ConfigurationManager {
             id:     p.id,
             name:   p.name,
             valid:  false,
-            errors: [`Could not validate: ${err.message}`],
+            errors: [maskError(`Could not validate: ${err.message}`, { providerId: p.id })],
             warnings: [],
           };
         }

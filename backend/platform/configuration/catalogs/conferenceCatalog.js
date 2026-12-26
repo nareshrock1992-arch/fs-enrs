@@ -10,7 +10,8 @@ import { applyMetaDefaults } from '../metadata/metadataSchema.js';
 
 const SEP = '___';
 
-const conferenceCatalog = {
+// D4: exported so the Config Center secret rule (secrets/secretFields.js) reads the `sensitive` flags.
+export const conferenceCatalog = {
   // ── Identity / Presence ───────────────────────────────────────────────────
   domain: {
     category:    'Identity',
@@ -233,6 +234,7 @@ const conferenceCatalog = {
   pin: {
     category:    'Security',
     label:       'Conference PIN',
+    sensitive:   true,   // D4: masked in every Config Center output
     description: 'PIN required to join this conference profile. Leave unset for no PIN.',
     type:        'string',
     visibility:  'standard',
@@ -241,6 +243,7 @@ const conferenceCatalog = {
   'moderator-pin': {
     category:    'Security',
     label:       'Moderator PIN',
+    sensitive:   true,   // D4: masked in every Config Center output
     description: 'Separate PIN that grants moderator role to the caller.',
     type:        'string',
     visibility:  'standard',

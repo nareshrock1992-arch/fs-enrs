@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import { api } from '../../../api/client.js';
+import { configErrorInfo } from '../utils/secretFields.js';
 
 /**
  * useDeployment — encapsulates preview, deploy, and rollback state.
@@ -26,8 +27,10 @@ export function useDeployment(providerId) {
       setPreview(data);
       return data;
     } catch (err) {
-      if (err.status === 409) setIsDrift(true);
-      setError(err.message);
+      // D4: only a real drift is a drift (other 409s: FreeSWITCH group, rollback refusals); admin wording per code.
+      const info = configErrorInfo(err);
+      if (info.isDrift) setIsDrift(true);
+      setError(info.message);
       return null;
     } finally {
       setPreviewing(false);
@@ -45,8 +48,10 @@ export function useDeployment(providerId) {
       setResult(data);
       return data;
     } catch (err) {
-      if (err.status === 409) setIsDrift(true);
-      setError(err.message);
+      // D4: only a real drift is a drift (other 409s: FreeSWITCH group, rollback refusals); admin wording per code.
+      const info = configErrorInfo(err);
+      if (info.isDrift) setIsDrift(true);
+      setError(info.message);
       return null;
     } finally {
       setDeploying(false);
@@ -61,7 +66,7 @@ export function useDeployment(providerId) {
       setResult(data);
       return data;
     } catch (err) {
-      setError(err.message);
+      setError(configErrorInfo(err).message);
       return null;
     } finally {
       setRolling(false);

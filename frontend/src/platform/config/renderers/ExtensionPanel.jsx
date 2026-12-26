@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Plus, Trash2, ChevronDown, ChevronRight, ToggleLeft, ToggleRight } from 'lucide-react';
 import { useConfigChangesStore } from '../stores/configChangesStore.js';
+import { MASK, MASKED_PART_HINT } from '../utils/secretFields.js';
 
 /**
  * ExtensionPanel — right-hand editor for a single dialplan extension.
@@ -184,7 +185,11 @@ function ConditionBlock({ cond, index, extensionId, expanded, onToggle, onDispat
                 })}
                 className="input-sm w-full font-mono"
                 placeholder="^1234$"
+                aria-describedby={String(cond.expression ?? '').includes(MASK) ? `masked-hint-${cond.id}` : undefined}
               />
+              {String(cond.expression ?? '').includes(MASK) && (
+                <p id={`masked-hint-${cond.id}`} className="text-[10px] text-text-muted mt-0.5">{MASKED_PART_HINT}</p>
+              )}
             </FieldRow>
             <FieldRow label="Break">
               <select
@@ -285,7 +290,11 @@ function ActionList({ label, items, conditionId, extensionId, opType, onDispatch
                 })}
                 className="input-sm w-full font-mono text-[11px]"
                 placeholder="data"
+                aria-describedby={String(action.data ?? '').includes(MASK) ? `masked-hint-${action.id}` : undefined}
               />
+              {String(action.data ?? '').includes(MASK) && (
+                <p id={`masked-hint-${action.id}`} className="col-span-2 text-[10px] text-text-muted">{MASKED_PART_HINT}</p>
+              )}
             </div>
             <ToggleButton
               value={action.enabled !== false}

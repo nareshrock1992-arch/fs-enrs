@@ -1,10 +1,16 @@
 import { promises as fs } from 'fs';
-import crypto from 'crypto';
 import { atomicWriter } from './AtomicWriter.js';
 import { backupManager } from './BackupManager.js';
 import { versionManager } from '../history/VersionManager.js';
 import { auditLogger } from '../audit/AuditLogger.js';
-import { classifyFile, isDialplanPath, readOnlyError } from '../ownership/ownership.js';
+import {
+  classifyFile, isDialplanPath, isSipProfilePath, readOnlyError, gatewayFileReadOnlyError, OWNER,
+} from '../ownership/ownership.js';
+import {
+  MASK, isSecretField, maskText, maskDiffLines, maskDeep, maskError, secretValuesOf, countMasks, hasMaskedSecret, restoreMaskedChanges,
+} from '../secrets/secretFields.js';
+import { configChecksum, checksumMatches, checksumKind, exactContentOf } from '../secrets/versionSecrets.js';
+import { loadTenantGatewayNames, hasGatewayMarker } from '../secrets/tenantGatewayNames.js';
 
 /**
  * DeploymentManager — executes the full 11-step deploy and rollback pipelines.
@@ -16,8 +22,22 @@ import { classifyFile, isDialplanPath, readOnlyError } from '../ownership/owners
  *
  * Providers are pure — they never touch the filesystem.
  * This class owns all I/O.
+ *
+ * D4 (secrets, plan FS-ENGINEERING/feature-briefs/enrs-d4-config-center-secrets.md):
+ *  - every output (preview texts, diffs, results, audit rows, error text) is masked (secrets/secretFields.js);
+ *  - a change that leaves a masked field as "••••" keeps the live value; •••• is never written to a file;
+ *  - fingerprints are keyed when the key is loaded; the drift check also accepts the plain ones;
+ *  - rollback deploys the exact stored copy and refuses, before writing, a version without one;
+ *  - tenant gateway files (sip_profiles/, Gateways module) are view-only here (D4-d).
  */
 export class DeploymentManager {
+
+  #loadGatewayNames;
+
+  /** @param {object} [opts] { loadGatewayNames: async () => Set<string> } (tests inject it) */
+  constructor({ loadGatewayNames = loadTenantGatewayNames } = {}) {
+    this.#loadGatewayNames = loadGatewayNames;
+  }
 
   /**
    * Preview changes without writing anything to disk.
@@ -35,30 +55,31 @@ export class DeploymentManager {
     const rawContent = await this.#readFile(filePath);
 
     // Step 1b: Drift check (preview — same as deploy, no write).
-    if (context.expectedChecksum && sha256(rawContent) !== context.expectedChecksum) {
-      throw Object.assign(
-        new Error(
-          'Configuration changed outside the UI since you loaded this page. ' +
-          'Reload the page to fetch the latest version before previewing.'
-        ),
-        { statusCode: 409, code: 'configuration_drift' }
-      );
+    if (context.expectedChecksum && !checksumMatches(rawContent, context.expectedChecksum)) {
+      throw driftError('Configuration changed outside the UI since you loaded this page. ' +
+        'Reload the page to fetch the latest version before previewing.');
     }
 
     // Step 2: Parse.
     const parsed = provider.parse(rawContent);
 
-    // Step 3: Apply changes.
-    const proposed = provider.applyChanges(parsed, changes);
+    // Step 3: Apply changes (D4: a masked field left as •••• keeps its live value).
+    const effective = restoreMaskedChanges(changes, parsed, rawContent, provider.id);
+    const proposed = provider.applyChanges(parsed, effective);
 
     // Step 4: Validate proposed state.
     const validation = provider.validate(proposed);
 
     // Step 5: Serialize proposed state.
     const proposedRaw = provider.serialize(proposed);
+    if (hasMaskedSecret(proposedRaw, provider.id) || countMasks(proposedRaw) > countMasks(rawContent)) {
+      validation.valid = false;
+      validation.errors = [...(validation.errors ?? []), MASKED_VALUE_MESSAGE];
+    }
 
     // Step 6: Compute diff.
     const diffSummary = provider.diff(rawContent, proposedRaw);
+    const secrets = secretsOf(provider.id, rawContent, proposedRaw, effective);
 
     // Step 7: Log preview to audit trail.
     await auditLogger.log({
@@ -74,10 +95,10 @@ export class DeploymentManager {
     return {
       providerId:     provider.id,
       filePath,
-      currentRaw:     rawContent,
-      proposedRaw,
-      diffSummary,
-      validation,
+      currentRaw:     maskText(rawContent, provider.id),
+      proposedRaw:    maskText(proposedRaw, provider.id),
+      diffSummary:    maskDiffLines(diffSummary, provider.id),
+      validation:     maskDeep(validation, provider.id, { secrets }),
       changesApplied: changes.length,
       durationMs:     Date.now() - started,
     };
@@ -100,6 +121,7 @@ export class DeploymentManager {
     let   backupPath = null;
     let   error     = null;
     let   status    = 'failed';
+    let   secrets   = secretsOf(provider.id, null, null, changes);
 
     const recordStep = (name, fn) => this.#step(steps, name, fn);
 
@@ -108,6 +130,7 @@ export class DeploymentManager {
       let rawContent;
       await recordStep('Read file', async () => {
         rawContent = await this.#readFile(filePath);
+        secrets = secretsOf(provider.id, rawContent, null, changes);
       });
 
       // ── Step 1a: Ownership check (R1 T5, decision 1) ──────────────────────
@@ -122,15 +145,9 @@ export class DeploymentManager {
       // file between load and deploy (direct disk edit or another admin).
       if (context.expectedChecksum) {
         await recordStep('Drift check', async () => {
-          const current = sha256(rawContent);
-          if (current !== context.expectedChecksum) {
-            throw Object.assign(
-              new Error(
-                'Configuration changed outside the UI since you loaded this page. ' +
-                'Reload the page to fetch the latest version before deploying.'
-              ),
-              { statusCode: 409, code: 'configuration_drift' }
-            );
+          if (!checksumMatches(rawContent, context.expectedChecksum)) {
+            throw driftError('Configuration changed outside the UI since you loaded this page. ' +
+              'Reload the page to fetch the latest version before deploying.');
           }
         });
       }
@@ -142,9 +159,10 @@ export class DeploymentManager {
       });
 
       // ── Step 3: Apply changes ─────────────────────────────────────────────
+      // D4: a masked field the admin left as •••• keeps the value that is in the file now.
       let proposed;
       await recordStep('Apply changes', async () => {
-        proposed = provider.applyChanges(parsed, changes);
+        proposed = provider.applyChanges(parsed, restoreMaskedChanges(changes, parsed, rawContent, provider.id));
       });
 
       // ── Step 4: Validate ──────────────────────────────────────────────────
@@ -163,6 +181,14 @@ export class DeploymentManager {
       let proposedRaw;
       await recordStep('Serialize', async () => {
         proposedRaw = provider.serialize(proposed);
+        secrets = secretsOf(provider.id, rawContent, proposedRaw, changes);
+        // D4: never write •••• into a FreeSWITCH file (a masked value that could not be matched to the live one).
+        if (hasMaskedSecret(proposedRaw, provider.id) || countMasks(proposedRaw) > countMasks(rawContent)) {
+          throw Object.assign(new Error(MASKED_VALUE_MESSAGE), {
+            status: 422, statusCode: 422, code: 'MASKED_VALUE_NOT_WRITTEN',
+            httpBody: { error: MASKED_VALUE_MESSAGE, code: 'MASKED_VALUE_NOT_WRITTEN' },
+          });
+        }
       });
 
       // ── Step 6: Generate diff ─────────────────────────────────────────────
@@ -203,8 +229,8 @@ export class DeploymentManager {
       // ── Step 11: Snapshot to DB ───────────────────────────────────────────
       // Created after the atomic write so is_active=true in the DB only when
       // the file on disk already matches xml_content.
-      const checksumBefore = sha256(rawContent);
-      const checksumAfter  = sha256(proposedRaw);
+      const checksumBefore = configChecksum(rawContent);
+      const checksumAfter  = configChecksum(proposedRaw);
       // Flat providers supply c.key; hierarchical ops have no .key but always have c.op.
       const changedKeys    = changes.map(c => c.key ?? c.op).filter(Boolean);
       const deployMeta     = {
@@ -213,6 +239,7 @@ export class DeploymentManager {
         changedKeys,
         checksumBefore,
         checksumAfter,
+        checksums:     checksumKind(),
         steps,
       };
 
@@ -228,7 +255,7 @@ export class DeploymentManager {
           backupPath,
           diffSummary,
           changedKeys,
-          deployMeta,
+          deployMeta:  maskDeep(deployMeta, provider.id, { secrets }),
         });
       });
 
@@ -249,7 +276,8 @@ export class DeploymentManager {
 
       status = 'success';
 
-      const result = {
+      // D4: the result goes to the browser and to the audit trail — masked.
+      const result = maskDeep({
         success:        true,
         providerId:     provider.id,
         filePath,
@@ -257,13 +285,14 @@ export class DeploymentManager {
         backupPath,
         checksumBefore,
         checksumAfter,
+        checksums:     checksumKind(),
         changedKeys,
-        diffSummary,
+        diffSummary:    maskDiffLines(diffSummary, provider.id),
         verification,
         steps,
         durationMs:     Date.now() - started,
         deployedAt:     new Date().toISOString(),
-      };
+      }, provider.id, { secrets });
 
       await auditLogger.log({
         tenantId:   context.tenantId,
@@ -283,7 +312,9 @@ export class DeploymentManager {
       return result;
 
     } catch (err) {
-      error = err.message;
+      error = maskError(err.message, { secrets, providerId: provider.id });
+      err.message = error;
+      if (err.httpBody?.error) err.httpBody = { ...err.httpBody, error };
 
       // Auto-restore from backup when the file was written but a later step
       // (typically reloadxml) failed. This prevents the filesystem and
@@ -325,7 +356,7 @@ export class DeploymentManager {
         error,
         durationMs: Date.now() - started,
         backupPath,
-        deployMeta: { steps },
+        deployMeta: maskDeep({ steps }, provider.id, { secrets }),
       });
 
       throw err;
@@ -348,6 +379,7 @@ export class DeploymentManager {
     let   error    = null;
     let   backupPath = null;
     let   newVersionId = null;
+    let   secrets  = [];
 
     const recordStep = (name, fn) => this.#step(steps, name, fn);
 
@@ -370,10 +402,18 @@ export class DeploymentManager {
         );
       }
 
+      // D4: the EXACT stored text (decrypted copy, or the plain text of a pre-D4 row). A version stored without
+      // the key (masked only) is refused here — before any backup or write. Masked text is never deployed.
+      let exactContent;
+      await recordStep('Read stored version', async () => {
+        exactContent = exactContentOf(targetVersion);
+        secrets = secretsOf(provider.id, exactContent, null, null);
+      });
+
       // Validate restored content before touching the filesystem.
       await recordStep('Validate restored content', async () => {
         const validation = provider.validate(
-          provider.parse(targetVersion.xml_content)
+          provider.parse(exactContent)
         );
         if (!validation.valid) {
           throw new Error(`Restored content failed validation: ${validation.errors.join('; ')}`);
@@ -384,13 +424,14 @@ export class DeploymentManager {
       let rawCurrent;
       await recordStep('Read current file', async () => {
         rawCurrent = await this.#readFile(filePath);
+        secrets = secretsOf(provider.id, exactContent, rawCurrent, null);
       });
 
       // R1 T5: the same ownership rule applies to rollback (file on disk, before backup/write).
       await this.#assertWritable(provider, filePath, rawCurrent, recordStep);
 
-      const checksumBefore = sha256(rawCurrent);
-      const checksumAfter  = sha256(targetVersion.xml_content);
+      const checksumBefore = configChecksum(rawCurrent);
+      const checksumAfter  = configChecksum(exactContent);
 
       // Backup the current live file.
       await recordStep('Backup current file', async () => {
@@ -400,7 +441,7 @@ export class DeploymentManager {
       // Atomic write — before DB snapshot so the version row only exists
       // when the content is confirmed on disk (matches deploy ordering).
       await recordStep('Atomic write', async () => {
-        await atomicWriter.write(filePath, targetVersion.xml_content);
+        await atomicWriter.write(filePath, exactContent);
       });
 
       // Snapshot the rollback state in DB (after write, matching deploy order).
@@ -409,7 +450,7 @@ export class DeploymentManager {
           tenantId:    context.tenantId,
           providerId:  provider.id,
           filePath,
-          xmlContent:  targetVersion.xml_content,
+          xmlContent:  exactContent,
           checksum:    checksumAfter,
           deployedBy:  context.userId,
           reason:      context.reason ?? `Rollback to version ${versionId}`,
@@ -425,7 +466,7 @@ export class DeploymentManager {
         });
       }
 
-      const result = {
+      const result = maskDeep({
         success:         true,
         providerId:      provider.id,
         filePath,
@@ -434,10 +475,11 @@ export class DeploymentManager {
         backupPath,
         checksumBefore,
         checksumAfter,
+        checksums:     checksumKind(),
         steps,
         durationMs:      Date.now() - started,
         deployedAt:      new Date().toISOString(),
-      };
+      }, provider.id, { secrets });
 
       await auditLogger.log({
         tenantId:   context.tenantId,
@@ -455,7 +497,9 @@ export class DeploymentManager {
       return result;
 
     } catch (err) {
-      error = err.message;
+      error = maskError(err.message, { secrets, providerId: provider.id });
+      err.message = error;
+      if (err.httpBody?.error) err.httpBody = { ...err.httpBody, error };
 
       await auditLogger.log({
         tenantId:   context.tenantId,
@@ -474,9 +518,31 @@ export class DeploymentManager {
 
   // ── Internals ─────────────────────────────────────────────────────────────────
 
-  /** R1 T5: refuse writes to dialplan files FS-ENRS does not manage. Non-dialplan providers are unchanged. */
+  /**
+   * R1 T5: refuse writes to dialplan files FS-ENRS does not manage.
+   * D4-d: refuse writes to the file of a tenant SIP gateway (only the Gateways module writes those).
+   * Other providers are unchanged.
+   */
   async #assertWritable(provider, filePath, rawContent, recordStep) {
-    const isDialplan = String(provider?.id ?? '').startsWith('dialplan:') || isDialplanPath(filePath);
+    const id = String(provider?.id ?? '');
+    if (id.startsWith('gateway:') || isSipProfilePath(filePath)) {
+      await recordStep('Ownership check', async () => {
+        let gatewayNames;
+        try {
+          gatewayNames = await this.#loadGatewayNames();
+        } catch {
+          const message = 'Config Center could not check whether this file belongs to a tenant SIP gateway, so nothing was changed. Try again.';
+          throw Object.assign(new Error(message), {
+            status: 503, statusCode: 503, code: 'GATEWAY_OWNERSHIP_UNKNOWN',
+            httpBody: { error: message, code: 'GATEWAY_OWNERSHIP_UNKNOWN' },
+          });
+        }
+        const c = classifyFile(filePath, rawContent, { gatewayNames });
+        if (c.owner === OWNER.ENRS_LEGACY || hasGatewayMarker(rawContent)) throw gatewayFileReadOnlyError(filePath);
+      });
+      return;
+    }
+    const isDialplan = id.startsWith('dialplan:') || isDialplanPath(filePath);
     if (!isDialplan) return;
     await recordStep('Ownership check', async () => {
       let entries;
@@ -524,6 +590,23 @@ export class DeploymentManager {
 
 export const deploymentManager = new DeploymentManager();
 
-function sha256(str) {
-  return crypto.createHash('sha256').update(str, 'utf8').digest('hex');
+/** 409 configuration_drift; the body carries the code (the frontend matches on it). */
+function driftError(message) {
+  return Object.assign(new Error(message), {
+    status: 409, statusCode: 409, code: 'configuration_drift',
+    httpBody: { error: message, code: 'configuration_drift' },
+  });
+}
+
+export const MASKED_VALUE_MESSAGE =
+  `A hidden value (${MASK}) cannot be written to the file. Leave a hidden field unchanged to keep its current ` +
+  'value, or enter the new value in full.';
+
+/** Secret values of the files and changes involved — scrubbed from error text and step output. */
+function secretsOf(providerId, a, b, changes) {
+  const out = new Set([...secretValuesOf(a, providerId), ...secretValuesOf(b, providerId)]);
+  for (const c of Array.isArray(changes) ? changes : []) {
+    if (c && typeof c.value === 'string' && c.value !== MASK && isSecretField(providerId, c.key)) out.add(c.value);
+  }
+  return [...out];
 }

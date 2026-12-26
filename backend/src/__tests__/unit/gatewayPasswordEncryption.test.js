@@ -309,7 +309,8 @@ describe('GP-7 Super Admin diagnostics: trunk password key', () => {
     const c = await checkGatewayKey();
     expect(c.status).toBe('pass');
     expect(c.gateway_key).toEqual({ configured: true, readable: true, valid: true, permissions_too_open: false,
-      old_key_present: false, gateways_unreadable_with_current_key: 0 });
+      old_key_present: false, gateways_unreadable_with_current_key: 0,
+      config_versions_unreadable_with_current_key: 0 });   // D4: Config Center versions use the same key
     leaks(c, KEY_A);
   });
 

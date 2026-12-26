@@ -51,6 +51,11 @@ const REQUIRED = {
   sip_gateway_versions: [
     'id', 'gateway_id', 'tenant_id', 'version', 'snapshot', 'file_name', 'checksum', 'outcome',
   ],
+  // Migration 060 (D4 secrets in Config Center): masked history + encrypted exact copy.
+  config_versions: [
+    'id', 'tenant_id', 'provider_id', 'xml_content', 'checksum', 'diff_summary', 'deploy_meta', 'is_active',
+    'xml_content_enc', 'content_format',
+  ],
   // Migration 056 (0c IVR files on the managed-file writer): the IVR deploy records its state here.
   fs_managed_files: [
     'id', 'server_id', 'module', 'kind', 'file_path', 'checksum', 'state', 'backup_path', 'message',

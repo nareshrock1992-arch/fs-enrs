@@ -20,7 +20,9 @@ import { ConfigurationManager } from '../../../platform/configuration/Configurat
 import { registerAll }          from '../../../platform/configuration/providers/index.js';
 import { PlatformHealthChecker } from '../../../platform/health/PlatformHealthChecker.js';
 import { DialplanInspector }    from '../../../platform/configuration/inspector/DialplanInspector.js';
-import { classifyFile }         from '../../../platform/configuration/ownership/ownership.js';
+import { classifyFile, OWNER }  from '../../../platform/configuration/ownership/ownership.js';
+import { maskDeep }             from '../../../platform/configuration/secrets/secretFields.js';
+import { loadTenantGatewayNames, hasGatewayMarker } from '../../../platform/configuration/secrets/tenantGatewayNames.js';
 import { atomicWriter }         from '../../../platform/configuration/deploy/AtomicWriter.js';
 import { query }                from '../../db/pool.js';
 import { readFile }             from 'fs/promises';
@@ -45,6 +47,8 @@ async function bootstrap() {
   _pathService = pathMod.fsPathService;
   // R1 T5: the writer refuses non-managed files in the dialplan directory, wherever it is configured.
   atomicWriter.protectDirs([pathMod.fsPathService.getDialplanDir()]);
+  // D4-e: new files Config Center creates get the FreeSWITCH group (FS_GID) and mode 0640, like 0-G1 gateway files.
+  atomicWriter.setFileGroup(config.fs?.fsGid ?? null);
 
   const registry = new ProviderRegistry();
   await registerAll(registry, _driver);
@@ -131,7 +135,8 @@ router.get('/dialplan/inspection', ...auth, asyncHandler(async (req, res) => {
     scriptsLocal: isLocalHost(config.esl.host),
   });
   res.set('Cache-Control', 'no-store');
-  res.json(await inspector.inspect());
+  // D4: application data (dial strings) can carry {sip_auth_password=…}: masked like every Config Center output.
+  res.json(maskDeep(await inspector.inspect(), null));
 }));
 
 /** True when the ESL host is this machine (loopback address). */
@@ -177,6 +182,20 @@ router.get('/:providerId', ...auth, asyncHandler(async (req, res) => {
     result.ownership = { owner: c.owner, reason: c.reason, drift: Boolean(c.drift) };
     result.readOnly = !c.writable;
   }
+  // D4-d: the file of a tenant SIP gateway is view-only here (the Gateways module writes it). Deploy and rollback
+  // refuse it on the backend; this field only lets the UI explain it.
+  if (req.params.providerId.startsWith('gateway:')) {
+    const raw = await readFile(result.filePath, 'utf8');
+    let names = null;
+    try { names = await loadTenantGatewayNames(); } catch { names = null; }
+    const c = classifyFile(result.filePath, raw, { gatewayNames: names ?? new Set() });
+    const managed = names === null || c.owner === OWNER.ENRS_LEGACY || hasGatewayMarker(raw);
+    result.ownership = managed
+      ? { owner: OWNER.ENRS_LEGACY, reason: 'file of a tenant SIP gateway: change it on the Gateways screen', drift: false }
+      : { owner: OWNER.CUSTOMER, reason: 'gateway file that the Gateways module does not manage', drift: false };
+    result.readOnly = managed;
+  }
+  res.set('Cache-Control', 'no-store');
   res.json(result);
 }));
 

@@ -59,6 +59,7 @@ export const eventSocketCatalog = {
     category:    'Connection',
     group:       'Authentication',
     label:       'ESL Password',
+    sensitive:   true,   // D4: masked in every Config Center output
     description: 'Password required to authenticate ESL client connections.',
     purpose:     'ESL clients (including the ENRS backend) must present this password in the ESL auth command before they can send API commands or subscribe to events. The ENRS backend env var ESL_PASSWORD must match.',
     notes:       'The FreeSWITCH default is "ClueCon" — change this in every non-development deployment. The ENRS backend reads ESL_PASSWORD from its .env file; both must stay in sync. Changing requires a mod_event_socket restart.',

@@ -147,6 +147,7 @@ function EntryRow({ entry, pending, onChange, onRevert, selectedKey, onSelect, d
         entry={entry}
         pendingChange={pendingChange}
         onChange={onChange}
+        onRevert={onRevert}
         disabled={disabled}
         onSelect={onSelect}
         isSelected={selectedKey === entry.key}
