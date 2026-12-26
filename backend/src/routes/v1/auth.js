@@ -3,6 +3,8 @@ import rateLimit  from 'express-rate-limit';
 import jwt        from 'jsonwebtoken';
 import { requireAuth } from '../../middleware/auth.js';
 import * as ctrl from '../../controllers/authController.js';
+import * as sessions from '../../controllers/sessionController.js';
+import { sessionEndLimiter } from './security.js';
 import { isSid } from '../../services/sessionService.js';
 import { config } from '../../config/index.js';
 import { JWT_VERIFY_OPTIONS } from '../../middleware/auth.js';
@@ -47,5 +49,10 @@ router.post('/refresh',         refreshLimiter, ctrl.refresh);
 router.post('/logout',          ctrl.logout);
 router.get( '/me',              requireAuth, ctrl.me);
 router.post('/change-password', requireAuth, ctrl.changePassword);
+// 0d PR 2: the caller's own sessions (any role); ending one of the caller's OTHER sessions (own current: Sign out).
+router.param('sid', sessions.sidParam);
+router.get( '/sessions',          requireAuth, sessions.listOwn);
+router.post('/sessions/end-others', requireAuth, sessionEndLimiter, sessions.endOwnOthers);
+router.post('/sessions/:sid/end', requireAuth, sessionEndLimiter, sessions.endOwn);
 
 export default router;

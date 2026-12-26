@@ -228,6 +228,18 @@ export const api = {
   logout:         ()                => logoutSession(),
   me:             ()                => request('GET',  '/auth/me'),
   changePassword: (cur, next)       => request('POST', '/auth/change-password', { currentPassword: cur, newPassword: next }),
+  // The signed-in user's own sessions (0d): list, and end one of their other devices.
+  mySessions:     ()                => request('GET',  '/auth/sessions'),
+  endMySession:   (sid)             => request('POST', `/auth/sessions/${encodeURIComponent(sid)}/end`),
+  endOtherSessions: ()              => request('POST', '/auth/sessions/end-others'),
+
+  // Security → Active sessions (SUPER_ADMIN, tenant ADMIN for their own tenant). The tenant filter of a
+  // Super Admin is the header's tenant selector (tenant_id is added by request()), as on every other page.
+  security: {
+    sessions:        (q)   => request('GET',  `/security/sessions?${qs(q || {})}`),
+    endSession:      (sid) => request('POST', `/security/sessions/${encodeURIComponent(sid)}/end`),
+    endUserSessions: (id)  => request('POST', `/security/users/${encodeURIComponent(id)}/end-sessions`),
+  },
 
   // Dashboard
   dashMetrics: () => request('GET', '/dashboard/metrics'),

@@ -1,5 +1,5 @@
 import {
-  LayoutDashboard, ShieldAlert, Building2, FileBarChart2, Settings, Radio, Workflow,
+  LayoutDashboard, ShieldAlert, Building2, FileBarChart2, Settings, Radio, Workflow, Lock,
 } from 'lucide-react';
 
 // Application navigation. Grouped by what the operator is doing: live operations first,
@@ -62,6 +62,12 @@ export const NAV = [
       { label: 'Telephony Gateways', to: '/settings/gateways', adminOnly: true },
       { label: 'Phone Registrations', to: '/settings/phone-registrations', adminOnly: true },
       { label: 'Config Center',      to: '/config/vars',       superAdminOnly: true },
+    ],
+  },
+
+  {
+    label: 'Security', icon: Lock, children: [
+      { label: 'Active sessions', to: '/security/sessions', adminOnly: true },
     ],
   },
 ];

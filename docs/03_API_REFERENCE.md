@@ -111,6 +111,70 @@ Sets `HttpOnly` refresh token cookie (`enrs_refresh`).
 
 ---
 
+### `GET /api/v1/auth/sessions`
+**Purpose:** The caller's own sign-in sessions (0d PR 2). Any role.  
+**Auth:** Bearer  
+**Query:** `status=live|recent` (default `live`; `recent` = live plus ended in the last 7 days), `limit` (1–200, default 50), `offset` (≥ 0). Other filters are ignored.
+
+**Response 200:** `{ "items": [Session], "total": 3 }` — same item shape as `GET /api/v1/security/sessions`.
+
+---
+
+### `POST /api/v1/auth/sessions/:sid/end`
+**Purpose:** Sign out one of the caller's **other** sessions (another device). That device gets 401 `session_revoked` with reason `signed_out`; its live socket gets `client:revoked { reason: "signed_out" }`. Audited `SESSION_ENDED` (`by: "self"`).  
+**Auth:** Bearer · limit 60 per 5 min per user
+
+**Response 200:** `{ "ended": 1 }` · **400** malformed sid, or `{ "code": "use_sign_out" }` for the session making the request (use `POST /auth/logout`) · **404** not one of the caller's sessions · **409** `{ "code": "already_ended" }`
+
+---
+
+### `POST /api/v1/auth/sessions/end-others`
+**Purpose:** Sign out all of the caller's other devices: every live session except the one making the request (reason `signed_out_other_devices`; those devices are told `signed_out`, sockets after the commit). One `SESSIONS_ENDED_ALL` audit row (`by: "self"`, count) when anything ended.  
+**Auth:** Bearer · limit 60 per 5 min per user
+
+**Response 200:** `{ "ended": 2 }` (0 when no other session was live)
+
+---
+
+# Security — Active sessions (`/api/v1/security`)
+
+0d PR 2. `requireAuth` + `superAdminOrAdmin`; other roles get 403. **SUPER_ADMIN:** every tenant and Super Admin sessions; `?tenant_id=` limits reads and actions to that tenant (another tenant's session is then 404). **ADMIN:** only sessions of its own tenant's users, never a Super Admin's; any other session or user is **404** (never 403); a `tenant_id` it sends is ignored. Never returned: refresh hashes, the rotation salt, the user agent, tokens.
+
+**Session item:**
+```json
+{ "sid": "uuid", "sidShort": "1a2b3c4d", "current": false,
+  "user": { "id": 7, "email": "op@example.com", "fullName": "Op One", "role": "OPERATOR" },
+  "tenant": { "id": 2, "name": "Acme" },
+  "ip": "10.0.0.5", "browser": "Chrome", "os": "Windows", "device": "desktop",
+  "createdAt": "ISO", "lastActiveAt": "ISO", "expiresAt": "ISO",
+  "status": "live", "endKind": null, "endReason": null, "endedAt": null, "endedBy": null }
+```
+`tenant` is `null` for Super Admin sessions. `status`: `live` (not ended, before its maximum, within the idle limit or kept by the live-emergency exception) or `ended`. `endKind`: `signed_out` | `ended` (by an administrator) | `revoked` | `expired` | `idle` | `reuse`; a session past its maximum or idle limit that the 10-minute job has not marked yet shows `expired` / `max_lifetime` (or `idle` / `idle_timeout`) and counts as ended: the single end routes answer 409, the bulk routes do not count it. `endedBy`: `{ id, fullName }`; a tenant user (incl. ADMIN) sees a Super Admin or another tenant's user as `{ "id": null, "fullName": "Platform administrator" }`. Order: live first, then last activity (newest first).
+
+---
+
+### `GET /api/v1/security/sessions`
+**Query:** `status=live|recent` (default `live`), `tenant_id` (Super Admin only), `user_id`, `q` (e-mail or full name, ≤ 120 chars, matched literally), `limit` (1–200, default 50), `offset`. Malformed values → 400.
+
+**Response 200:** `{ "items": [Session], "total": 12 }`
+
+---
+
+### `POST /api/v1/security/sessions/:sid/end`
+**Purpose:** End one session (`end_kind = ended`, reason `ended_by_admin`). The user gets 401 `session_revoked` reason `ended` at once; live sockets get `client:revoked { reason: "ended" }` after the commit. Audited `SESSION_ENDED` (actor, `target_user_id`, reason, tenant).  
+**Limit:** 60 per 5 min per administrator (plus the global limit).
+
+**Response 200:** `{ "ended": 1 }` · **400** malformed sid, or `{ "code": "use_sign_out" }` for the caller's own current session · **404** unknown or outside the caller's scope · **409** `{ "code": "already_ended" }`
+
+---
+
+### `POST /api/v1/security/users/:id/end-sessions`
+**Purpose:** End every live session of one user (reason `ended_by_admin`; a tenant admin only those of its own tenant); the caller's own current session is kept when they end their own sessions. One `SESSIONS_ENDED_ALL` audit row (count, reason, tenant). Same limit as above.
+
+**Response 200:** `{ "ended": 2 }` (0 when nothing was live) · **400** bad id · **404** unknown, deleted or outside the caller's scope
+
+---
+
 # Users (`/api/v1/users`)
 
 All endpoints: `requireAuth` + `adminOnly`
