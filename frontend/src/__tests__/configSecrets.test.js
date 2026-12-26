@@ -49,7 +49,7 @@ describe('hidden fields', () => {
     expect(block).toMatch(/aria-describedby=\{masked \? hintId : undefined\}/);
     expect(block).toMatch(/<p id=\{hintId\}/);
     expect(block).toContain("'Not set'");
-    expect(SECRET_HINT).toBe('Hidden for security. Leave as is to keep the current value, or type a new one to change it.');
+    expect(SECRET_HINT).toBe('Hidden for security. Leave as is to keep the current value, or type a new one to change it. If you edit the action that holds it, type the full password again.');
   });
   it('the card reverts an emptied hidden field and sends •••• on toggle', () => {
     const s = src('ConfigCard.jsx');
@@ -117,7 +117,7 @@ describe('gateway files', () => {
 describe('refusals in the admin\'s words', () => {
   const err = (status, message, code) => Object.assign(new Error(message), { status, data: code ? { error: message, code } : { error: message } });
   it.each([
-    ['MASKED_VALUE_NOT_WRITTEN', 422, /hidden value could not be kept/],
+    ['MASKED_VALUE_NOT_WRITTEN', 422, /Type the full password again/],
     ['GATEWAY_FILE_MANAGED', 403, /managed on the Gateways screen/],
     ['GATEWAY_OWNERSHIP_UNKNOWN', 503, /Could not check whether this file belongs to a tenant gateway/],
     ['FS_GROUP_NOT_APPLIED', 409, /FreeSWITCH group/],

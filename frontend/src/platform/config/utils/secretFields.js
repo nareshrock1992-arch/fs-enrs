@@ -8,9 +8,9 @@ export const MASK = '••••';
 export const MASK_CHANGED = `${MASK} (changed)`;
 
 export const SECRET_HINT =
-  'Hidden for security. Leave as is to keep the current value, or type a new one to change it.';
+  'Hidden for security. Leave as is to keep the current value, or type a new one to change it. If you edit the action that holds it, type the full password again.';
 export const SECRET_PLACEHOLDER = `${MASK}  hidden`;
-export const MASKED_PART_HINT = `${MASK} is a hidden value. Leave it as is to keep the current value.`;
+export const MASKED_PART_HINT = `${MASK} is a hidden value. It is kept only while this whole action stays unchanged; if you edit the action, type the full password again.`;
 
 export const ROLLBACK_UNAVAILABLE_TIP =
   'This version was saved without the encryption key, so it cannot be restored exactly.';
@@ -73,7 +73,7 @@ export function isGatewayManaged(providerId, readOnly) {
 
 const CODE_MESSAGES = {
   MASKED_VALUE_NOT_WRITTEN:
-    'A hidden value could not be kept, so nothing was changed. Leave hidden fields as they are, or type the full new value.',
+    'You changed a setting or action that holds a hidden password, so nothing was changed. Type the full password again in that place, then deploy.',
   GATEWAY_FILE_MANAGED:
     'This gateway is managed on the Gateways screen. Nothing was changed here.',
   GATEWAY_OWNERSHIP_UNKNOWN:
