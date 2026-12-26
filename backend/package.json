@@ -12,6 +12,7 @@
     "seed:admin": "node src/db/seed-initial-admin.js",
     "gateway:encrypt": "node scripts/gateway-secrets.js encrypt",
     "gateway:rekey":   "node scripts/gateway-secrets.js rekey",
+    "config:secrets":  "node scripts/gateway-secrets.js config",
     "test":    "vitest run",
     "test:watch": "vitest",
     "verify:lua":       "node scripts/lua-syntax-check.js",

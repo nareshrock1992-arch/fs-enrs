@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useCallback, useState } from 'react'; // useCallback kept for reload
-import { History, ShieldCheck, Loader2, AlertCircle, Settings2, Lock } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { History, ShieldCheck, Loader2, AlertCircle, Settings2, Lock, ArrowRight } from 'lucide-react';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import { useConfigProvider }     from './hooks/useConfigProvider.js';
 import { useDeployment }         from './hooks/useDeployment.js';
@@ -13,6 +14,7 @@ import HierarchicalRenderer from './renderers/HierarchicalRenderer.jsx';
 import { describeChange }   from './utils/metadataUtils.js';
 import { viewOnlyOwner } from './inspectionView.js';
 import { describeOp }       from './renderers/applyHierarchicalOps.js';
+import { isGatewayManaged, GATEWAYS_SCREEN } from './utils/secretFields.js';
 
 /**
  * ConfigPage — single entry point for all configuration provider pages.
@@ -36,6 +38,9 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
   const { getChanges, clearProvider, getOps } = useConfigChangesStore();
 
   // Reactive pointer for hierarchical mode — triggers re-render when ops change.
+  // D4-d: the file of a tenant SIP gateway is written only by the Gateways module.
+  const gatewayManaged = isGatewayManaged(providerId, readOnly);
+
   const opPointer = useConfigChangesStore(s => s._ops?.get(providerId)?.pointer ?? -1);
 
   const [panel,      setPanel]      = useState(null); // 'history' | 'audit' | null
@@ -154,7 +159,22 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
         </p>
       )}
 
-      {readOnly && (
+      {gatewayManaged && (
+        <div className="alert alert-info" data-testid="gateway-managed-banner">
+          <Lock size={16} className="shrink-0 mt-0.5" />
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-semibold">Managed on the Gateways screen</p>
+            <p className="text-xs mt-0.5 opacity-80">
+              This trunk is changed on the Gateways screen, which keeps its password encrypted. Here it is view only.
+            </p>
+          </div>
+          <Link to={GATEWAYS_SCREEN} className="shrink-0 text-xs font-medium underline hover:no-underline flex items-center gap-1">
+            Open Gateways <ArrowRight size={12} />
+          </Link>
+        </div>
+      )}
+
+      {readOnly && !gatewayManaged && (
         <div className="alert alert-warning" data-testid="view-only-banner">
           <Lock size={16} className="shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
@@ -199,7 +219,7 @@ export default function ConfigPage({ providerId, title, subtitle, docType = 'fla
           <h2 className="text-sm font-semibold text-text-primary mb-3 flex items-center gap-2">
             <History size={14} /> Version History
           </h2>
-          <ConfigHistory providerId={providerId} onRollbackSuccess={reload} />
+          <ConfigHistory providerId={providerId} readOnly={readOnly} onRollbackSuccess={reload} />
         </div>
       )}
       {panel === 'audit' && (

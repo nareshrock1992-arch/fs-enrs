@@ -1,4 +1,5 @@
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { changeCellText } from './utils/secretFields.js';
 
 /**
  * ChangeSummary — pre-deploy change table with risk and restart indicators.
@@ -59,10 +60,10 @@ export default function ChangeSummary({ changeDescriptions }) {
                   )}
                 </td>
                 <td className="px-3 py-2 font-mono text-text-muted max-w-0">
-                  <p className="truncate">{c.sensitive ? '••••••' : c.from}</p>
+                  <p className="truncate">{changeCellText(c, 'from')}</p>
                 </td>
                 <td className="px-3 py-2 font-mono text-text-primary max-w-0">
-                  <p className="truncate">{c.sensitive ? '••••••' : c.to}</p>
+                  <p className="truncate">{changeCellText(c, 'to')}</p>
                 </td>
                 <td className="px-3 py-2">
                   <div className="flex flex-col gap-0.5">
@@ -90,7 +91,7 @@ export default function ChangeSummary({ changeDescriptions }) {
 
       {hasSensitive && (
         <p className="text-[10px] text-text-muted italic">
-          Sensitive values are masked in this summary.
+          Hidden values are never shown. "•••• (changed)" means a new value will replace the current one.
         </p>
       )}
     </div>

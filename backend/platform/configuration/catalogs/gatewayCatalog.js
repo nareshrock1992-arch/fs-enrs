@@ -7,7 +7,8 @@ import { applyMetaDefaults } from '../metadata/metadataSchema.js';
  * lookupGatewayParam(key) returns catalog metadata with applyMetaDefaults applied.
  */
 
-const gatewayCatalog = {
+// D4: exported so the Config Center secret rule (secrets/secretFields.js) reads the `sensitive` flags.
+export const gatewayCatalog = {
 
   // ── Identity / Routing ────────────────────────────────────────────────────
   proxy: {
@@ -57,6 +58,7 @@ const gatewayCatalog = {
     label:       'Password',
     description: 'SIP authentication password. Required when register is true.',
     type:        'password',
+    sensitive:   true,   // D4: masked in every Config Center output
     visibility:  'standard',
     restartRequired: false,
   },

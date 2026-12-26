@@ -168,6 +168,6 @@ export function describeChange(entry, oldValue, newValue) {
     to:              newValue  ?? '(unset)',
     restartRequired: meta.restartRequired ?? false,
     riskLevel:       meta.riskLevel       ?? 'low',
-    sensitive:       meta.sensitive       ?? false,
+    sensitive:       Boolean(meta.sensitive || entry.sensitive), // D4: the backend flags secret fields
   };
 }

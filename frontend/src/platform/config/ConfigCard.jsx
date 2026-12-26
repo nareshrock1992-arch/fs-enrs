@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw, GitBranch } from 'lucide-react';
 import RichInput from './RichInput.jsx';
+import { isSecretEntry, secretInputChange, secretValueForToggle, MASK } from './utils/secretFields.js';
 
 /**
  * ConfigCard — renders a single variable row in the configuration provider page.
@@ -22,6 +23,7 @@ export default function ConfigCard({
   entry,
   pendingChange,
   onChange,
+  onRevert,
   disabled = false,
   onSelect,
   isSelected = false,
@@ -32,12 +34,27 @@ export default function ConfigCard({
   const currentValue   = pendingChange?.value   !== undefined ? pendingChange.value   : (entry.value   ?? '');
   const currentEnabled = pendingChange?.enabled !== undefined ? pendingChange.enabled : entry.enabled;
 
+  const secret = isSecretEntry(entry);
+
   const handleValueChange = (val) => {
+    if (secret) {
+      // D4: an emptied hidden field means "keep the current value" — never send '' (it would erase the secret).
+      const next = secretInputChange(entry, val);
+      if (next.action === 'revert') {
+        if (currentEnabled === entry.enabled && onRevert) onRevert(entry.key);
+        else onChange({ key: entry.key, op: 'set', value: MASK, enabled: currentEnabled });
+        return;
+      }
+      onChange({ key: entry.key, op: 'set', value: next.value, enabled: currentEnabled });
+      return;
+    }
     onChange({ key: entry.key, op: 'set', value: val, enabled: currentEnabled });
   };
 
   const handleToggle = () => {
-    onChange({ key: entry.key, op: 'set', value: currentValue, enabled: !currentEnabled });
+    // D4: a hidden field switched on/off sends •••• = keep the live value.
+    const value = secret ? secretValueForToggle(entry, currentValue) : currentValue;
+    onChange({ key: entry.key, op: 'set', value, enabled: !currentEnabled });
   };
 
   const showRiskBadge    = meta.riskLevel && meta.riskLevel !== 'low';
@@ -167,7 +184,7 @@ export default function ConfigCard({
                 className="flex items-center justify-between gap-3 py-0.5"
               >
                 <span className="font-mono text-xs text-text-muted truncate flex-1">
-                  {alt.value}
+                  {secret ? MASK : alt.value}
                 </span>
                 <span className="text-[10px] text-text-muted shrink-0">
                   {alt.disabledHint}

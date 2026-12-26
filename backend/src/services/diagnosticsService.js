@@ -21,7 +21,8 @@ import { eslCommand, eslStatus } from './eslService.js';
 import { query } from '../db/pool.js';
 import { classifyFile, readOnlyError } from '../../platform/configuration/ownership/ownership.js';
 import { auditLogger } from '../../platform/configuration/audit/AuditLogger.js';
-import { gatewayKeyHealth, decryptSecret } from './secretBox.js';
+import { gatewayKeyHealth, gatewayKeyStatus, decryptSecret } from './secretBox.js';
+import { countConfigVersionsUnderOtherKey } from '../../platform/configuration/secrets/configSecretsReconcile.js';
 import { GATEWAY_PASSWORD_LABEL } from './gatewayPassword.js';
 
 // R1 A3 (KF-18): the Diagnostics "disable legacy extension" change is recorded in the same config_audit_log as
@@ -445,9 +446,18 @@ export async function checkGatewayKey() {
       if (!current) unreadable++;
     }
   } catch { unreadable = null; }   // e.g. migration 059 not applied: the count is unknown, the check still answers
-  const gateway_key = { ...key, gateways_unreadable_with_current_key: unreadable };
-  const counted = unreadable == null ? ' The gateways could not be counted.'
-    : unreadable ? ` ${unreadable} gateway password(s) cannot be read with the current key.` : '';
+  // D4: the encrypted exact copies of Config Center versions (rollback needs them) use the same key.
+  let versionsUnreadable = null;
+  // Counted by key id in SQL (one row back, nothing decrypted).
+  try {
+    versionsUnreadable = await countConfigVersionsUnderOtherKey(gatewayKeyStatus().keyId, query);
+  } catch { versionsUnreadable = null; }   // e.g. migration 060 not applied
+  const gateway_key = {
+    ...key, gateways_unreadable_with_current_key: unreadable, config_versions_unreadable_with_current_key: versionsUnreadable,
+  };
+  const counted = (unreadable == null ? ' The gateways could not be counted.'
+    : unreadable ? ` ${unreadable} gateway password(s) cannot be read with the current key.` : '')
+    + (versionsUnreadable ? ` ${versionsUnreadable} Config Center version(s) cannot be rolled back with the current key.` : '');
   let result;
   if (!key.configured) {
     result = warn(label, `Not set. New trunk passwords cannot be saved; calls are not affected.${counted}`,
@@ -455,7 +465,7 @@ export async function checkGatewayKey() {
   } else if (!key.readable || !key.valid) {
     result = fail(label, `${key.readable ? 'The key file does not hold exactly 64 hex characters.' : 'The key file cannot be read by the backend.'}${counted}`,
       'Fix the key file (64 hex characters, owned by the backend user, mode 0400) and restart the backend.');
-  } else if (key.permissions_too_open || unreadable) {
+  } else if (key.permissions_too_open || unreadable || versionsUnreadable) {
     result = warn(label, `Key loaded.${key.permissions_too_open ? ' Other users of this server can read the key file.' : ''}${counted}`,
       key.permissions_too_open ? 'chmod 0400 the key file.' : 'Enter those trunk passwords again, or run npm run gateway:rekey with the previous key as GATEWAY_KEY_FILE_OLD.');
   } else {

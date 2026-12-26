@@ -46,6 +46,7 @@ import { serveUpload } from './src/middleware/uploadsAccess.js';
 import { checkNodeTypeApiEndpoints } from './src/nodeTypes/selfCheck.js';
 import { scheduleStartupUsageSync } from './src/services/scheduleUsageSync.js';
 import { reconcileGatewayPasswordsAtStartup } from './src/services/gatewayPasswordReconcile.js';
+import { reconcileConfigSecretsAtStartup } from './platform/configuration/secrets/configSecretsReconcile.js';
 
 const app    = express();
 const server = http.createServer(app);
@@ -375,6 +376,9 @@ async function start() {
   // Runs after validateSchema (so migration 059 is in place) and is not awaited: it never delays or stops
   // the start-up; without GATEWAY_KEY_FILE it only logs a code.
   reconcileGatewayPasswordsAtStartup();
+  // D4: mask secrets in Config Center history written before D4 (exact copy encrypted first when the key is
+  // there). Idempotent, not awaited, never stops the start-up; logs counts only.
+  reconcileConfigSecretsAtStartup();
 
   // Start listening
   server.listen(config.port, () => {

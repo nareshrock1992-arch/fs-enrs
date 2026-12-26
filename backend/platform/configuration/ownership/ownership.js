@@ -117,6 +117,11 @@ export function isDialplanPath(filePath) {
   return relTail(filePath).startsWith('dialplan/');
 }
 
+/** D4-d: true for a file inside the FreeSWITCH sip_profiles directory (gateway files live there). */
+export function isSipProfilePath(filePath) {
+  return relTail(filePath).startsWith('sip_profiles/');
+}
+
 /**
  * Classify a configuration file.
  * @param {string} filePath  absolute or relative path
@@ -215,5 +220,21 @@ export function readOnlyError(filePath, classification) {
     code: 'READ_ONLY_CUSTOMER_FILE',
     ownership: classification,
     httpBody: { error: message, code: 'READ_ONLY_CUSTOMER_FILE', owner: classification?.owner ?? null },
+  });
+}
+
+/**
+ * D4-d: Config Center refusal for the file of a tenant SIP gateway. Only the Gateways module (0-G1/0-G2) writes
+ * these files: it keeps the encrypted trunk password, the 0640 file mode and the gateway's deploy state together.
+ */
+export function gatewayFileReadOnlyError(filePath) {
+  const message =
+    `${relTail(filePath)} is the file of a tenant SIP gateway and is view-only in Config Center. ` +
+    'Change this gateway on the Gateways screen (Settings → Gateways); nothing was changed.';
+  return Object.assign(new Error(message), {
+    status: 403,
+    statusCode: 403,
+    code: 'GATEWAY_FILE_MANAGED',
+    httpBody: { error: message, code: 'GATEWAY_FILE_MANAGED', owner: OWNER.ENRS_LEGACY },
   });
 }

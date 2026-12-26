@@ -3,11 +3,15 @@ import { History, RotateCcw, AlertCircle } from 'lucide-react';
 import { api } from '../../api/client.js';
 import RollbackModal from './RollbackModal.jsx';
 import { useDeployment } from './hooks/useDeployment.js';
+import { rollbackAvailable, ROLLBACK_UNAVAILABLE_TIP } from './utils/secretFields.js';
 
 /**
  * ConfigHistory — version history slide-over panel.
+ *
+ * readOnly: the file is view-only here (not managed by FS-ENRS, or a tenant gateway file) — no rollback offered.
+ * D4: a version saved without the encryption key (rollback_available: false) cannot be restored exactly.
  */
-export default function ConfigHistory({ providerId, onRollbackSuccess }) {
+export default function ConfigHistory({ providerId, readOnly = false, onRollbackSuccess }) {
   const [versions,   setVersions]   = useState([]);
   const [loading,    setLoading]    = useState(true);
   const [loadError,  setLoadError]  = useState(null);
@@ -108,8 +112,22 @@ export default function ConfigHistory({ providerId, onRollbackSuccess }) {
                   )}
                 </div>
               )}
+              {!v.is_active && !readOnly && !rollbackAvailable(v) && (
+                <p id={`rollback-na-${v.id}`} className="text-text-muted pt-1">{ROLLBACK_UNAVAILABLE_TIP}</p>
+              )}
             </div>
-            {!v.is_active && (
+            {!v.is_active && !readOnly && !rollbackAvailable(v) && (
+              <button
+                type="button"
+                disabled
+                aria-describedby={`rollback-na-${v.id}`}
+                data-testid="rollback-unavailable"
+                className="flex items-center gap-1 text-text-muted shrink-0 text-[10px] font-semibold cursor-not-allowed">
+                <RotateCcw size={11} />
+                Rollback not available
+              </button>
+            )}
+            {!v.is_active && !readOnly && rollbackAvailable(v) && (
               <button
                 onClick={() => setSelected(v)}
                 title="Roll back to this version"
