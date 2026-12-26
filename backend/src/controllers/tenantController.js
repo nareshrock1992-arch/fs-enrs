@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { query } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { cutOffTenant, notifySessionsEnded, withSessionLocks } from '../services/sessionService.js';
 
 const TenantSchema = z.object({
   name:      z.string().min(2).max(128),
@@ -70,18 +71,30 @@ export const createTenant = asyncHandler(async (req, res) => {
 });
 
 // PATCH /api/v1/tenants/:id
+// 0d: switching a tenant off ends every session of the tenant and its users in the same transaction
+// (lock order tenants → users → user_sessions) and disconnects their sockets after the commit.
 export const updateTenant = asyncHandler(async (req, res) => {
   const d = TenantSchema.partial().parse(req.body);
-  const { rows: [tenant] } = await query(
-    `UPDATE tenants SET
-       name      = COALESCE($2, name),
-       code      = COALESCE($3, code),
-       is_active = COALESCE($4, is_active),
-       updated_at = now()
-     WHERE id = $1 AND deleted_at IS NULL
-     RETURNING *`,
-    [req.params.id, d.name, d.code, d.is_active]
-  );
-  if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-  res.json(tenant);
+  const outcome = await withSessionLocks(async (tq) => {
+    const { rows: [before] } = await tq(
+      `SELECT id, is_active FROM tenants WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE`, [req.params.id]);
+    if (!before) return null;
+    const { rows: [tenant] } = await tq(
+      `UPDATE tenants SET
+         name      = COALESCE($2, name),
+         code      = COALESCE($3, code),
+         is_active = COALESCE($4, is_active),
+         updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING *`,
+      [req.params.id, d.name, d.code, d.is_active]
+    );
+    const ended = before.is_active && !tenant.is_active
+      ? await cutOffTenant(tq, { tenantId: tenant.id, reason: 'tenant_disabled', actorId: req.user.id, req })
+      : [];
+    return { tenant, ended };
+  });
+  if (!outcome) return res.status(404).json({ error: 'Tenant not found' });
+  notifySessionsEnded(outcome.ended, 'revoked');
+  res.json(outcome.tenant);
 });

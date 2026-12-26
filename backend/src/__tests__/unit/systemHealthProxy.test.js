@@ -16,6 +16,9 @@ vi.mock('../../infrastructure/index.js', () => {
   return { logger: { info: nop, warn: nop, error: nop, debug: nop } };
 });
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const fscc = await import('../../services/fsccClient.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');

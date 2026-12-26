@@ -7,6 +7,33 @@ import { fsConfig } from './fsConfig.js';
 // Never hardcode secrets — change them in .env only.
 export { fsConfig };
 
+// 0d: a whole number from the environment inside [min, max]; anything else falls back to the safe default and
+// is reported once at start (validateEnvironment). Never throws: a typo must not stop the backend.
+export const configWarnings = [];
+function boundedInt(name, def, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return def;
+  const s = String(raw).trim();
+  const n = /^\d+$/.test(s) ? Number(s) : NaN;
+  if (Number.isInteger(n) && n >= min && n <= max) return n;
+  configWarnings.push(`${name}="${s.slice(0, 20)}" is not a whole number from ${min} to ${max}; using ${def}.`);
+  return def;
+}
+
+// 0d: optional reverse-proxy trust (TRUST_PROXY). Accepted: empty/"off" (default: req.ip is the direct peer), a hop
+// count 1–5, or "loopback" / "uniquelocal" / "linklocal" (comma lists allowed). Anything else — also "true" or
+// addresses — is ignored with a start-up warning, like boundedInt. Returns undefined (off), a number or a string.
+const TRUST_PROXY_NAMES = new Set(['loopback', 'uniquelocal', 'linklocal']);
+export function parseTrustProxy(raw, warnings = configWarnings) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === '' || s === 'off') return undefined;
+  if (/^[1-5]$/.test(s)) return Number(s);
+  const parts = s.split(',').map((x) => x.trim());
+  if (parts.length && parts.every((x) => TRUST_PROXY_NAMES.has(x))) return [...new Set(parts)].join(',');
+  warnings.push(`TRUST_PROXY="${String(raw).trim().slice(0, 40)}" is not off, a hop count 1-5 or loopback/uniquelocal/linklocal; ignored (proxy not trusted).`);
+  return undefined;
+}
+
 export const config = {
   env:  process.env.NODE_ENV || 'development',
   port: Number(process.env.PORT) || 4100,
@@ -24,8 +51,20 @@ export const config = {
     accessSecret:  process.env.JWT_ACCESS_SECRET  || 'CHANGE_ME_access_secret_32plus',
     refreshSecret: process.env.JWT_REFRESH_SECRET || 'CHANGE_ME_refresh_secret_32plus',
     accessExpiry:  process.env.JWT_ACCESS_EXPIRY  || '15m',
+    // 0d: no longer used — a refresh token now lives exactly as long as its session (sessions.maxHours).
     refreshExpiry: process.env.JWT_REFRESH_EXPIRY || '7d',
   },
+
+  // 0d sessions (owner decisions D0d-2 / D0d-3, 2026-12-26). Idle counts real user activity only.
+  sessions: {
+    idleMinutes:          boundedInt('SESSION_IDLE_MINUTES', 30, 5, 1440),
+    maxHours:             boundedInt('SESSION_MAX_HOURS', 12, 1, 168),
+    // D0d-3: while the user's tenant has a live ERS conference or ENS campaign, idleness does not sign out —
+    // for at most this many minutes after the last real activity (never past maxHours). 0 = no exception.
+    liveEmergencyMinutes: boundedInt('SESSION_LIVE_EMERGENCY_MINUTES', 120, 0, 120),
+  },
+
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
 
   esl: {
     host:        process.env.ESL_HOST        || '127.0.0.1',

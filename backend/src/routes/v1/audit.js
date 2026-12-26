@@ -37,6 +37,8 @@ const PLATFORM_KEYS = new Set([
   'file', 'files', 'backup', 'backup_path', 'path', 'paths', 'file_path', 'fs_path', 'deployed_file',
   'reload', 'reload_message', 'restore_reload', 'esl_message', 'esl_warning', 'esl_host', 'esl_port',
   'host', 'port', 'server', 'server_id', 'internal_key', 'scope_tenant_id', 'restored',
+  // 0d (§2a.11): why a sign-in failed (wrong password vs inactive account) is for the Super Admin only.
+  'failure_reason',
 ]);
 // A server path or a host:port anywhere in a text (e.g. inside a deploy error message). A path starts the text or
 // follows a space, quote or bracket, so dates (12/25/2026) and ratios (3/4) are left alone.

@@ -1,3 +1,8 @@
+import {
+  isUserActive, noteSessionExpiry, setServiceUnavailable, endSession, clearSessionState,
+  isTemporaryRefusal, isSigningOut, beginSignOut, cancelSignOut,
+} from './session.js';
+
 export const BASE = import.meta.env.VITE_API_URL || '/api/v1';
 
 // Query string from a filter object. Unset filters (undefined / null) are left out: URLSearchParams turns
@@ -34,31 +39,97 @@ export function isTokenExpired(token, now = Date.now()) {
 }
 
 let refreshing = null;
+const REFRESH_LOCK = 'enrs-auth-refresh';
+
+async function runRefresh(tokenBefore) {
+  // Another tab may have renewed while this one waited for the lock: the refresh cookie
+  // has rotated, so use that tab's token instead of rotating again.
+  const current = getToken();
+  if (current && current !== tokenBefore && !isTokenExpired(current)) return { token: current };
+  let res;
+  try {
+    res = await fetch(`${BASE}/auth/refresh`, { method: 'POST', credentials: 'include' });
+  } catch {
+    return { status: 0 };
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    return { status: res.status, code: body?.code, reason: body?.reason };
+  }
+  noteSessionExpiry(res.headers?.get?.('X-Session-Expires-At'));
+  const { token } = await res.json().catch(() => ({}));
+  if (!token) return { status: 0 };
+  if (getToken()) localStorage.setItem('enrs_token', token);
+  return { token };
+}
 
 /**
- * Renews the 15-minute access token from the 7-day httpOnly refresh cookie.
- * One request at a time: callers that arrive while a renewal is running share
- * it (a page load used to send one refresh per API call). Stores the new token
- * unless the user signed out meanwhile.
- * Resolves { token } on success, else { status } (0 = network error).
+ * Renews the 15-minute access token from the httpOnly refresh cookie. The page's API calls,
+ * the page-load restore and the live socket all use this one function (the server rotates the
+ * refresh cookie on every renewal, so two renewals racing would look like a stolen token).
+ * One renewal at a time in this tab (callers share it) and, where the browser has Web Locks,
+ * across tabs too. Stores the new token unless the user signed out meanwhile.
+ * Resolves { token } on success, else { status, code?, reason? } (status 0 = network error).
  */
 export function refreshAccessToken() {
   if (!refreshing) {
-    refreshing = (async () => {
-      let res;
-      try {
-        res = await fetch(`${BASE}/auth/refresh`, { method: 'POST', credentials: 'include' });
-      } catch {
-        return { status: 0 };
-      }
-      if (!res.ok) return { status: res.status };
-      const { token } = await res.json().catch(() => ({}));
-      if (!token) return { status: 0 };
-      if (getToken()) localStorage.setItem('enrs_token', token);
-      return { token };
-    })().finally(() => { refreshing = null; });
+    const tokenBefore = getToken();
+    const run = () => runRefresh(tokenBefore);
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    refreshing = Promise.resolve()
+      .then(() => (locks?.request ? locks.request(REFRESH_LOCK, run) : run()))
+      .catch(() => ({ status: 0 }))
+      .finally(() => { refreshing = null; });
   }
   return refreshing;
+}
+
+// No network, 429 or a server fault (5xx): keep the token and try again a little later.
+const isTemporary = isTemporaryRefusal;
+let retryDelays = [1000, 2000, 4000];
+export function _setRefreshRetryDelaysForTests(d) { retryDelays = d; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** Renewal that rides out a short server outage: back-off retries, "temporarily unavailable" notice. */
+export async function refreshWithBackoff() {
+  for (let attempt = 0; ; attempt++) {
+    const r = await refreshAccessToken();
+    if (r.token) { setServiceUnavailable(false); return r; }
+    if (!isTemporary(r)) return r;
+    setServiceUnavailable(true);
+    if (attempt >= retryDelays.length) return r;
+    await sleep(retryDelays[attempt]);
+  }
+}
+
+/**
+ * Signs out this device. The server ends the session named by the refresh cookie, so this
+ * works with an expired access token (which is then not sent). Never throws.
+ * The live socket is stopped first, and 401s / client:revoked meanwhile are ignored (they are
+ * this sign-out, not a revoke). Local state is cleared only when the server signed out (2xx) or the
+ * session was already gone (401). Anything else (no network, 429, 5xx…) leaves the server session and
+ * cookie live, so local state is kept, the "temporarily unavailable" notice shows, the socket
+ * reconnects, and this resolves { ok: false, unavailable: true }.
+ */
+export async function logoutSession() {
+  beginSignOut();
+  if (refreshing) await refreshing;            // let a running rotation finish first
+  const token = getToken();
+  let res = null;
+  try {
+    res = await fetch(`${BASE}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: token && !isTokenExpired(token) ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {}
+  if (!res || !(res.ok || res.status === 401)) {
+    cancelSignOut();
+    setServiceUnavailable(true);
+    return { ok: false, unavailable: true };
+  }
+  clearSessionState();
+  return { ok: true };
 }
 
 const isAuthPath = path => path === '/auth/login' || path === '/auth/refresh';
@@ -107,31 +178,46 @@ async function request(method, path, body, opts = {}) {
     headers: {
       ...(resolvedBody instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      // Only real interaction in the last minute keeps the session from idling out (polling does not).
+      ...(isUserActive() ? { 'X-User-Active': '1' } : {}),
       ...opts.headers,
     },
     body: resolvedBody instanceof FormData ? resolvedBody : resolvedBody ? JSON.stringify(resolvedBody) : undefined,
   });
+  noteSessionExpiry(res.headers?.get?.('X-Session-Expires-At'));
 
   if (res.status === 401 && !isAuthPath(path)) {
-    const renewed = await refreshAccessToken();
-    if (renewed.token) {
-      return request(method, path, body, {
-        ...opts, headers: { Authorization: `Bearer ${renewed.token}` }
-      });
-    } else if (renewed.status === 0) {
-      // Backend unreachable: keep the session; the next call tries again.
-      throw Object.assign(new Error('Could not reach the server. Try again.'), { status: 0 });
+    // Our own sign-out is running: this 401 is expected; no refresh, no "session ended" page.
+    if (isSigningOut()) throw Object.assign(new Error('Signed out'), { status: 401 });
+    const refused = await res.json().catch(() => ({}));
+    if (!opts.retried) {
+      // One renewal attempt; a short outage is ridden out with back-off and never signs out.
+      const renewed = await refreshWithBackoff();
+      if (renewed.token) {
+        return request(method, path, body, {
+          ...opts, retried: true, headers: { ...opts.headers, Authorization: `Bearer ${renewed.token}` },
+        });
+      }
+      if (isTemporary(renewed)) {
+        throw Object.assign(new Error('Service temporarily unavailable. Try again shortly.'),
+          { status: renewed.status, code: 'auth_unavailable' });
+      }
+      endSession(renewed.reason || refused.reason || 'expired');
     } else {
-      localStorage.removeItem('enrs_token');
-      localStorage.removeItem('enrs_user');
-      // Redirect to login within the same sub-path prefix (BASE_URL = /enrs/ in prod, / in dev)
-      window.location.href = (import.meta.env.BASE_URL || '/') + 'login';
-      throw new Error('Session expired');
+      endSession(refused.reason || 'no_session');
     }
+    throw new Error('Session expired');
   }
 
-  if (opts.blob && res.ok) return res.blob();
+  if (opts.blob && res.ok) { setServiceUnavailable(false); return res.blob(); }
   const data = await res.json().catch(() => ({ error: res.statusText }));
+  if (res.status === 503 && data?.code === 'auth_unavailable') {
+    // The server could not check the session (database outage): stay signed in, say so, retry later.
+    setServiceUnavailable(true);
+    throw Object.assign(new Error('Service temporarily unavailable. Try again shortly.'),
+      { data, status: 503, code: 'auth_unavailable' });
+  }
+  if (res.ok) setServiceUnavailable(false);
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { data, status: res.status });
   return data;
 }
@@ -139,7 +225,7 @@ async function request(method, path, body, opts = {}) {
 export const api = {
   // Auth
   login:          (email, password) => request('POST', '/auth/login', { email, password }),
-  logout:         ()                => request('POST', '/auth/logout'),
+  logout:         ()                => logoutSession(),
   me:             ()                => request('GET',  '/auth/me'),
   changePassword: (cur, next)       => request('POST', '/auth/change-password', { currentPassword: cur, newPassword: next }),
 

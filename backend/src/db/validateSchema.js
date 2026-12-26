@@ -56,6 +56,12 @@ const REQUIRED = {
     'id', 'tenant_id', 'provider_id', 'xml_content', 'checksum', 'diff_summary', 'deploy_meta', 'is_active',
     'xml_content_enc', 'content_format',
   ],
+  // Migration 061 (0d sessions and revocation): every authenticated request reads this table.
+  user_sessions: [
+    'sid', 'user_id', 'tenant_id', 'created_at', 'last_active_at', 'expires_at', 'ip', 'user_agent',
+    'browser', 'os', 'device', 'refresh_hash', 'prev_refresh_hash', 'rotation_salt', 'rotated_at', 'ended_at', 'end_kind',
+    'ended_by', 'end_reason', 'live_exception_at',
+  ],
   // Migration 056 (0c IVR files on the managed-file writer): the IVR deploy records its state here.
   fs_managed_files: [
     'id', 'server_id', 'module', 'kind', 'file_path', 'checksum', 'state', 'backup_path', 'message',

@@ -95,8 +95,8 @@ Never mix auth middleware between these two surfaces.
 
 ### Authentication flow
 
-- Login issues a short-lived JWT access token (15m, Bearer) + long-lived refresh token (7d, httpOnly cookie).
-- `req.user` shape set by `requireAuth`: `{ id, email, role, tenantId }`. The `tenantId` is read from the JWT payload — **never trust the request body for a tenant user's tenant.** Resolve the tenant through `middleware/tenantScope.js` (`effectiveTenantId`, `requireTenantForWrite`, `resolveCreateTenant`), which binds tenant users to their token and handles SUPER_ADMIN.
+- Login creates a tracked session (`user_sessions`, 0d) and issues a short-lived JWT access token (15m, Bearer) + a rotating refresh token (httpOnly, SameSite strict cookie) that lives as long as the session: idle sign-out after 30 min without real activity, maximum 12 h (`SESSION_IDLE_MINUTES`, `SESSION_MAX_HOURS`). Every request checks the session; ended sessions get 401 `session_revoked`.
+- `req.user` shape set by `requireAuth`: `{ id, email, role, tenantId, sid }`. The `tenantId` is read from the JWT payload — **never trust the request body for a tenant user's tenant.** Resolve the tenant through `middleware/tenantScope.js` (`effectiveTenantId`, `requireTenantForWrite`, `resolveCreateTenant`), which binds tenant users to their token and handles SUPER_ADMIN.
 - Roles: `SUPER_ADMIN > ADMIN > SUPERVISOR > OPERATOR > VIEWER`. Named middleware exports in `rbac.js` (e.g. `adminOrSuper`, `canTriggerEns`) should be used instead of inline role checks.
 - **SUPER_ADMIN has full administrative access to all tenants and every tenant-scoped feature, in "All Tenants" mode and with a tenant selected.** This is a permanent rule for every module — see `GOVERNANCE.md` → "SUPER_ADMIN Global Administrative Access — Permanent Governance Rule" (behaviour, safeguards, required tests) before adding or changing any authorization.
 

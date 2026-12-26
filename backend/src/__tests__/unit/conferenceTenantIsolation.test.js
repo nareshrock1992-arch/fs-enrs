@@ -52,6 +52,9 @@ vi.mock('../../services/freeSwitchPathService.js', () => ({
   fsPathService: { getRecordingDirForType: () => REC, getIvrRecordingDir: () => REC, getEnrsSoundDir: () => REC, getSoundDir: () => REC, getRecordingDir: () => REC },
 }));
 
+// 0d: sessions are not the subject here — every verified token counts as a live session (fixtures/trustedSessions.js).
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');
 const router = (await import('../../routes/v1/monitoring.js')).default;

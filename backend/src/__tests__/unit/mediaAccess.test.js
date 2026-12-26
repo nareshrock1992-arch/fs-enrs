@@ -16,6 +16,9 @@ vi.mock('../../db/pool.js', () => ({
   withTransaction: vi.fn(), pool: { connect: vi.fn() },
 }));
 
+// 0d: the session rule of media links is tested in sessions.unit.test.js; here every verified link / token is live.
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+
 const { config } = await import('../../config/index.js');
 const { signMediaAccess, requireMediaAccess, issueMediaAccess, MEDIA_ACCESS_TTL_SEC } = await import('../../middleware/mediaAccess.js');
 const { requireAuth } = await import('../../middleware/auth.js');
@@ -58,6 +61,11 @@ describe('scoped media access signatures', () => {
   it('a signature can NEVER be used as an API bearer token (derived signing key)', async () => {
     const sig = signMediaAccess({ user, resource: 'media', id: '7', purpose: 'stream' });
     expect((await request(app).get('/api/anything').set('Authorization', `Bearer ${sig}`)).status).toBe(401);
+  });
+
+  it('0d: a link carries the session id of the user who asked for it (D0d-6)', () => {
+    const sig = signMediaAccess({ user: { ...user, sid: '11111111-2222-4333-8444-555555555555' }, resource: 'media', id: '7', purpose: 'stream' });
+    expect(jwt.decode(sig)).toMatchObject({ sid: '11111111-2222-4333-8444-555555555555', sub: '5', tid: 2 });
   });
 
   it('a full session JWT is NOT accepted as a signature', async () => {

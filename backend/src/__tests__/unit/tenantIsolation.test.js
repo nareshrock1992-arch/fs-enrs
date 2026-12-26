@@ -39,6 +39,10 @@ const scoped = (sql, rows, tenantParam, saParamUsed) => rows
 function emulate(sql, p = []) {
   calls.push({ sql, p });
   const s = sql.replace(/\s+/g, ' ');
+  // 0d: session rows and audit rows (the session rules themselves are tested in sessions*.test.js)
+  if (/^INSERT INTO user_sessions/.test(s.trim())) return { rows: [{ sid: '00000000-0000-4000-8000-00000000000' + (calls.length % 10), expires_at: new Date(Date.now() + 12 * 3600e3) }] };
+  if (/^UPDATE user_sessions SET ended_at/.test(s.trim())) return { rows: [], rowCount: 0 };
+  if (/^INSERT INTO audit_logs/.test(s.trim())) return { rows: [], rowCount: 1 };
   if (/FROM tenants WHERE id = \$1/.test(s)) return { rows: tenants.filter(t => t.id === Number(p[0]) && t.active).map(t => ({ id: t.id })) };
   if (/^SELECT id, role, tenant_id, is_active FROM users WHERE id = \$1/.test(s.trim())) return { rows: live().filter(u => u.id === Number(p[0])) };
   if (/^UPDATE users SET deleted_at/.test(s.trim())) {
@@ -75,9 +79,13 @@ function emulate(sql, p = []) {
 }
 vi.mock('../../db/pool.js', () => ({
   query: vi.fn(async (sql, p) => emulate(sql, p)),
-  withTransaction: vi.fn(), pool: { connect: vi.fn() },
+  withTransaction: vi.fn(async (fn) => fn(async (sql, p) => emulate(sql, p))), pool: { connect: vi.fn() },
 }));
 vi.mock('../../services/eslService.js', () => ({ setSocketIO: vi.fn(), eslStatus: () => ({ connected: false }) }));
+
+// 0d: route and tenant rules are the subject here — every verified token counts as a live session.
+vi.mock('../../services/sessionService.js', async (orig) => (await import('../fixtures/trustedSessions.js')).trustedSessions(await orig()));
+const sessionEnds = (reason, userId) => calls.filter(c => /UPDATE user_sessions SET ended_at/.test(c.sql) && c.p[1] === reason && c.p[3] === userId);
 
 const { config } = await import('../../config/index.js');
 const tenantScope = await import('../../middleware/tenantScope.js');
@@ -156,7 +164,7 @@ describe('authentication middleware fails closed for identities without a tenant
       expect((await request(app).get(`/probe/token?token=${t}`)).status).toBe(403);   // legacy ?token= too
     }
   });
-  it('logout stays available to a tenant-less account (requireAuthSelf); /me and change-password do not', async () => {
+  it('logout stays available to a tenant-less account (0d: no auth middleware, it ends only the named session); /me and change-password do not', async () => {
     expect((await request(app).get('/probe/self').set(as(ORPHAN))).status).toBe(200);
     expect((await request(app).post('/auth/logout').set(as(ORPHAN))).status).toBe(200);
     expect((await request(app).get('/auth/me').set(as(ORPHAN))).status).toBe(403);
@@ -211,12 +219,20 @@ describe('users API — tenant admins never reach SUPER_ADMINs or other tenants'
     expect(r.status).toBe(200);
     expect(users.find(u => u.id === 4)).toMatchObject({ tenant_id: 10, full_name: 'Op Ten' });
   });
-  it('legitimate same-tenant work still succeeds; a password reset revokes the user\'s refresh session', async () => {
+  it('legitimate same-tenant work still succeeds; a password reset and a delete end the user\'s sessions (0d)', async () => {
     expect((await request(app).get('/users/4').set(as(A10))).status).toBe(200);
     const r = await request(app).put('/users/4').set(as(A10)).send({ password: 'NewPass1!x' });
     expect(r.status).toBe(200);
     expect(users.find(u => u.id === 4).refresh_token_hash).toBeNull();
+    expect(sessionEnds('password_reset', 4)).toHaveLength(1);
     expect((await request(app).delete('/users/4').set(as(A10))).status).toBe(204);
+    expect(sessionEnds('user_deleted', 4)).toHaveLength(1);
+  });
+  it('0d: a refused edit (other tenant, SUPER_ADMIN) ends nobody\'s sessions', async () => {
+    await request(app).put('/users/5').set(as(A10)).send({ password: 'Taken0ver!x' });
+    await request(app).put('/users/1').set(as(A10)).send({ is_active: false });
+    await request(app).delete('/users/6').set(as(A10));
+    expect(calls.filter(c => /user_sessions/.test(c.sql))).toHaveLength(0);
   });
 });
 
@@ -261,21 +277,29 @@ describe('login / refresh / change-password', () => {
     expect((await request(app).post('/auth/login').send({ email: 'sa1@x.test', password: 'SuperA1!x' })).status).toBe(200);
     expect((await request(app).post('/auth/login').send({ email: 'a10@x.test', password: 'AdminT1!x' })).status).toBe(200);
   });
-  it('refresh is refused for a tenant-less non-SUPER_ADMIN even with a valid refresh token', async () => {
+  it('a pre-0d refresh token (no session) is refused, also with a matching stored hash', async () => {
     const rt = jwt.sign({ userId: 7 }, config.jwt.refreshSecret, { expiresIn: '1h' });
     users.find(u => u.id === 7).refresh_token_hash = await bcrypt.hash(rt, 4);
     const r = await request(app).post('/auth/refresh').set('Cookie', `refresh_token=${rt}`);
     expect(r.status).toBe(401);
+    expect(r.body).toMatchObject({ code: 'session_revoked', reason: 'no_session' });
     expect(r.body.token).toBeUndefined();
   });
-  it('changing your password rotates the refresh token (old sessions can no longer refresh)', async () => {
+  it('changing your password ends the account\'s other sessions (0d); no new refresh cookie is needed', async () => {
     await setPw(3, 'AdminT1!x');
     const r = await request(app).post('/auth/change-password').set(as(A10)).send({ currentPassword: 'AdminT1!x', newPassword: 'AdminT2!x' });
     expect(r.status).toBe(200);
-    const upd = updates().find(c => /password_hash = \$1, refresh_token_hash = \$2/.test(c.sql));
-    expect(upd).toBeTruthy();
-    expect(upd.p[1]).not.toBe('R3');                                    // a new refresh hash, not the old one
-    expect(String(r.headers['set-cookie'] || '')).toMatch(/refresh_token=/);
+    expect(updates().find(c => /SET password_hash = \$1, updated_at = now\(\) WHERE id = \$2/.test(c.sql))).toBeTruthy();
+    expect(sessionEnds('password_changed', 3)).toHaveLength(1);
+  });
+  it('0d: sign-in issues tokens that name the new session (row + SIGN_IN audit in one transaction)', async () => {
+    await setPw(3, 'AdminT1!x');
+    const r = await request(app).post('/auth/login').send({ email: 'a10@x.test', password: 'AdminT1!x' });
+    expect(r.status).toBe(200);
+    const { sid } = jwt.decode(r.body.token);
+    expect(sid).toMatch(/^00000000-/);
+    expect(String(r.headers['set-cookie'])).toMatch(/SameSite=Strict/);
+    expect(calls.some(c => /INSERT INTO audit_logs/.test(c.sql) && c.p[1] === 'SIGN_IN')).toBe(true);
   });
   it('account state is not revealed without the password (no enumeration of orphan accounts)', async () => {
     await setPw(7, 'Orphan1!x');
@@ -290,20 +314,20 @@ describe('login / refresh / change-password', () => {
 
 describe('Socket.IO authentication', () => {
   const fakeSocket = () => ({ emit: vi.fn(), join: vi.fn() });
-  it('tenant-less identity joins no rooms and gets auth.error', () => {
+  it('tenant-less identity joins no rooms and gets auth.error', async () => {
     const s = fakeSocket();
-    authenticateSocket(s, ORPHAN);
+    await authenticateSocket(s, ORPHAN);
     expect(s.join).not.toHaveBeenCalled();
     expect(s.emit).toHaveBeenCalledWith('auth.error', 'Tenant context required');
   });
-  it('tenant user joins exactly their own tenant room; SUPER_ADMIN joins no tenant room', () => {
-    const s = fakeSocket(); authenticateSocket(s, A10);
+  it('tenant user joins exactly their own tenant room; SUPER_ADMIN joins no tenant room', async () => {
+    const s = fakeSocket(); await authenticateSocket(s, A10);
     expect(s.join.mock.calls.map(c => c[0])).toEqual(['authenticated', 'user:3', 'role:ADMIN', 'tenant:10']);
-    const a = fakeSocket(); authenticateSocket(a, SA);
+    const a = fakeSocket(); await authenticateSocket(a, SA);
     expect(a.join.mock.calls.map(c => c[0])).toEqual(['authenticated', 'user:1', 'role:SUPER_ADMIN']);
   });
-  it('missing or invalid token → auth.error, no rooms', () => {
-    const s = fakeSocket(); authenticateSocket(s, undefined); authenticateSocket(s, 'not-a-jwt');
+  it('missing or invalid token → auth.error, no rooms', async () => {
+    const s = fakeSocket(); await authenticateSocket(s, undefined); await authenticateSocket(s, 'not-a-jwt');
     expect(s.join).not.toHaveBeenCalled();
     expect(s.emit.mock.calls.map(c => c[1])).toEqual(['No token', 'Invalid token']);
   });

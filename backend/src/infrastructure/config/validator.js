@@ -11,6 +11,7 @@
  */
 
 import { logger } from '../logger.js';
+import { configWarnings } from '../../config/index.js';
 
 const log = logger.child({ module: 'config-validator' });
 
@@ -113,6 +114,10 @@ export function validateEnvironment() {
 
   for (const msg of warnings) {
     log.warn(`[config] SECURITY WARNING: ${msg}`);
+  }
+  // 0d: out-of-range session settings (config/index.js already fell back to the safe default).
+  for (const msg of configWarnings) {
+    log.warn(`[config] ${msg}`);
   }
 
   if (errors.length > 0) {

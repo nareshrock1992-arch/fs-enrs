@@ -7,6 +7,7 @@ import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { effectiveTenantId, validateTargetTenant } from '../../middleware/tenantScope.js';
 import { query } from '../../db/pool.js';
 import { passwordSchema } from '../../validators/passwordPolicy.js';
+import { cutOffUser, notifySessionsEnded, withSessionLocks } from '../../services/sessionService.js';
 
 const router = Router();
 router.use(requireAuth, superAdminOrAdmin);
@@ -182,27 +183,63 @@ router.put('/:id', asyncHandler(async (req, res) => {
 
   let hash = null;
   if (d.password) hash = await bcrypt.hash(d.password, 12);
-
-  const { rows } = await query(
-    `UPDATE users SET
-       email              = COALESCE($3, email),
-       full_name          = COALESCE($4, full_name),
-       role               = COALESCE($5, role),
-       is_active          = COALESCE($6, is_active),
-       password_hash      = COALESCE($7, password_hash),
-       tenant_id          = CASE WHEN $8 THEN NULL WHEN $9::int IS NOT NULL THEN $9::int ELSE tenant_id END,
-       -- a password reset revokes the user's existing refresh session
-       refresh_token_hash = CASE WHEN $7::text IS NOT NULL THEN NULL ELSE refresh_token_hash END,
-       updated_at         = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($2::int IS NULL OR tenant_id = $2)
-       ${NOT_SUPER_ADMIN_FOR_TENANT_ADMINS}
-     RETURNING id, email, full_name, role, is_active, tenant_id`,
-    [req.params.id, tenantId, d.email?.toLowerCase(), d.full_name, d.role, d.is_active, hash, promotingToSuperAdmin, assignTenant]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'User not found' });
-  res.json(rows[0]);
+  // 0d: the change and the cut-off of the user's sessions are one transaction (users → user_sessions), so a
+  // disabled account, a reset password, a new role or a new tenant stops every old token at once.
+  const outcome = await withSessionLocks(async (tq) => {
+    // Same scope as the UPDATE (a tenant admin never locks another tenant's or a SUPER_ADMIN's row). FOR NO KEY UPDATE:
+    // like the UPDATE's own row lock, it does not block the FOR KEY SHARE that inserting a session or an audit row
+    // takes on this user, so the expiry job does not wait on a cut-off (an e-mail change still takes the stronger
+    // key lock; the single deadlock retry covers that rare case).
+    const { rows: [before] } = await tq(
+      `SELECT id, role, tenant_id, is_active FROM users
+        WHERE id = $1 AND deleted_at IS NULL
+          AND ($2::int IS NULL OR tenant_id = $2)
+          ${NOT_SUPER_ADMIN_FOR_TENANT_ADMINS}
+        FOR NO KEY UPDATE`, [req.params.id, tenantId]);
+    if (!before) return null;
+    const { rows: [after] } = await tq(
+      `UPDATE users SET
+         email              = COALESCE($3, email),
+         full_name          = COALESCE($4, full_name),
+         role               = COALESCE($5, role),
+         is_active          = COALESCE($6, is_active),
+         password_hash      = COALESCE($7, password_hash),
+         tenant_id          = CASE WHEN $8 THEN NULL WHEN $9::int IS NOT NULL THEN $9::int ELSE tenant_id END,
+         -- pre-0d column, unused since migration 061 (sessions are ended below); kept for rollback
+         refresh_token_hash = CASE WHEN $7::text IS NOT NULL THEN NULL ELSE refresh_token_hash END,
+         updated_at         = now()
+       WHERE id = $1 AND deleted_at IS NULL
+         AND ($2::int IS NULL OR tenant_id = $2)
+         ${NOT_SUPER_ADMIN_FOR_TENANT_ADMINS}
+       RETURNING id, email, full_name, role, is_active, tenant_id`,
+      [req.params.id, tenantId, d.email?.toLowerCase(), d.full_name, d.role, d.is_active, hash, promotingToSuperAdmin, assignTenant]
+    );
+    if (!after) return null;
+    const reasons = cutOffReasons(before, after, hash !== null);
+    const ended = reasons.length
+      ? await cutOffUser(tq, {
+        userId: after.id, reason: reasons.join(','), actorId: req.user.id, req,
+        // An administrator editing their OWN account (e.g. their own password) keeps the session making this request;
+        // every other session of theirs ends. Deactivating yourself ends all of them. (Own role change is refused above.)
+        exceptSid: after.id === req.user.id && after.is_active ? req.user.sid : null,
+      })
+      : [];
+    return { after, ended };
+  });
+  if (!outcome) return res.status(404).json({ error: 'User not found' });
+  notifySessionsEnded(outcome.ended, 'revoked');
+  res.json(outcome.after);
 }));
+
+// Why an edit ends the user's sessions (empty = it does not).
+export function cutOffReasons(before, after, passwordReset) {
+  const reasons = [];
+  if (before.is_active && !after.is_active) reasons.push('user_disabled');
+  if (passwordReset) reasons.push('password_reset');
+  if ((before.tenant_id ?? null) !== (after.tenant_id ?? null)) reasons.push('tenant_changed');
+  if (before.role !== after.role) reasons.push('role_changed');
+  return reasons;
+}
 
 // DELETE /api/v1/users/:id
 router.delete('/:id', asyncHandler(async (req, res) => {
@@ -211,14 +248,19 @@ router.delete('/:id', asyncHandler(async (req, res) => {
 
   const tenantId = req.user.role === 'SUPER_ADMIN' ? null : scopeOf(req);
 
-  const { rowCount } = await query(
-    `UPDATE users SET deleted_at = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($2::int IS NULL OR tenant_id = $2)
-       ${NOT_SUPER_ADMIN_FOR_TENANT_ADMINS}`,
-    [req.params.id, tenantId]
-  );
-  if (!rowCount) return res.status(404).json({ error: 'User not found' });
+  const ended = await withSessionLocks(async (tq) => {
+    const { rowCount } = await tq(
+      `UPDATE users SET deleted_at = now()
+       WHERE id = $1 AND deleted_at IS NULL
+         AND ($2::int IS NULL OR tenant_id = $2)
+         ${NOT_SUPER_ADMIN_FOR_TENANT_ADMINS}`,
+      [req.params.id, tenantId]
+    );
+    if (!rowCount) return null;
+    return cutOffUser(tq, { userId: Number(req.params.id), reason: 'user_deleted', actorId: req.user.id, req });
+  });
+  if (!ended) return res.status(404).json({ error: 'User not found' });
+  notifySessionsEnded(ended, 'revoked');
   res.status(204).end();
 }));
 
