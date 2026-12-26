@@ -46,6 +46,7 @@ import ErrorBoundary        from './components/ui/ErrorBoundary.jsx';
 import TenantList          from './pages/admin/TenantList.jsx';
 import AuditLog            from './pages/admin/AuditLog.jsx';
 import SystemHealth        from './pages/admin/SystemHealth.jsx';
+import ActiveSessions      from './pages/security/ActiveSessions.jsx';
 
 function RequireAuth({ children }) {
   const token = useAuthStore(s => s.token);
@@ -125,6 +126,7 @@ export default function App() {
         <Route path="tenants"  element={<RequireSuperAdmin><TenantList /></RequireSuperAdmin>} />
         <Route path="audit"    element={<RequireAdmin><AuditLog /></RequireAdmin>} />
         <Route path="system-health" element={<RequireSuperAdmin><SystemHealth /></RequireSuperAdmin>} />
+        <Route path="security/sessions" element={<RequireAdmin><ActiveSessions /></RequireAdmin>} />
         <Route path="settings" element={<RequireAdmin><SettingsPage /></RequireAdmin>} />
         <Route path="settings/gateways" element={<RequireAdmin><TelephonyGateways /></RequireAdmin>} />
         <Route path="settings/phone-registrations" element={<RequireAdmin><PhoneRegistrations /></RequireAdmin>} />

@@ -1,15 +1,17 @@
 import { notify } from '../ui/Toast.jsx';
 import { useState, useEffect, useRef } from 'react';
-import { Menu, Sun, Moon, LogOut, KeyRound, Building2, ChevronDown } from 'lucide-react';
+import { Menu, Sun, Moon, LogOut, KeyRound, Building2, ChevronDown, UserRound } from 'lucide-react';
 import { useAuthStore } from '../../store/authStore.js';
 import { useTheme } from '../../hooks/useTheme.js';
 import { api } from '../../api/client.js';
 import { useNavigate } from 'react-router-dom';
 import ChangePasswordDialog from './ChangePasswordDialog.jsx';
+import MySessionsDialog from './MySessionsDialog.jsx';
 
 export default function Header({ onMenuToggle, menuOpen }) {
   const { isDark, toggle } = useTheme();
   const [pwOpen, setPwOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const { user, logout } = useAuthStore();
   const navigate = useNavigate();
 
@@ -44,20 +46,31 @@ export default function Header({ onMenuToggle, menuOpen }) {
       </button>
 
       <div className="flex items-center gap-2 pl-1 border-l border-surface-border ml-1">
-        <div className="text-right hidden sm:block">
-          <p className="text-xs font-medium text-text-primary leading-tight">
-            {user?.fullName || user?.email}
-          </p>
-          <p className="text-[10px] text-text-muted capitalize">
-            {user?.role?.toLowerCase()}
-          </p>
-        </div>
+        {/* Your account: who you are and the devices you are signed in on (0d). */}
+        <button type="button" onClick={() => setAccountOpen(true)} aria-label="Your account"
+                className="hidden sm:flex items-center gap-1.5 rounded-md px-1.5 py-0.5 hover:bg-surface-hover"
+                title="Your account and signed-in devices">
+          <span className="text-right">
+            <span className="block text-xs font-medium text-text-primary leading-tight">
+              {user?.fullName || user?.email}
+            </span>
+            <span className="block text-[10px] text-text-muted capitalize">
+              {user?.role?.toLowerCase()}
+            </span>
+          </span>
+          <ChevronDown size={12} className="text-text-muted" aria-hidden="true" />
+        </button>
+        <button type="button" onClick={() => setAccountOpen(true)} className="btn-ghost p-1.5 sm:hidden"
+                title="Your account" aria-label="Your account">
+          <UserRound size={16} />
+        </button>
         <button type="button" onClick={handleLogout} className="btn-ghost p-1.5 text-red-500 hover:bg-red-500/10"
                 title="Sign out" aria-label="Sign out">
           <LogOut size={16} />
         </button>
       </div>
       {pwOpen && <ChangePasswordDialog onClose={() => setPwOpen(false)} />}
+      {accountOpen && <MySessionsDialog onClose={() => setAccountOpen(false)} />}
     </header>
   );
 }

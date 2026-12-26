@@ -27,6 +27,7 @@ import auditRoutes          from './audit.js';
 import systemHealthRoutes from './systemHealth.js';
 import freeswitchServerRoutes from './freeswitchServer.js';
 import phoneRegistrationRoutes from './phoneRegistrations.js';
+import securityRoutes from './security.js';
 
 const router = Router();
 
@@ -61,5 +62,6 @@ router.use('/audit',           auditRoutes);
 router.use('/system-health',   systemHealthRoutes);   // OPS-10, super admins, read-only
 router.use('/freeswitch-server', freeswitchServerRoutes); // 0-G1 WP7, super admins
 router.use('/phone-registrations', phoneRegistrationRoutes);
+router.use('/security',        securityRoutes);       // 0d PR 2: Active sessions (SUPER_ADMIN, ADMIN)
 
 export default router;
