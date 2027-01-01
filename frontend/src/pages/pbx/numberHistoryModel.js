@@ -56,7 +56,12 @@ export function historyLines(entries = []) {
         text = to ? `Added · calls go to ${to}` : 'Added';
         break;
       }
-      case 'number.revived': text = 'Added again (it had been removed)'; break;
+      case 'number.revived': {
+        // Adding a removed number again may change its settings: show them like an edit.
+        const what = changePhrases(changes, d.type ?? null);
+        text = ['Added again (it had been removed)', ...what].join(' · ');
+        break;
+      }
       case 'number.changed': text = changePhrases(changes, d.type ?? null).join(' · ') || 'Changed'; break;
       case 'number.switched_on': text = 'Switched on'; break;
       case 'number.switched_off': text = 'Switched off'; break;

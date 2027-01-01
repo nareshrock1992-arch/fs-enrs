@@ -36,6 +36,13 @@ describe('history lines', () => {
     expect(lines[6].who).toBe('Platform');
   });
 
+  it('adding a removed number again shows what changed, like an edit (lab case)', () => {
+    const [line] = historyLines([e(8, 'number.revived', { type: 'IVR', previous: { type: 'IVR', ivr_flow_id: '182' },
+      changes: { description: ['Old label', 'New label'],
+        ivr_flow_id: [{ id: '182', name: 'Trigger' }, { id: '181', name: 'Blast' }] } })]);
+    expect(line.text).toBe('Added again (it had been removed) · calls go to: IVR “Trigger” → IVR “Blast” · label “Old label” → “New label”');
+  });
+
   it('phrases for several fields at once; an empty label reads "none"; unknown actions stay neutral', () => {
     expect(changePhrases({ number: ['1', '2'], description: ['A', null], is_active: [true, false] }))
       .toEqual(['number 1 → 2', 'label “A” → none', 'switched off']);
