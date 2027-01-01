@@ -34,10 +34,13 @@ export async function within(promise, ms, fallback) {
 
 const TRUNKS_SQL = `
   SELECT g.name, g.type, g.register, g.is_active, g.last_deployed_at, g.deploy_state, g.deploy_message,
+         (g.updated_at > g.last_deployed_at) AS changed_since_deploy,   -- an apply sets both to the same now()
+         (g.deleted_at IS NOT NULL) AS deleted,
          g.tenant_id, t.name AS tenant_name
     FROM sip_gateways g
     LEFT JOIN tenants t ON t.id = g.tenant_id
-   WHERE g.deleted_at IS NULL AND ($1::int IS NULL OR g.tenant_id = $1)
+   WHERE (g.deleted_at IS NULL OR (g.last_deployed_at IS NOT NULL AND g.runtime_released_at IS NULL))
+     AND ($1::int IS NULL OR g.tenant_id = $1)
    ORDER BY g.name`;
 
 // Every gateway the platform knows, all tenants, including deleted ones FreeSWITCH may still run: used only to tell
@@ -46,28 +49,31 @@ const KNOWN_TRUNK_NAMES_SQL = `
   SELECT name FROM sip_gateways
    WHERE deleted_at IS NULL OR (last_deployed_at IS NOT NULL AND runtime_released_at IS NULL)`;
 
-// Per IVR flow in scope: latest published version and the latest deploy (success or not).
+// Per IVR flow in scope: latest PUBLISHED version (what callers hear: ivrInternalController serves it) and the latest
+// deploy (success or not), which writes the number bindings to the phone system.
 const IVR_SQL = `
-  SELECT f.name,
-         (SELECT MAX(v.version_number) FROM ivr_flow_versions v WHERE v.ivr_flow_id = f.id)::int AS latest_version,
-         d.version_number AS deployed_version, d.deployed_at, d.status AS deploy_status, u.full_name AS deployed_by_name
+  SELECT f.name, f.flow_uuid, t.name AS tenant_name,
+         (SELECT MAX(v.version_number) FROM ivr_flow_versions v
+           WHERE v.ivr_flow_id = f.id AND v.published_at IS NOT NULL)::int AS latest_version,
+         d.deployed_at, d.status AS deploy_status, u.full_name AS deployed_by_name
     FROM ivr_flows f
+    LEFT JOIN tenants t ON t.id = f.tenant_id
     LEFT JOIN LATERAL (
       SELECT version_number, deployed_at, status, deployed_by FROM ivr_flow_deployments
        WHERE flow_uuid = f.flow_uuid ORDER BY deployed_at DESC LIMIT 1
     ) d ON true
     LEFT JOIN users u ON u.id = d.deployed_by
    WHERE f.deleted_at IS NULL AND ($1::int IS NULL OR f.tenant_id = $1)
-     AND (d.deployed_at IS NOT NULL OR EXISTS (SELECT 1 FROM ivr_flow_versions v WHERE v.ivr_flow_id = f.id))
+     AND (d.deployed_at IS NOT NULL OR EXISTS (SELECT 1 FROM ivr_flow_versions v WHERE v.ivr_flow_id = f.id AND v.published_at IS NOT NULL))
    ORDER BY d.deployed_at DESC NULLS LAST, f.name
    LIMIT 200`;
 
-// The shared IVR files (dialplan + executor): the least healthy latest state wins.
+// The shared IVR files: the most recently changed one says how the last IVR change went (an old row for a path no
+// longer used is never updated, so ranking by severity would keep reporting an old failure).
 const IVR_FILE_SQL = `
   SELECT state, deployed_at, updated_at, message FROM fs_managed_files
    WHERE module = 'ivr'
-   ORDER BY CASE state WHEN 'failed' THEN 0 WHEN 'refused' THEN 1 WHEN 'written_not_loaded' THEN 2 WHEN 'restored' THEN 3 ELSE 4 END,
-            updated_at DESC
+   ORDER BY updated_at DESC NULLS LAST
    LIMIT 1`;
 
 async function liveEsl() {
@@ -108,10 +114,11 @@ export function makeGetStatus({ esl = liveEsl, q = query, inspect = inspectSafel
       profiles: profilesXml == null ? null : parseSofiaProfiles(profilesXml),
     }, platform);
 
-    const live = gatewaysXml == null ? null : parseGateways(gatewaysXml);
+    // An -ERR or other non-XML reply is "not read", never "no gateways running" (that would mark every trunk down).
+    const live = gatewaysXml == null || !/<gateways[\s>]/.test(String(gatewaysXml)) ? null : parseGateways(gatewaysXml);
     const trunks = trunkRows == null
       ? { available: false, reason: 'Trunks could not be read.' }
-      : trunksPart(trunkRows, live, platform, new Set((knownNames || []).map((r) => r.name)));
+      : trunksPart(trunkRows, live, platform, knownNames ? new Set(knownNames.map((r) => r.name)) : null);
 
     const ivr = flows == null
       ? { available: false, reason: 'IVR deploys could not be read.' }

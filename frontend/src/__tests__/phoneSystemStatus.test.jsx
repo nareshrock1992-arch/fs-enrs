@@ -72,7 +72,7 @@ describe('tenant admin view', () => {
     expect(out).toMatch(/Connected by address \(no sign-in needed\)/);
     expect(out).toMatch(/href="\/settings\/gateways"/);
     expect(out).toMatch(/href="\/deployment"/);
-    expect(out).toMatch(/aria-label="Check"/);
+    expect(out).toMatch(/aria-label="Warning"/);
     expect(out).toMatch(/Version 3 published, version 2 running/);
     expect(out).not.toMatch(/Not managed by the platform|FreeSWITCH 1\.10|old_carrier|ZZ Hospital/);
   });
@@ -93,8 +93,11 @@ describe('tenant admin view', () => {
     expect(out).toMatch(/Their state could not be read/);
     expect(out).toMatch(/state not checked/);
   });
-  it('error and loading states', () => {
+  it('error and loading states; a failed refresh keeps the last known state under the error', () => {
     expect(html(<PhoneSystemBody error="The phone system status could not be loaded. Please try again." />)).toMatch(/role="alert"/);
+    const kept = html(<PhoneSystemBody data={TENANT} error="The phone system status could not be loaded. Please try again." />);
+    expect(kept).toMatch(/The last known state is shown below/);
+    expect(kept).toMatch(/2 of 2 connected/);
     expect(html(<PhoneSystemBody data={null} />)).toMatch(/Checking the phone system/);
   });
 });
@@ -110,16 +113,23 @@ describe('super admin view', () => {
     expect(out).toMatch(/7 · FreeSWITCH examples/);
     expect(out).toMatch(/href="\/numbers"/);
   });
+  it('All Tenants: IVR rows say which organization', () => {
+    const d = { ...PLATFORM, ivr: { ...PLATFORM.ivr, items: [{ ...PLATFORM.ivr.items[0], id: 'u1', tenant: 'ZZ Logistics', by: 'Ann' }] } };
+    expect(html(<PhoneSystemBody data={d} platform />)).toMatch(/ZZ Logistics · by Ann/);
+  });
   it('on System Health the Calling tile is hidden (the checks below already show FreeSWITCH)', () => {
     const t = M.tiles(PLATFORM, { showCalling: false, platform: true }).map((x) => x.id);
     expect(t).toEqual(['trunks', 'last', 'unmanaged']);
     expect(M.tiles(PLATFORM, { showCalling: true, platform: true })[0].id).toBe('calling');
   });
-  it('System Health page includes the Phone system section', () => {
+  it('System Health: the Phone system section comes after the contact-center checks, with one Check again button', () => {
     state.user = { role: 'SUPER_ADMIN' };
     const out = html(<SystemHealth load={() => new Promise(() => {})} />);
-    expect(out).toMatch(/Phone system/);
+    expect(out).toMatch(/Phone system \(FS-ENRS\)/);
     expect(out).toMatch(/Checking the phone system/);
+    expect(out.indexOf('Checking… (up to 5 seconds)')).toBeLessThan(out.indexOf('Phone system (FS-ENRS)'));
+    expect(out.match(/Check again/g)).toHaveLength(1);
+    expect(out).toMatch(/The line checks above come from the contact center/);
   });
 });
 
@@ -138,9 +148,25 @@ describe('model', () => {
     expect(last.tone).toBe('warn');
     expect(last.sub).toMatch(/^IVR call flows: the last change was undone automatically/);
   });
-  it('load error words', () => {
+  it('the last-change tile takes the tone of that change: a failed trunk apply is never green', () => {
+    const d = { ...TENANT, ivr: { ...TENANT.ivr, last: null, sharedFile: null },
+      trunks: { ...TENANT.trunks, lastApplied: { name: 'stc_main', at: '2027-01-01T09:00:00Z', state: 'failed', text: 'The last apply failed' } } };
+    expect(M.tiles(d).find((x) => x.id === 'last')).toMatchObject({ value: 'Trunk “stc_main”', tone: 'bad' });
+  });
+  it('unreadable sources are "Not checked", never healthy', () => {
+    const d = { calling: { state: 'ok' }, trunks: { available: false, reason: 'Trunks could not be read.' }, ivr: { available: false, reason: 'IVR deploys could not be read.' },
+      attention: [{ tone: 'warn', text: 'Trunks could not be checked.', link: null }, { tone: 'warn', text: 'IVR deploys could not be checked.', link: null }] };
+    const t = M.tiles(d);
+    expect(t.find((x) => x.id === 'trunks').value).toBe('Not checked');
+    expect(t.find((x) => x.id === 'last')).toMatchObject({ value: 'Not checked', tone: 'warn' });
+    const out = html(<PhoneSystemBody data={d} />);
+    expect(out).not.toMatch(/Nothing needs attention|No changes yet/);
+    expect(out).toMatch(/IVR deploys could not be checked/);
+  });
+  it('load error words never show raw technical messages', () => {
     expect(M.statusErrorText({ status: 403 })).toMatch(/Only administrators/);
-    expect(M.statusErrorText({})).toMatch(/Please try again/);
+    expect(M.statusErrorText({ status: 429 })).toMatch(/too often/);
+    expect(M.statusErrorText({ message: 'Failed to fetch' })).toBe('The phone system status could not be loaded. Please try again.');
   });
   it('when text', () => {
     const now = new Date('2027-01-01T12:00:00');

@@ -14,13 +14,14 @@ import bcrypt from 'bcryptjs';
 process.env.NODE_ENV = 'test';
 process.env.INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || 'test-internal-key-32chars-padding!';
 
-const fs = vi.hoisted(() => ({ answers: {}, down: false, sent: [] }));
+const fs = vi.hoisted(() => ({ answers: {}, down: false, sent: [], fail: [] }));
 vi.mock('../../services/eslService.js', async (importOriginal) => ({
   ...(await importOriginal()),
   eslStatus: vi.fn(() => ({ connected: !fs.down, host: '127.0.0.1', port: 8021, reconnect_attempts: 0 })),
   eslCommand: vi.fn(async (cmd) => {
     fs.sent.push(cmd);
     if (fs.down) throw new Error('ESL not connected');
+    if (fs.fail.includes(cmd)) throw new Error('timeout');
     return fs.answers[cmd] ?? '';
   }),
 }));
@@ -32,11 +33,12 @@ const { assertAllowedCommand } = await import('../../../platform/configuration/i
 
 const TS = Date.now();
 const SFX = String(TS).slice(-7);
-const GW = { a: `zz_gwa_${SFX}`, aAvaya: `zz_pbxa_${SFX}`, b: `zz_gwb_${SFX}`, stray: `zz_stray_${SFX}` };
+const GW = { a: `zz_gwa_${SFX}`, aAvaya: `zz_pbxa_${SFX}`, b: `zz_gwb_${SFX}`, stray: `zz_stray_${SFX}`,
+  aOld: `zz_olda_${SFX}`, aOff: `zz_offa_${SFX}`, aNew: `zz_newa_${SFX}`, shadow: `zz_shadow_${SFX}` };
 const FILE_PATH = `/zz-test/pbx-status-${SFX}/enrs_ivr.xml`;
 const PW = 'Pbx!Status1';
 const users = [];
-let tenantA, tenantB, orgA, orgB, flowA, flowAUuid, flowB, flowBUuid;
+let tenantA, tenantB, orgA, orgB, flowA, flowAUuid, flowB, flowBUuid, flowA2;
 
 const mail = (n) => `pbxst-${n}-${TS}@test.local`;
 async function makeUser(name, role, tenantId) {
@@ -68,16 +70,29 @@ beforeAll(async () => {
     `INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ ST Main IVR','{}') RETURNING id, flow_uuid`, [tenantA, orgA]));
   ({ rows: [{ id: flowB, flow_uuid: flowBUuid }] } = await query(
     `INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ ST B secret IVR','{}') RETURNING id, flow_uuid`, [tenantB, orgB]));
-  await query(`INSERT INTO ivr_flow_versions (ivr_flow_id, version_number, graph) VALUES ($1,1,'{}'),($1,2,'{}'),($2,1,'{}')`, [flowA, flowB]);
-  // A: version 2 published, version 1 running → "published changes not deployed". B: deployed and up to date.
-  await query(`INSERT INTO ivr_flow_deployments (flow_uuid, status, version_number, xml_path) VALUES ($1,'success',1,'/etc/freeswitch/dialplan/zz.xml'),($2,'success',1,NULL)`,
-    [flowAUuid, flowBUuid]);
+  ({ rows: [{ id: flowA2 }] } = await query(
+    `INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ ST New IVR','{}') RETURNING id`, [tenantA, orgA]));
+  // Every version row is a published version (published_at NOT NULL); callers hear the latest one.
+  await query(`INSERT INTO ivr_flow_versions (ivr_flow_id, version_number, graph, published_at) VALUES
+    ($1,1,'{}',now()),($1,2,'{}',now()),($2,1,'{}',now()),($3,1,'{}',now())`, [flowA, flowB, flowA2]);
+  // A: deployed with v1, v2 published since → still "Deployed" (the runtime serves v2). New IVR: published, never
+  // deployed. B: v1 deployed, then a failed deploy.
+  await query(`INSERT INTO ivr_flow_deployments (flow_uuid, status, version_number, xml_path, deployed_at) VALUES
+    ($1,'success',1,'/etc/freeswitch/dialplan/zz.xml',now() - interval '2 hours'),
+    ($2,'success',1,NULL,now() - interval '2 hours'),($2,'failed',1,NULL,now() - interval '1 hour')`, [flowAUuid, flowBUuid]);
   await query(
     `INSERT INTO sip_gateways (tenant_id, name, type, host, register, is_active, last_deployed_at, deploy_state, deploy_message) VALUES
        ($1,$3,'generic_sip','10.1.1.1',true,true,now(),'deployed',NULL),
-       ($1,$4,'avaya','10.1.1.2',false,true,now(),'saved','written to /etc/freeswitch/sip_profiles/external/zz.xml'),
-       ($2,$5,'cisco','10.2.2.2',true,true,now(),'deployed',NULL)`,
-    [tenantA, tenantB, GW.a, GW.aAvaya, GW.b]);
+       ($1,$4,'avaya','10.1.1.2',false,true,now(),'deployed','written to /etc/freeswitch/sip_profiles/external/zz.xml'),
+       ($2,$5,'cisco','10.2.2.2',true,true,now(),'deployed',NULL),
+       ($1,$6,'generic_sip','10.1.1.3',true,true,now(),'deployed',NULL),
+       ($1,$7,'generic_sip','10.1.1.4',true,false,now(),'deployed',NULL),
+       ($1,$8,'generic_sip','10.1.1.5',true,true,NULL,'never',NULL)`,
+    [tenantA, tenantB, GW.a, GW.aAvaya, GW.b, GW.aOld, GW.aOff, GW.aNew]);
+  // The Avaya peer was edited after its last apply (the real signal: an edit sets only updated_at).
+  await query(`UPDATE sip_gateways SET last_deployed_at = now() - interval '1 hour' WHERE name = $1`, [GW.aAvaya]);
+  // Removed in the UI, still held on the phone system until released.
+  await query(`UPDATE sip_gateways SET deleted_at = now() WHERE name = $1`, [GW.aOld]);
   await query(`INSERT INTO fs_managed_files (module, kind, file_path, state, message) VALUES ('ivr','dialplan',$1,'failed','reloadxml refused: /etc/freeswitch/dialplan/enrs_ivr.xml line 3')`,
     [FILE_PATH]);
   await makeUser('sa', 'SUPER_ADMIN', null);
@@ -91,7 +106,7 @@ afterAll(async () => {
   await query(`DELETE FROM sip_gateways WHERE name = ANY($1::text[])`, [Object.values(GW)]);
   await query(`DELETE FROM audit_logs WHERE user_id = ANY($1::int[])`, [users]);
   await query(`DELETE FROM users WHERE id = ANY($1::int[])`, [users]);
-  await query(`DELETE FROM ivr_flows WHERE id = ANY($1::int[])`, [[flowA, flowB]]);
+  await query(`DELETE FROM ivr_flows WHERE id = ANY($1::int[])`, [[flowA, flowB, flowA2]]);
   await query(`DELETE FROM organizations WHERE id = ANY($1::int[])`, [[orgA, orgB]]);
   await query(`DELETE FROM tenants WHERE id = ANY($1::int[])`, [[tenantA, tenantB]]);
 });
@@ -99,11 +114,13 @@ afterAll(async () => {
 beforeEach(() => {
   fs.down = false;
   fs.sent = [];
+  fs.fail = [];
   fs.answers = {
     status: 'UP 0 years, 2 days, 3 hours, 4 minutes, 5 seconds, 0 milliseconds, 0 microseconds\nFreeSWITCH (Version 1.10.12-release 64bit) is ready\n',
     'sofia xmlstatus': '<profiles><profile><name>internal</name><type>profile</type><data>sip:mod_sofia@10.0.0.5:5060</data><state>RUNNING (0)</state></profile>' +
       '<profile><name>external</name><type>profile</type><data>sip:mod_sofia@10.0.0.5:5080</data><state>RUNNING (0)</state></profile></profiles>',
-    'sofia xmlstatus gateway': `<gateways>${gw(GW.a, 'REGED')}${gw(GW.aAvaya, 'NOREG')}${gw(GW.b, 'FAIL_WAIT')}${gw(GW.stray, 'REGED')}</gateways>`,
+    'sofia xmlstatus gateway': `<gateways>${gw(GW.a, 'REGED')}${gw(GW.aAvaya, 'NOREG')}${gw(GW.b, 'FAIL_WAIT')}${gw(GW.stray, 'REGED')}` +
+      `${gw(GW.aOld, 'REGED')}${gw(GW.aOff, 'REGED')}${gw(GW.aNew, 'FAIL_WAIT')}</gateways>`,
     'xml_locate dialplan': '<document><section name="dialplan"><context name="default">' +
       '<extension name="local_ext"><condition field="destination_number" expression="^(10[01][0-9])$"><action application="bridge" data="user/$1"/></condition></extension>' +
       '</context></section></document>',
@@ -117,8 +134,8 @@ describe('tenant admin', () => {
       const res = await status('admin-a', qs);
       expect(res.status).toBe(200);
       expect(res.headers['cache-control']).toMatch(/no-store/);
-      expect(names(res).sort()).toEqual([GW.a, GW.aAvaya].sort());
-      expect(res.body.ivr.items.map((i) => i.name)).toEqual(['ZZ ST Main IVR']);
+      expect(names(res).sort()).toEqual([GW.a, GW.aAvaya, GW.aOld, GW.aOff, GW.aNew].sort());
+      expect(res.body.ivr.items.map((i) => i.name).sort()).toEqual(['ZZ ST Main IVR', 'ZZ ST New IVR']);
       expect(JSON.stringify(res.body)).not.toMatch(new RegExp(`${GW.b}|${GW.stray}|ZZ ST B secret IVR|ZZ ST B`));
     }
   });
@@ -133,27 +150,47 @@ describe('tenant admin', () => {
     expect(res.body.trunks.items.every((t) => t.tenant === undefined && t.message === undefined)).toBe(true);
     expect(res.body.ivr.sharedFile).toMatchObject({ state: 'failed', problem: true });
     expect(res.body.ivr.sharedFile.message).toBeUndefined();
-    expect(res.body.ivr.items[0].by).toBeUndefined();
+    expect(res.body.ivr.sharedFile.at).toBeUndefined();
+    expect(res.body.ivr.items.every((i) => i.by === undefined && i.tenant === undefined)).toBe(true);
   });
 
   it('an external PBX peer that does not register is "connected by address", not a problem', async () => {
     const res = await status('admin-a');
     const avaya = res.body.trunks.items.find((t) => t.name === GW.aAvaya);
     expect(avaya).toMatchObject({ kind: 'Avaya connection', state: 'by_address' });
-    // its problem is only the unapplied change, said in those words
-    expect(avaya.appliedText).toBe('Changed since it was last applied');
+    // its problem is only the edit made after the last apply, said in those words
+    expect(avaya).toMatchObject({ applied: 'pending', appliedText: 'Changed since it was last applied' });
     const a = res.body.trunks.items.find((t) => t.name === GW.a);
-    expect(a).toMatchObject({ kind: 'SIP trunk', state: 'signed_in', problem: false });
-    expect(res.body.trunks).toMatchObject({ total: 2, up: 2 });
+    expect(a).toMatchObject({ kind: 'SIP trunk', state: 'signed_in', applied: 'applied', problem: false });
+  });
+
+  it('removed-but-held, switched-off-but-running, and never-applied trunks in plain words', async () => {
+    const res = await status('admin-a');
+    const by = (n) => res.body.trunks.items.find((t) => t.name === n);
+    expect(by(GW.aOld)).toMatchObject({ state: 'removing', problem: true });
+    expect(by(GW.aOff)).toMatchObject({ state: 'off_running', problem: true });
+    // a running gateway of the same name is not this trunk: its state is never shown
+    expect(by(GW.aNew)).toMatchObject({ state: 'not_applied', applied: 'never', problem: false });
+    expect(res.body.trunks).toMatchObject({ total: 4, up: 2 });
   });
 
   it('attention lists own items only, with links', async () => {
     const res = await status('admin-a');
     const text = res.body.attention.map((a) => a.text).join(' | ');
     expect(text).toMatch(/Avaya connection “zz_pbxa_\d+”: changed since it was last applied/);
-    expect(text).toMatch(/1 IVR has published changes that are not deployed/);
+    expect(text).toMatch(/1 IVR is published but not deployed yet/);
+    expect(text).toMatch(/removed, but still running/i);
     expect(text).not.toMatch(GW.b);
     expect(res.body.attention.every((a) => a.link === null || a.link.startsWith('/'))).toBe(true);
+  });
+
+  it('IVR: callers hear the latest published version; never deployed and failed deploys are said', async () => {
+    const a = (await status('admin-a')).body.ivr.items;
+    expect(a.find((i) => i.name === 'ZZ ST Main IVR')).toMatchObject({ state: 'applied', publishedVersion: 2, text: 'Deployed · callers hear version 2' });
+    expect(a.find((i) => i.name === 'ZZ ST New IVR')).toMatchObject({ state: 'pending', problem: true });
+    const b = (await status('admin-b')).body.ivr;
+    expect(b.items[0]).toMatchObject({ state: 'failed', text: 'The last deploy failed' });
+    expect(b.failed).toBe(1);
   });
 
   it('tenant B sees its own failing Cisco trunk', async () => {
@@ -172,6 +209,8 @@ describe('super admin', () => {
     expect(names(res)).toEqual(expect.arrayContaining([GW.a, GW.aAvaya, GW.b]));
     expect(res.body.trunks.serverOnly.map((s) => s.name)).toContain(GW.stray);
     expect(res.body.trunks.serverOnly.map((s) => s.name)).not.toContain(GW.a);
+    expect(res.body.trunks.serverOnly.map((s) => s.name)).not.toContain(GW.aOld);   // held platform trunk, not server-only
+    expect(res.body.ivr.items.find((i) => i.name === 'ZZ ST B secret IVR').tenant).toBe(`ZZ ST B ${TS}`);
     expect(res.body.calling).toMatchObject({ state: 'ok', version: '1.10.12-release', uptimeSec: 2 * 86400 + 3 * 3600 + 4 * 60 + 5 });
     expect(res.body.calling.profiles).toEqual([{ name: 'internal', running: true }, { name: 'external', running: true }]);
     expect(res.body.unmanaged).toMatchObject({ available: true });
@@ -196,12 +235,28 @@ describe('safety', () => {
     const res = await status('admin-a');
     expect(res.status).toBe(200);
     expect(res.body.calling.state).toBe('down');
-    expect(res.body.trunks).toMatchObject({ available: false, total: 2 });
-    expect(res.body.trunks.items.every((t) => t.state === 'unknown')).toBe(true);
-    expect(res.body.ivr.items.length).toBe(1);
+    expect(res.body.trunks).toMatchObject({ available: false });
+    // never-applied trunks are "not applied" whatever FreeSWITCH says; every other one is not checked
+    expect(res.body.trunks.items.filter((t) => t.name !== GW.aNew).every((t) => t.state === 'unknown')).toBe(true);
+    expect(res.body.ivr.items.length).toBe(2);
     expect(res.body.attention[0]).toMatchObject({ tone: 'bad' });
     const sa = await status('sa');
     expect(sa.body.unmanaged.available).toBe(false);
+  });
+
+  it('connected but `status` does not answer: not "working"', async () => {
+    fs.fail = ['status'];
+    const res = await status('admin-a');
+    expect(res.body.calling.state).toBe('warn');
+    expect(res.body.calling.text).toMatch(/did not answer in time/);
+  });
+
+  it('an -ERR gateway reply is "not read", never "every trunk down"', async () => {
+    fs.answers['sofia xmlstatus gateway'] = '-ERR command failed';
+    const res = await status('admin-a');
+    expect(res.body.trunks.available).toBe(false);
+    expect(res.body.trunks.items.some((t) => t.state === 'not_running')).toBe(false);
+    expect(res.body.attention.map((a) => a.text)).toContain('Trunk states could not be read from the phone system.');
   });
 
   it('only allow-listed read commands reach FreeSWITCH, and nothing in the database changes', async () => {

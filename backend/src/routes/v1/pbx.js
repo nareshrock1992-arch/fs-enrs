@@ -21,9 +21,19 @@ export const explainLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// The status page refreshes every 30 s; each check asks FreeSWITCH up to 3 read commands and runs up to 4 queries.
+export const statusLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  keyGenerator: (req) => `user:${req.user?.id ?? req.ip}`,
+  message: { error: 'Too many checks in a short time. Wait a moment and try again.', code: 'rate_limited' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 router.get('/numbers', asyncHandler(ctrl.listNumbers));
 router.post('/numbers/explain', explainLimiter, asyncHandler(ctrl.explain));
 // REL-1 slice 2 — Phone system status (read-only). Same roles and tenant rules; see controllers/pbxStatusController.js.
-router.get('/status', asyncHandler(getStatus));
+router.get('/status', statusLimiter, asyncHandler(getStatus));
 
 export default router;

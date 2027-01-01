@@ -12,16 +12,16 @@ import { DOT, TEXT_TONE, tiles, trunkTone, ivrTone, whenText, statusErrorText } 
 // Health; tenant admins open it from Telephony & routing → Phone system and see only their own items.
 
 const REFRESH_MS = 30_000;
-const TONE_WORD = { ok: 'Fine', warn: 'Check', bad: 'Problem', off: 'Information' };
+const TONE_WORD = { ok: 'Fine', warn: 'Warning', bad: 'Problem', off: 'Information' };
 
 function Tile({ t }) {
   return (
     <div className="p-3 sm:p-4 min-w-0">
       <div className="text-xs text-text-muted">{t.label}</div>
-      <div className={`text-sm font-semibold my-0.5 sm:truncate ${TEXT_TONE[t.tone] || 'text-text-primary'}`}>
+      <div className={`text-sm font-semibold my-0.5 break-words ${TEXT_TONE[t.tone] || 'text-text-primary'}`}>
         <span aria-hidden="true">● </span>{t.value}
       </div>
-      {t.sub && <div className="text-xs text-text-secondary sm:truncate" title={t.sub}>{t.sub}</div>}
+      {t.sub && <div className="text-xs text-text-secondary break-words">{t.sub}</div>}
     </div>
   );
 }
@@ -56,9 +56,10 @@ function Card({ title, hint, children, label }) {
 
 /** Pure view of the status answer (tested with static rendering). */
 export function PhoneSystemBody({ data, error, showCalling = true, platform = false }) {
-  if (error) {
-    return <div role="alert" className="card px-4 py-3 border-l-4 border-l-status-danger text-sm text-text-primary">{error}</div>;
-  }
+  const alert = error
+    ? <div role="alert" className="card px-4 py-3 border-l-4 border-l-status-danger text-sm text-text-primary">{error}{data ? ' The last known state is shown below.' : ''}</div>
+    : null;
+  if (!data && alert) return alert;
   if (!data) return <div className="text-sm text-text-muted" role="status">Checking the phone system…</div>;
 
   const ts = tiles(data, { showCalling, platform });
@@ -68,6 +69,7 @@ export function PhoneSystemBody({ data, error, showCalling = true, platform = fa
 
   return (
     <div className="space-y-4">
+      {alert}
       <section className="card" aria-label="Phone system summary">
         <div className={`grid grid-cols-1 sm:grid-cols-2 ${ts.length >= 4 ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} divide-y sm:divide-y-0 sm:divide-x divide-surface-border/60`}>
           {ts.map((t) => <Tile key={t.id} t={t} />)}
@@ -101,10 +103,10 @@ export function PhoneSystemBody({ data, error, showCalling = true, platform = fa
         <Card title="IVR call flows" hint={data.ivr?.sharedFile ? `on the phone system: ${data.ivr.sharedFile.text.toLowerCase()}` : ''}>
           {flows.length ? (
             <ul>
-              {flows.slice(0, 12).map((f) => (
-                <Row key={f.name} tone={ivrTone(f)} title={f.name}
-                  text={`${f.text}${f.lastDeployAt ? ` · deployed ${whenText(f.lastDeployAt)}` : ''}`}
-                  extra={platform && f.by ? `by ${f.by}` : ''} />
+              {flows.slice(0, 12).map((f, i) => (
+                <Row key={f.id || `${f.name}-${i}`} tone={ivrTone(f)} title={f.name}
+                  text={`${f.text}${f.lastDeployAt ? ` · last deploy ${whenText(f.lastDeployAt)}` : ''}`}
+                  extra={platform ? [f.tenant, f.by && `by ${f.by}`].filter(Boolean).join(' · ') : ''} />
               ))}
             </ul>
           ) : <p className="px-4 py-3 text-sm text-text-secondary">{data.ivr?.reason || 'No IVR has been published yet.'}</p>}
@@ -133,7 +135,7 @@ export function PhoneSystemBody({ data, error, showCalling = true, platform = fa
 }
 
 /** Loads /pbx/status and refreshes it. Used on System Health (Super Admin) and on the Phone system page. */
-export function PhoneSystemSection({ showCalling = true, heading = null }) {
+export function PhoneSystemSection({ showCalling = true, heading = null, intro = null, ownButton = true, refreshSignal = 0 }) {
   const me = useAuthStore((s) => s.user);
   const tenantId = useAuthStore((s) => s.activeTenantId);
   const platform = me?.role === 'SUPER_ADMIN';
@@ -156,22 +158,27 @@ export function PhoneSystemSection({ showCalling = true, heading = null }) {
   }, []);
 
   useEffect(() => {
-    setData(null);                          // another tenant selected: never show the previous tenant's rows
+    setData(null);                          // another tenant selected: never show the previous tenant's rows or error
+    setError(null);
     refresh();
     const t = setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
     return () => { clearInterval(t); seq.current += 1; };
   }, [refresh, tenantId]);
+
+  // The host page's own "Check again" (System Health) refreshes this section too: one button for the whole page.
+  useEffect(() => { if (refreshSignal) refresh(); }, [refreshSignal, refresh]);
 
   return (
     <div className="mb-4">
       {heading && (
         <div className="flex items-center justify-between gap-2 mb-2">
           <h2 className="text-sm font-semibold text-text-primary">{heading}</h2>
-          <button type="button" className="btn-secondary inline-flex items-center gap-1.5 text-xs" onClick={refresh} disabled={busy}>
+          {ownButton && <button type="button" className="btn-secondary inline-flex items-center gap-1.5 text-xs" onClick={refresh} disabled={busy}>
             <RefreshCw size={12} className={busy ? 'animate-spin' : ''} aria-hidden="true" /> Check again
-          </button>
+          </button>}
         </div>
       )}
+      {intro && <p className="text-xs text-text-muted -mt-1 mb-2">{intro}</p>}
       <PhoneSystemBody data={data} error={error} showCalling={showCalling} platform={platform} />
     </div>
   );

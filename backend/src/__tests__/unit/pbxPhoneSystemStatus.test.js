@@ -33,6 +33,7 @@ describe('FreeSWITCH facts', () => {
       .toEqual({ state: 'ok', text: 'Calling is working.' });
     expect(callingPart({ connected: false }, false).state).toBe('down');
     expect(callingPart({ connected: true, status: { ready: false } }, false).state).toBe('down');
+    expect(callingPart({ connected: true, status: null }, false)).toMatchObject({ state: 'warn', text: expect.stringMatching(/did not answer in time/) });
     const sa = callingPart({ connected: true, status: { ready: true, uptimeSec: 9, version: '1.10' }, profiles: [{ name: 'external', running: false }] }, true);
     expect(sa).toMatchObject({ state: 'warn', version: '1.10', uptimeSec: 9 });
     expect(sa.text).toMatch(/the SIP profile external is not running/);
@@ -51,10 +52,18 @@ describe('trunks', () => {
     expect(trunkState(row(), undefined)).toMatchObject({ state: 'not_running', problem: true });
     expect(trunkState(row({ last_deployed_at: null }), undefined).state).toBe('not_applied');
     expect(trunkState(row({ is_active: false }), undefined).state).toBe('off');
+    expect(trunkState(row({ is_active: false }), { registration: 'REGED' })).toMatchObject({ state: 'off_running', problem: true });
+    expect(trunkState(row({ deleted: true }), { registration: 'REGED' })).toMatchObject({ state: 'removing', problem: true });
+    expect(trunkState(row({ deleted: true }), undefined).state).toBe('off');
+    // never applied: a same-named server gateway's state is never shown
+    expect(trunkState(row({ last_deployed_at: null }), { registration: 'REGED', status: 'UP' }).state).toBe('not_applied');
   });
   it('deploy states', () => {
     expect(trunkDeployText(row()).state).toBe('applied');
     expect(trunkDeployText(row({ deploy_state: 'legacy' })).state).toBe('applied');
+    expect(trunkDeployText(row({ changed_since_deploy: true }))).toMatchObject({ state: 'pending', text: 'Changed since it was last applied', problem: true });
+    expect(trunkDeployText(row({ deploy_state: 'legacy', changed_since_deploy: true })).state).toBe('pending');
+    expect(trunkDeployText(row({ deploy_state: null, changed_since_deploy: false })).state).toBe('applied');
     expect(trunkDeployText(row({ deploy_state: 'saved' }))).toMatchObject({ state: 'pending', problem: true });
     expect(trunkDeployText(row({ deploy_state: 'saved', last_deployed_at: null })).problem).toBeUndefined();
     expect(trunkDeployText(row({ deploy_state: 'failed' }))).toMatchObject({ state: 'failed', problem: true });
@@ -70,28 +79,38 @@ describe('trunks', () => {
     expect(sa.serverOnly).toEqual([{ name: 'stray', stateText: 'Signed in' }]);
     expect(sa.items[0]).toMatchObject({ tenant: 'A', message: 'boom' });
     expect(trunksPart([row()], null, true, new Set()).items[0].state).toBe('unknown');
-    expect(trunksPart([row()], null, true, new Set()).serverOnly).toEqual([]);
+    expect(trunksPart([row()], null, true, new Set()).serverOnly).toBeUndefined();
+    // platform names unreadable: no server-only list (another tenant's trunk must not look "outside the platform")
+    expect(trunksPart([row()], live, true, null).serverOnly).toBeUndefined();
+    // removed and no longer running: not listed; removed but held: listed, not counted in the total
+    const held = trunksPart([row(), row({ name: 'old', deleted: true }), row({ name: 'gone', deleted: true })], [...live, { name: 'old', registration: 'REGED' }], true, new Set(['gw', 'old', 'gone']));
+    expect(held.items.map((i) => i.name)).toEqual(['gw', 'old']);
+    expect(held.total).toBe(1);
   });
 });
 
 describe('IVR deploys', () => {
-  it('up to date, pending, never, failed; shared file state; names of people only for platform', () => {
+  it('deployed (callers hear the latest published version), never deployed, failed, partial; shared file; people and tenants only for platform', () => {
     const flows = [
-      { name: 'A', latest_version: 3, deployed_version: 3, deployed_at: '2027-01-01T09:00:00Z', deploy_status: 'success', deployed_by_name: 'Ann' },
-      { name: 'B', latest_version: 4, deployed_version: 2, deployed_at: '2027-01-01T10:00:00Z', deploy_status: 'success' },
-      { name: 'C', latest_version: 1, deployed_version: null, deployed_at: null, deploy_status: null },
-      { name: 'D', latest_version: 2, deployed_version: 2, deployed_at: '2027-01-01T08:00:00Z', deploy_status: 'partial' },
+      { flow_uuid: 'u1', name: 'A', tenant_name: 'Tenant One', latest_version: 3, deployed_at: '2027-01-01T09:00:00Z', deploy_status: 'success', deployed_by_name: 'Ann' },
+      { flow_uuid: 'u2', name: 'B', latest_version: 4, deployed_at: '2027-01-01T10:00:00Z', deploy_status: 'success' },
+      { flow_uuid: 'u3', name: 'C', latest_version: 1, deployed_at: null, deploy_status: null },
+      { flow_uuid: 'u4', name: 'D', latest_version: 2, deployed_at: '2027-01-01T08:00:00Z', deploy_status: 'partial' },
+      { flow_uuid: 'u5', name: 'E', latest_version: 2, deployed_at: '2027-01-01T07:00:00Z', deploy_status: 'failed' },
     ];
     const p = ivrPart(flows, { state: 'restored', deployed_at: '2027-01-01T10:00:00Z', message: '/etc/freeswitch/x' }, false);
-    expect(p.items.map((i) => i.state)).toEqual(['applied', 'pending', 'pending', 'failed']);
-    expect(p.items[1].text).toBe('Version 4 published, version 2 running');
-    expect(p.items[2].text).toBe('Published, never deployed');
-    expect(p).toMatchObject({ total: 4, pending: 2, failed: 1, last: { name: 'B' } });
+    expect(p.items.map((i) => i.state)).toEqual(['applied', 'applied', 'pending', 'failed', 'failed']);
+    expect(p.items[1].text).toBe('Deployed · callers hear version 4');
+    expect(p.items[2].text).toMatch(/^Published, not deployed yet/);
+    expect(p.items[3].text).toBe('The last deploy only partly worked');
+    expect(p).toMatchObject({ total: 5, pending: 1, failed: 2, last: { name: 'B' } });
+    expect(p.items[0].id).toBe('u1');
     expect(p.sharedFile).toMatchObject({ state: 'restored', problem: true });
-    expect(JSON.stringify(p)).not.toMatch(/etc\/freeswitch|Ann/);
-    const sa = ivrPart(flows, { state: 'restored', message: '/etc/freeswitch/x' }, true);
-    expect(sa.items[0].by).toBe('Ann');
-    expect(sa.sharedFile.message).toBe('/etc/freeswitch/x');
+    expect(p.sharedFile.at).toBeUndefined();
+    expect(JSON.stringify(p)).not.toMatch(/etc\/freeswitch|Ann|Tenant One/);
+    const sa = ivrPart(flows, { state: 'restored', deployed_at: '2027-01-01T10:00:00Z', message: '/etc/freeswitch/x' }, true);
+    expect(sa.items[0]).toMatchObject({ by: 'Ann', tenant: 'Tenant One' });
+    expect(sa.sharedFile).toMatchObject({ message: '/etc/freeswitch/x', at: '2027-01-01T10:00:00Z' });
     expect(ivrPart([], null, false)).toMatchObject({ total: 0, last: null, sharedFile: null });
   });
 });
@@ -115,8 +134,14 @@ describe('unmanaged rules and attention', () => {
     });
     expect(a.map((i) => i.tone)).toEqual(['bad', 'warn', 'warn']);
     expect(a[0]).toEqual({ tone: 'bad', text: 'Cisco connection “y”: not signed in.', link: '/settings/gateways' });
-    expect(a[2].text).toBe('1 IVR has published changes that are not deployed.');
+    expect(a[2].text).toBe('1 IVR is published but not deployed yet.');
+    const rm = attentionItems({ calling: { state: 'ok' }, trunks: { available: true, items: [
+      { name: 'old', kind: 'SIP trunk', state: 'removing', stateText: 'Removed, but still running on the phone system until it is released', applied: 'applied', appliedText: 'Applied', problem: true }] }, platform: false });
+    expect(rm[0]).toMatchObject({ tone: 'warn', text: 'SIP trunk “old”: removed, but still running on the phone system until it is released.' });
     expect(attentionItems({ calling: { state: 'down', text: 'down' }, platform: false })[0].link).toBeNull();
+    // unreadable sources are said, never "nothing needs attention"
+    const un = attentionItems({ calling: { state: 'ok' }, trunks: { available: false, reason: 'x' }, ivr: { available: false, reason: 'y' }, platform: false });
+    expect(un.map((i) => i.text)).toEqual(['Trunks could not be checked.', 'IVR deploys could not be checked.']);
   });
 });
 

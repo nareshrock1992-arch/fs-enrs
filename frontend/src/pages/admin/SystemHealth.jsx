@@ -158,6 +158,7 @@ export default function SystemHealth({ load = defaultLoad }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [phoneTick, setPhoneTick] = useState(0);   // fs-enrs only: "Check again" also refreshes the Phone system section
   const alive = useRef(true);
 
   const refresh = useCallback(async (fresh = false) => {
@@ -198,7 +199,7 @@ export default function SystemHealth({ load = defaultLoad }) {
       >
         {(
           <div className="flex gap-2">
-            <button type="button" className="btn-secondary inline-flex items-center gap-1.5" onClick={() => refresh(true)} disabled={busy}>
+            <button type="button" className="btn-secondary inline-flex items-center gap-1.5" onClick={() => { refresh(true); setPhoneTick((n) => n + 1); }} disabled={busy}>
               <RefreshCw size={14} className={busy ? 'animate-spin' : ''} aria-hidden="true" /> Check again
             </button>
             <button type="button" className="btn-primary inline-flex items-center gap-1.5" onClick={download} disabled={!data}>
@@ -207,10 +208,6 @@ export default function SystemHealth({ load = defaultLoad }) {
           </div>
         )}
       </PageHeader>
-
-      {/* fs-enrs only: trunks, last change, unmanaged rules. FreeSWITCH itself is in the checks below, so the Calling
-          tile shows here only when those checks cannot be loaded. */}
-      <PhoneSystemSection heading="Phone system" showCalling={Boolean(error)} />
 
       {error && (
         <div role="alert" className="card mb-4 px-4 py-3 border-l-4 border-l-status-danger text-sm text-text-primary">
@@ -257,6 +254,15 @@ export default function SystemHealth({ load = defaultLoad }) {
           </p>
         </>
       )}
+
+      {/* fs-enrs only (not in the fs-cc copy): the Phone system section. FreeSWITCH itself is in the checks above, so the
+          Calling tile shows here only when those checks cannot be loaded. */}
+      <div className="mt-4">
+        <PhoneSystemSection
+          heading="Phone system (FS-ENRS)"
+          intro="Trunks and PBX connections by organization and whether their last change was applied, IVR deploys, and server rules FS-ENRS does not manage. The line checks above come from the contact center."
+          showCalling={Boolean(error)} ownButton={false} refreshSignal={phoneTick} />
+      </div>
     </div>
   );
 }

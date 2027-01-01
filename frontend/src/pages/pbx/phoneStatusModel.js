@@ -30,12 +30,14 @@ export function trunkTone(t) {
   return base;
 }
 export const ivrTone = (i) => ({ applied: 'ok', pending: 'warn', failed: 'bad' }[i.state] || 'off');
+const CHANGE_TONE = { applied: 'ok', pending: 'warn', failed: 'bad', never: 'off' };
 
 /** The most recent change applied to the phone system (IVR deploy or trunk apply), in words. */
 export function lastChange(data) {
   const cands = [];
-  if (data?.ivr?.last?.at) cands.push({ at: data.ivr.last.at, what: `IVR “${data.ivr.last.name}”`, text: data.ivr.last.text });
-  if (data?.trunks?.lastApplied?.at) cands.push({ at: data.trunks.lastApplied.at, what: `Trunk “${data.trunks.lastApplied.name}”`, text: data.trunks.lastApplied.text });
+  const iv = data?.ivr?.last, tr = data?.trunks?.lastApplied;
+  if (iv?.at) cands.push({ at: iv.at, what: `IVR “${iv.name}”`, text: iv.text, tone: CHANGE_TONE[iv.state] || 'off' });
+  if (tr?.at) cands.push({ at: tr.at, what: `Trunk “${tr.name}”`, text: tr.text, tone: CHANGE_TONE[tr.state] || 'off' });
   cands.sort((a, b) => new Date(b.at) - new Date(a.at));
   return cands[0] || null;
 }
@@ -69,12 +71,17 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   }
   const last = lastChange(data);
   const shared = data.ivr?.sharedFile;
-  out.push({
-    id: 'last', label: 'Last change applied',
-    value: last ? last.what : 'No changes yet',
-    sub: shared?.problem ? `IVR call flows: ${shared.text.charAt(0).toLowerCase()}${shared.text.slice(1)}` : last ? `${last.text} · ${whenText(last.at)}` : '',
-    tone: shared?.problem ? (shared.state === 'restored' ? 'warn' : 'bad') : (data.ivr?.failed ? 'bad' : data.ivr?.pending ? 'warn' : last ? 'ok' : 'off'),
-  });
+  const unread = [data.ivr?.available === false && 'IVR deploys', data.trunks?.available === false && !Array.isArray(data.trunks?.items) && 'trunks'].filter(Boolean);
+  if (!last && unread.length) {
+    out.push({ id: 'last', label: 'Last change applied', value: 'Not checked', sub: `${unread.join(' and ')} could not be read`, tone: 'warn' });
+  } else {
+    out.push({
+      id: 'last', label: 'Last change applied',
+      value: last ? last.what : 'No changes yet',
+      sub: shared?.problem ? `IVR call flows: ${shared.text.charAt(0).toLowerCase()}${shared.text.slice(1)}` : last ? `${last.text} · ${whenText(last.at)}` : '',
+      tone: shared?.problem ? (shared.state === 'restored' ? 'warn' : 'bad') : last ? last.tone : 'off',
+    });
+  }
   if (platform && data.unmanaged) {
     const u = data.unmanaged;
     out.push(u.available
@@ -88,5 +95,6 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
 /** Plain words for a failed load. */
 export function statusErrorText(e) {
   if (e?.status === 403) return 'Only administrators can see the phone system status.';
-  return e?.message ? `The phone system status could not be loaded: ${e.message}` : 'The phone system status could not be loaded. Please try again.';
+  if (e?.status === 429) return 'Checked too often in a short time. It will update again in a moment.';
+  return 'The phone system status could not be loaded. Please try again.';
 }
