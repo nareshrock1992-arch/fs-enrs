@@ -66,28 +66,30 @@ router.get('/', asyncHandler(async (req, res) => {
   if (!platform && !ownTenant) return res.status(403).json({ error: 'Forbidden' });
   const filterTenant = platform ? positiveInt(req.query.audit_tenant_id, 'audit_tenant_id') : null;
   const params = [from, to, token(req.query.action, 'action'), token(req.query.entity_type, 'entity_type'),
-    positiveInt(req.query.user_id, 'user_id'), filterTenant, ownTenant, token(req.query.entity_id, 'entity_id')];
+    positiveInt(req.query.user_id, 'user_id'), filterTenant, ownTenant];
+  const entityId = token(req.query.entity_id, 'entity_id');
   // $6: Super Admin filter (the column, or details.tenant_id for records written before 057).
   // $7: tenant admin scope (the column only).
-  const where = `($1::date IS NULL OR a.created_at >= $1::date)
+  // The entity filter comes after the fixed parameters ($8 in the count, $10 in the list after LIMIT/OFFSET).
+  const where = (e) => `($1::date IS NULL OR a.created_at >= $1::date)
        AND ($2::date IS NULL OR a.created_at <  $2::date + interval '1 day')
        AND ($3::text IS NULL OR a.action = $3)
        AND ($4::text IS NULL OR a.entity_type = $4)
        AND ($5::int  IS NULL OR (a.user_id = $5 AND ($7::int IS NULL OR $5 IN (SELECT id FROM users WHERE tenant_id = $7))))
        AND ($6::int  IS NULL OR a.tenant_id = $6 OR (a.tenant_id IS NULL AND a.details->>'tenant_id' = $6::text))
        AND ($7::int  IS NULL OR a.tenant_id = $7)
-       AND ($8::text IS NULL OR a.entity_id = $8)`;
-  const { rows: [count] } = await query(`SELECT COUNT(*)::INT AS total FROM audit_logs a WHERE ${where}`, params);
+       AND ($${e}::text IS NULL OR a.entity_id = $${e})`;
+  const { rows: [count] } = await query(`SELECT COUNT(*)::INT AS total FROM audit_logs a WHERE ${where(8)}`, [...params, entityId]);
   // A tenant admin sees the e-mail of users of their own tenant; anyone else is "Platform administrator".
   const { rows } = await query(
     `SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at, a.user_id, a.tenant_id,
             CASE WHEN $7::int IS NULL OR u.tenant_id = $7 THEN u.email
                  WHEN a.user_id IS NULL THEN NULL ELSE 'Platform administrator' END AS user_email
        FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
-      WHERE ${where}
+      WHERE ${where(10)}
       ORDER BY a.created_at DESC, a.id DESC
-      LIMIT $9 OFFSET $10`,
-    [...params, limit, offset]
+      LIMIT $8 OFFSET $9`,
+    [...params, limit, offset, entityId]
   );
   const scope = 'WHERE ($1::int IS NULL OR tenant_id = $1)';
   const { rows: actions } = await query(`SELECT DISTINCT action FROM audit_logs ${scope} ORDER BY action LIMIT 200`, [ownTenant]);
