@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Hash, Search, Workflow, Megaphone, Siren, Lock, RefreshCw, Info, AlertTriangle } from 'lucide-react';
+import { Hash, Search, Workflow, Megaphone, Siren, Lock, RefreshCw, Info, AlertTriangle, Plus, Pencil, Power, Trash2 } from 'lucide-react';
 import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Drawer from '../../components/ui/Drawer.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import NumberForm from './NumberForm.jsx';
+import { editState } from './numberFormModel.js';
 import { SkeletonTable } from '../../components/ui/Skeleton.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { createLatestGuard, loadErrorMessage } from '../reports/reportState.js';
@@ -15,7 +18,7 @@ import {
 
 const KIND_ICON = { IVR: Workflow, ENS: Megaphone, ERS: Siren, REJOIN: Siren, OPEN_ACCESS: Siren, SERVER: Lock };
 
-// Telephony & routing → Numbers (PBX REL-1, read-only). Every number the platform answers and where it sends its
+// Telephony & routing → Numbers (PBX REL-1; numbers can be added and changed since Number Management increment 1). Every number the platform answers and where it sends its
 // calls; Super Admin also sees numbers set up directly on the server (read-only). "Test a number" explains one
 // number step by step. Adding or changing numbers comes later (REL-2).
 export default function Numbers() {
@@ -30,7 +33,16 @@ export default function Numbers() {
   const [search, setSearch]   = useState('');
   const [kind, setKind]       = useState('');
   const [testing, setTesting] = useState(null);   // null = panel closed; string = number to prefill
+  const [editing, setEditing] = useState(null);   // null = closed; { item } (null item = add)
+  const [note, setNote]       = useState(null);   // shown above the test result right after a change
+  const [removing, setRemoving] = useState(null); // item waiting for "Remove?" confirmation
+  const [actionError, setActionError] = useState(null);
+  const [acting, setActing]   = useState(false);
   const guard = useRef(createLatestGuard()).current;
+  const who = { role: me?.role, tenantSelected: !platform || Boolean(tenantId) };
+  const addState = editState(who);
+  // The platform record behind the number in the test panel (only numbers the platform manages can be changed).
+  const current = testing ? data.items.find((i) => i.number === testing && i.managedBy === 'platform' && i.id) || null : null;
 
   const load = useCallback(async () => {
     const token = guard.next();
@@ -48,6 +60,30 @@ export default function Numbers() {
   // A new tenant: drop the previous tenant's rows at once, so they never show under the new tenant's note.
   useEffect(() => { setData({ items: [], serverScan: null }); setError(null); load(); }, [load]);
 
+  // After any change: reload the list and test the number again, so the admin sees where calls go now.
+  async function afterChange(number, text) {
+    await load();
+    setNote(text);
+    setTesting(null);
+    setTimeout(() => setTesting(number), 0);
+  }
+  async function toggle(item) {
+    setActing(true); setActionError(null);
+    try {
+      await api.services.update(item.id, { is_active: item.status === 'inactive' });
+      await afterChange(item.number, item.status === 'inactive' ? `${item.number} is switched on.` : `${item.number} is switched off.`);
+    } catch { setActionError('The change could not be saved. Please try again.'); } finally { setActing(false); }
+  }
+  async function remove() {
+    const item = removing;
+    setActing(true); setActionError(null);
+    try {
+      await api.services.remove(item.id);
+      setRemoving(null); setTesting(null); setNote(null);
+      await load();
+    } catch { setActionError('The number could not be removed. Please try again.'); setRemoving(null); } finally { setActing(false); }
+  }
+
   return (
     <>
     <div className="space-y-5">
@@ -61,8 +97,12 @@ export default function Numbers() {
           <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
             <RefreshCw size={13} aria-hidden="true" /> Refresh
           </button>
-          <button type="button" className="btn-primary btn-sm" onClick={() => setTesting('')}>
+          <button type="button" className="btn-secondary btn-sm" onClick={() => { setNote(null); setTesting(''); }}>
             <Search size={13} aria-hidden="true" /> Test a number
+          </button>
+          <button type="button" className="btn-primary btn-sm" onClick={() => setEditing({ item: null })}
+                  disabled={!addState.can} title={addState.why || undefined}>
+            <Plus size={13} aria-hidden="true" /> Add number
           </button>
         </PageHeader>
       </div>
@@ -70,11 +110,21 @@ export default function Numbers() {
       <NumbersBody
         platform={platform} tenantName={tenantName} items={data.items} serverScan={data.serverScan} truncated={data.truncated}
         loading={loading} error={error} search={search} kind={kind}
-        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={(n) => setTesting(n)} testing={testing}
+        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={(n) => { setNote(null); setActionError(null); setTesting(n); }} testing={testing}
       />
     </div>
     {/* Outside the spaced column: space-y would push the fixed panel and its backdrop down. */}
-    <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={() => setTesting(null)} />
+    <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={() => { setTesting(null); setNote(null); }}
+      note={note} error={actionError}
+      actions={current ? (
+        <NumberActions item={current} state={editState(who, current)} busy={acting}
+          onEdit={() => setEditing({ item: current })} onToggle={() => toggle(current)} onRemove={() => setRemoving(current)} />
+      ) : null} />
+    <NumberForm open={editing !== null} item={editing?.item ?? null} onClose={() => setEditing(null)}
+      onSaved={(n) => { const was = editing?.item; setEditing(null); afterChange(n, was ? `Saved. This is where calls to ${n} go now.` : `${n} is added. This is where its calls go now.`); }} />
+    <ConfirmDialog open={removing !== null} title={removing ? `Remove ${removing.number}?` : ''}
+      message="The number is taken off the platform. Calls to it stop reaching its destination once the phone system is updated (for an IVR: after the next deploy)."
+      confirmLabel="Remove" loading={acting} loadingLabel="Removing…" onConfirm={remove} onCancel={() => setRemoving(null)} />
     </>
   );
 }
@@ -181,7 +231,22 @@ function Note({ tone = 'info', title, children }) {
 
 // "Test a number": where does this number go, and why? Asks the server, which reads the platform's setup and (read
 // only) the phone system's call rules.
-export function TestNumberPanel({ open, initial = '', onClose }) {
+/** Edit / switch on-off / remove for the number shown in the test panel. */
+export function NumberActions({ item, state, busy = false, onEdit, onToggle, onRemove }) {
+  if (!state.can) return <p className="text-xs text-text-muted">{state.why}</p>;
+  const off = item.status === 'inactive';
+  return (
+    <div className="flex flex-wrap gap-2">
+      <button type="button" className="btn-secondary btn-sm" onClick={onEdit} disabled={busy}><Pencil size={13} aria-hidden="true" /> Edit</button>
+      <button type="button" className="btn-secondary btn-sm" onClick={onToggle} disabled={busy}>
+        <Power size={13} aria-hidden="true" /> {off ? 'Switch on' : 'Switch off'}
+      </button>
+      <button type="button" className="btn-secondary btn-sm text-danger" onClick={onRemove} disabled={busy}><Trash2 size={13} aria-hidden="true" /> Remove</button>
+    </div>
+  );
+}
+
+export function TestNumberPanel({ open, initial = '', onClose, actions = null, note = null, error: actionError = null }) {
   const [value, setValue]   = useState(initial);
   const [result, setResult] = useState(null);
   const [error, setError]   = useState(null);
@@ -228,7 +293,10 @@ export function TestNumberPanel({ open, initial = '', onClose }) {
         </div>
         <p className="text-xs text-text-muted">Nothing is dialled and nothing is changed: the platform only reads its own setup and the phone system&apos;s rules.</p>
       </form>
+      {actions && <div className="px-5 py-3 border-b border-surface-border">{actions}</div>}
       <div className="px-5 py-4" aria-live="polite">
+        {note && <p className="text-sm text-success mb-3">{note}</p>}
+        {actionError && <p className="text-sm text-danger mb-3" role="alert">{actionError}</p>}
         {error && <p className="text-sm text-danger" role="alert">{error}</p>}
         {result && <TestResult result={result} />}
       </div>

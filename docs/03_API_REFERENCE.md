@@ -632,8 +632,18 @@ Toggles `is_active`.
 }
 ```
 
-### `PUT /api/v1/services/:id`
+### `PUT /api/v1/services/:id` (also `PATCH`)
+Partial update; fields left out keep their value. Used by the Numbers page (add / edit / switch on-off).
+- **Changing `type` clears the destination links the new type does not use** (`IVR` → `ivr_flow_id`, `ENS` →
+  `ens_configuration_id`, `ERS` / `REJOIN` / `OPEN_ACCESS` → `ers_configuration_id`), unless the body sets them. The
+  deployment builds an IVR rule for any number that still has an `ivr_flow_id`, so a stale link would keep routing calls
+  to the old IVR.
+- IVR / ENS / ERS / organization references must belong to **the number's own tenant** (403 otherwise). This also
+  applies to SUPER_ADMIN in All Tenants mode. `tenant_id` never changes.
+- 404 when the number does not exist or belongs to another tenant (tenant ADMIN).
+
 ### `DELETE /api/v1/services/:id`
+Soft delete (`deleted_at`); 204, or 404 when already removed or another tenant's.
 
 ---
 

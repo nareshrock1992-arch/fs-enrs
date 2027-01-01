@@ -43,13 +43,21 @@ describe('who sees Telephony & routing → Numbers', () => {
     const app = readFileSync(path.resolve(__dirname, '../App.jsx'), 'utf8');
     expect(app).toMatch(/path="numbers"\s+element=\{<RequireAdmin><Numbers \/><\/RequireAdmin>\}/);
   });
-  it('the page renders (loading) with its title and the Test a number action; no "Add a number" (REL-2)', () => {
+  it('the page renders (loading) with its title, Test a number and Add number (Number Management increment 1)', () => {
     state.user = { id: 1, role: 'ADMIN' };
     const html = renderToStaticMarkup(<Numbers />);
     expect(html).toContain('Numbers');
     expect(html).toContain('Test a number');
     expect(html).toContain('Loading…');
-    expect(html).not.toMatch(/Add a number/i);
+    expect(html).toMatch(/<button[^>]*type="button"[^>]*>(?:(?!<\/button>).)*Add number/);
+    expect(html).not.toMatch(/disabled=""[^>]*title="Choose a tenant/);
+  });
+  it('Super Admin in All Tenants mode: Add number is disabled and says to choose a tenant', () => {
+    state.user = { id: 1, role: 'SUPER_ADMIN' };
+    state.activeTenantId = null;
+    const html = renderToStaticMarkup(<Numbers />);
+    expect(html).toMatch(/disabled=""[^>]*title="Choose a tenant at the top of the page first\."/);
+    state.user = { id: 1, role: 'ADMIN' };
   });
 });
 

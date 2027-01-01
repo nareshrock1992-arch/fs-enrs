@@ -1,0 +1,171 @@
+/**
+ * Number Management increment 1: add / edit / switch off / remove numbers through /api/v1/services.
+ * Fixes covered: a type change clears the links the new type does not use (the deployment builds an IVR rule for ANY
+ * number with an ivr_flow_id), and references are checked against the number's own tenant (also for SUPER_ADMIN in
+ * All Tenants mode). Real database (DEV), disposable rows.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import request from 'supertest';
+import bcrypt from 'bcryptjs';
+
+const { default: server } = await import('../../../server.js');
+const { query } = await import('../../db/pool.js');
+const { loginLimiter } = await import('../../routes/v1/auth.js');
+
+const TS = Date.now();
+const SUFFIX = String(TS).slice(-6);
+const N = { a1: `73${SUFFIX}1`, a2: `73${SUFFIX}2`, b1: `74${SUFFIX}1`, new1: `73${SUFFIX}5`, new2: `73${SUFFIX}6` };
+const PW = 'Pbx!Manage1';
+const users = [];
+let tenantA, tenantB, orgA, orgB, flowA, flowB, ensA, ersA, ersB, idA1, idA2, idB1;
+
+const mail = (n) => `numman-${n}-${TS}@test.local`;
+async function makeUser(name, role, tenantId) {
+  const { rows: [u] } = await query(
+    `INSERT INTO users (email, password_hash, role, tenant_id, is_active, full_name) VALUES ($1,$2,$3,$4,true,$5) RETURNING id`,
+    [mail(name), await bcrypt.hash(PW, 4), role, tenantId, `NumMan ${name}`]);
+  users.push(u.id);
+}
+const tokens = {};
+async function token(name) {
+  if (tokens[name]) return tokens[name];
+  const res = await request(server).post('/api/v1/auth/login').send({ email: mail(name), password: PW });
+  if (!res.body.token) throw new Error(`login failed for ${name}: ${res.status}`);
+  return (tokens[name] = res.body.token);
+}
+const api = async (name, method, path, body) => {
+  const r = request(server)[method](`/api/v1/services${path}`).set('Authorization', `Bearer ${await token(name)}`);
+  return body ? r.send(body) : r;
+};
+// bigint ids (and links) come back as strings from pg: compare them as numbers.
+const num = (o) => o && Object.fromEntries(Object.entries(o).map(([k, v]) => [k, /(^id|_id)$/.test(k) && v != null && /^\d+$/.test(String(v)) ? Number(v) : v]));
+const rowOf = async (id) => num((await query(`SELECT * FROM emergency_numbers WHERE id = $1`, [id])).rows[0]);
+
+beforeAll(async () => {
+  ({ rows: [{ id: tenantA }] } = await query(`INSERT INTO tenants (name, code) VALUES ($1,$2) RETURNING id`, [`ZZ NumMan A ${TS}`, `nma-${TS}`]));
+  ({ rows: [{ id: tenantB }] } = await query(`INSERT INTO tenants (name, code) VALUES ($1,$2) RETURNING id`, [`ZZ NumMan B ${TS}`, `nmb-${TS}`]));
+  ({ rows: [{ id: orgA }] } = await query(`INSERT INTO organizations (tenant_id, name) VALUES ($1,'ZZ Org A') RETURNING id`, [tenantA]));
+  ({ rows: [{ id: orgB }] } = await query(`INSERT INTO organizations (tenant_id, name) VALUES ($1,'ZZ Org B') RETURNING id`, [tenantB]));
+  ({ rows: [{ id: flowA }] } = await query(`INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ IVR A','{}') RETURNING id`, [tenantA, orgA]));
+  ({ rows: [{ id: flowB }] } = await query(`INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ IVR B','{}') RETURNING id`, [tenantB, orgB]));
+  ({ rows: [{ id: ensA }] } = await query(`INSERT INTO ens_configurations (tenant_id, organization_id, name) VALUES ($1,$2,'ZZ ENS A') RETURNING id`, [tenantA, orgA]));
+  ({ rows: [{ id: ersA }] } = await query(`INSERT INTO ers_configurations (tenant_id, organization_id, name) VALUES ($1,$2,'ZZ ERS A') RETURNING id`, [tenantA, orgA]));
+  ({ rows: [{ id: ersB }] } = await query(`INSERT INTO ers_configurations (tenant_id, organization_id, name) VALUES ($1,$2,'ZZ ERS B') RETURNING id`, [tenantB, orgB]));
+  ({ rows: [{ id: idA1 }] } = await query(
+    `INSERT INTO emergency_numbers (tenant_id, number, type, ivr_flow_id, is_active) VALUES ($1,$2,'IVR',$3,true) RETURNING id`, [tenantA, N.a1, flowA]));
+  ({ rows: [{ id: idA2 }] } = await query(
+    `INSERT INTO emergency_numbers (tenant_id, number, type, ens_configuration_id, is_active) VALUES ($1,$2,'ENS',$3,true) RETURNING id`, [tenantA, N.a2, ensA]));
+  ({ rows: [{ id: idB1 }] } = await query(
+    `INSERT INTO emergency_numbers (tenant_id, number, type, ers_configuration_id, is_active) VALUES ($1,$2,'ERS',$3,true) RETURNING id`, [tenantB, N.b1, ersB]));
+  [flowA, flowB, ensA, ersA, ersB] = [flowA, flowB, ensA, ersA, ersB].map(Number);   // bigint ids come back as strings
+  await makeUser('sa', 'SUPER_ADMIN', null);
+  await makeUser('admin-a', 'ADMIN', tenantA);
+  await makeUser('admin-b', 'ADMIN', tenantB);
+  await makeUser('op-a', 'OPERATOR', tenantA);
+});
+
+afterAll(async () => {
+  await query(`DELETE FROM emergency_numbers WHERE number = ANY($1::text[])`, [Object.values(N)]);
+  await query(`DELETE FROM audit_logs WHERE user_id = ANY($1::int[])`, [users]);
+  await query(`DELETE FROM users WHERE id = ANY($1::int[])`, [users]);
+  await query(`DELETE FROM ivr_flows WHERE id = ANY($1::int[])`, [[flowA, flowB]]);
+  await query(`DELETE FROM ens_configurations WHERE id = $1`, [ensA]);
+  await query(`DELETE FROM ers_configurations WHERE id = ANY($1::int[])`, [[ersA, ersB]]);
+  await query(`DELETE FROM organizations WHERE id = ANY($1::int[])`, [[orgA, orgB]]);
+  await query(`DELETE FROM tenants WHERE id = ANY($1::int[])`, [[tenantA, tenantB]]);
+});
+
+beforeEach(async () => {
+  for (const key of ['::ffff:127.0.0.1', '127.0.0.1', '::1']) await loginLimiter.resetKey(key);
+});
+
+describe('add', () => {
+  it('tenant admin adds a number to an own IVR; the tenant comes from the token, not the body', async () => {
+    const res = await api('admin-a', 'post', '', { number: N.new1, type: 'IVR', ivr_flow_id: flowA, description: 'ZZ new', tenant_id: tenantB });
+    expect(res.status).toBe(201);
+    expect(num(res.body)).toMatchObject({ number: N.new1, tenant_id: tenantA, ivr_flow_id: flowA, is_active: true });
+  });
+
+  it('refuses another tenant\'s IVR, a duplicate number, a bad number and non-admins', async () => {
+    expect((await api('admin-a', 'post', '', { number: N.new2, type: 'IVR', ivr_flow_id: flowB })).status).toBe(403);
+    expect((await api('admin-a', 'post', '', { number: N.new1, type: 'IVR', ivr_flow_id: flowA })).status).toBe(409);
+    expect((await api('admin-a', 'post', '', { number: '12$34', type: 'IVR', ivr_flow_id: flowA })).status).toBe(400);
+    expect((await api('op-a', 'post', '', { number: N.new2, type: 'IVR', ivr_flow_id: flowA })).status).toBe(403);
+  });
+
+  it('Super Admin must choose the tenant; the destination must belong to it', async () => {
+    expect((await api('sa', 'post', '', { number: N.new2, type: 'ERS', ers_configuration_id: ersA })).status).toBe(400);
+    expect((await api('sa', 'post', '', { number: N.new2, type: 'ERS', ers_configuration_id: ersB, tenant_id: tenantA })).status).toBe(403);
+    const ok = await api('sa', 'post', '', { number: N.new2, type: 'ERS', ers_configuration_id: ersA, tenant_id: tenantA });
+    expect(ok.status).toBe(201);
+    expect(num(ok.body).tenant_id).toBe(tenantA);
+  });
+});
+
+describe('edit: destination change', () => {
+  it('IVR → ENS clears the IVR link (else the next deploy would keep routing the number to the old IVR)', async () => {
+    const res = await api('admin-a', 'put', `/${idA1}`, { type: 'ENS', ens_configuration_id: ensA });
+    expect(res.status).toBe(200);
+    expect(num(res.body)).toMatchObject({ type: 'ENS', ens_configuration_id: ensA, ivr_flow_id: null, ers_configuration_id: null });
+    const back = await api('admin-a', 'put', `/${idA1}`, { type: 'IVR', ivr_flow_id: flowA });
+    expect(num(back.body)).toMatchObject({ type: 'IVR', ivr_flow_id: flowA, ens_configuration_id: null });
+  });
+
+  it('editing only the label or the on/off switch keeps the destination', async () => {
+    const res = await api('admin-a', 'put', `/${idA2}`, { description: 'ZZ renamed' });
+    expect(num(res.body)).toMatchObject({ description: 'ZZ renamed', type: 'ENS', ens_configuration_id: ensA });
+    const off = await api('admin-a', 'patch', `/${idA2}`, { is_active: false });
+    expect(num(off.body)).toMatchObject({ is_active: false, ens_configuration_id: ensA });
+    expect((await api('admin-a', 'patch', `/${idA2}`, { is_active: true })).body.is_active).toBe(true);
+  });
+
+  it('a type change clears the old link even when the body repeats it (Service Registry sends hidden old values)', async () => {
+    const res = await api('admin-a', 'put', `/${idA1}`, { type: 'ENS', ens_configuration_id: ensA, ivr_flow_id: flowA, ers_configuration_id: null });
+    expect(num(res.body)).toMatchObject({ type: 'ENS', ens_configuration_id: ensA, ivr_flow_id: null });
+    await api('admin-a', 'put', `/${idA1}`, { type: 'IVR', ivr_flow_id: flowA });
+  });
+
+  it('no type change: an ERS number answered by an IVR keeps both links when only the label changes', async () => {
+    await query(`UPDATE emergency_numbers SET type = 'ERS', ers_configuration_id = $2 WHERE id = $1`, [idA1, ersA]);
+    const res = await api('admin-a', 'put', `/${idA1}`, { description: 'ZZ label only', ivr_flow_id: flowA });
+    expect(num(res.body)).toMatchObject({ type: 'ERS', ivr_flow_id: flowA, ers_configuration_id: ersA });
+    await query(`UPDATE emergency_numbers SET type = 'IVR', ers_configuration_id = NULL WHERE id = $1`, [idA1]);
+  });
+
+  it('ENS → REJOIN keeps only the ERS link the new type uses', async () => {
+    const res = await api('admin-a', 'put', `/${idA2}`, { type: 'REJOIN', ers_configuration_id: ersA });
+    expect(num(res.body)).toMatchObject({ type: 'REJOIN', ers_configuration_id: ersA, ens_configuration_id: null, ivr_flow_id: null });
+  });
+});
+
+describe('edit: tenant isolation', () => {
+  it('a tenant admin cannot edit, switch off or remove another tenant\'s number (404, row unchanged)', async () => {
+    const before = await rowOf(idB1);
+    expect((await api('admin-a', 'put', `/${idB1}`, { description: 'hijack' })).status).toBe(404);
+    expect((await api('admin-a', 'patch', `/${idB1}`, { is_active: false })).status).toBe(404);
+    expect((await api('admin-a', 'delete', `/${idB1}`)).status).toBe(404);
+    const after = await rowOf(idB1);
+    expect(after).toMatchObject({ description: before.description, is_active: true, deleted_at: null });
+  });
+
+  it('a tenant admin cannot link an own number to another tenant\'s ERS', async () => {
+    expect((await api('admin-a', 'put', `/${idA2}`, { type: 'ERS', ers_configuration_id: ersB })).status).toBe(403);
+    expect((await rowOf(idA2)).ers_configuration_id).toBe(ersA);
+  });
+
+  it('Super Admin in All Tenants mode cannot link tenant A\'s number to tenant B\'s IVR (checked against the number\'s tenant)', async () => {
+    const res = await api('sa', 'put', `/${idA1}`, { ivr_flow_id: flowB });
+    expect(res.status).toBe(403);
+    expect((await rowOf(idA1)).ivr_flow_id).toBe(flowA);
+    expect((await api('sa', 'put', `/${idB1}`, { description: 'ZZ SA edit' })).status).toBe(200);
+  });
+});
+
+describe('remove', () => {
+  it('soft delete: the row stays with deleted_at; a second delete is 404', async () => {
+    const { rows: [{ id }] } = await query(`SELECT id FROM emergency_numbers WHERE number = $1 AND deleted_at IS NULL`, [N.new1]);
+    expect((await api('admin-a', 'delete', `/${id}`)).status).toBe(204);
+    expect((await rowOf(id)).deleted_at).not.toBeNull();
+    expect((await api('admin-a', 'delete', `/${id}`)).status).toBe(404);
+  });
+});

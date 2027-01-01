@@ -196,36 +196,50 @@ export const createService = asyncHandler(async (req, res) => {
 
 // ── Update service ────────────────────────────────────────────────────────────
 
+// Which destination link each number type uses. Only that one is kept when the type changes: the deployment builds an
+// IVR rule for ANY number that still has an ivr_flow_id, so a stale link would keep routing calls to the old IVR.
+const LINK_OF_TYPE = { IVR: 'ivr_flow_id', ENS: 'ens_configuration_id', ERS: 'ers_configuration_id',
+  REJOIN: 'ers_configuration_id', OPEN_ACCESS: 'ers_configuration_id' };
+const LINKS = ['ivr_flow_id', 'ens_configuration_id', 'ers_configuration_id'];
+
 export const updateServiceMeta = asyncHandler(async (req, res) => {
   const d = ServicePatchSchema.parse(req.body);
   const tenantId = effectiveTenantId(req);
 
-  // Validate all FK references against the caller's authorized tenant.
-  // tenant_id on the record is immutable after creation.
+  const { rows: [current] } = await query(
+    `SELECT * FROM emergency_numbers WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2)`,
+    [req.params.id, tenantId]
+  );
+  if (!current) return res.status(404).json({ error: 'Service not found' });
+  // tenant_id on the record is immutable after creation. References are checked against the NUMBER's tenant, so a
+  // SUPER_ADMIN in All Tenants mode cannot link tenant A's number to tenant B's configuration either.
+  const owner = current.tenant_id ?? tenantId;
+
   if (d.organization_id != null) {
     const { rows: [org] } = await query(
       `SELECT tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL`,
       [d.organization_id]
     );
     if (!org) return res.status(404).json({ error: 'Organization not found' });
-    if (tenantId !== null && org.tenant_id !== tenantId) {
+    if (owner !== null && org.tenant_id !== owner) {
       return res.status(403).json({ error: 'Organization does not belong to the authorized tenant' });
     }
   }
-  if (d.ens_configuration_id != null) {
-    const r = await assertConfigOwnership('ens_configurations', d.ens_configuration_id, tenantId, 'ENS configuration');
-    if (r.notFound)  return res.status(404).json({ error: 'ENS configuration not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'ENS configuration does not belong to the authorized tenant' });
+  for (const [field, table, label] of [['ens_configuration_id', 'ens_configurations', 'ENS configuration'],
+    ['ers_configuration_id', 'ers_configurations', 'ERS configuration'], ['ivr_flow_id', 'ivr_flows', 'IVR flow']]) {
+    if (d[field] == null) continue;
+    const r = await assertConfigOwnership(table, d[field], owner, label);
+    if (r.notFound)  return res.status(404).json({ error: `${label} not found` });
+    if (r.forbidden) return res.status(403).json({ error: `${label} does not belong to the authorized tenant` });
   }
-  if (d.ers_configuration_id != null) {
-    const r = await assertConfigOwnership('ers_configurations', d.ers_configuration_id, tenantId, 'ERS configuration');
-    if (r.notFound)  return res.status(404).json({ error: 'ERS configuration not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'ERS configuration does not belong to the authorized tenant' });
-  }
-  if (d.ivr_flow_id != null) {
-    const r = await assertConfigOwnership('ivr_flows', d.ivr_flow_id, tenantId, 'IVR flow');
-    if (r.notFound)  return res.status(404).json({ error: 'IVR flow not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'IVR flow does not belong to the authorized tenant' });
+
+  // Destination links: given values win. When the type really changes, the links the new type does not use are
+  // cleared even if the body repeats them (the Service Registry form sends hidden old values back). Without a type
+  // change nothing is cleared: existing numbers of type ERS routed through an IVR keep both links.
+  const type = d.type ?? current.type;
+  const links = Object.fromEntries(LINKS.map((k) => [k, d[k] !== undefined ? d[k] : current[k]]));
+  if (d.type && d.type !== current.type) {
+    for (const k of LINKS) if (k !== LINK_OF_TYPE[type]) links[k] = null;
   }
 
   const { rows: [row] } = await query(
@@ -233,9 +247,9 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
        number                = COALESCE($2,  number),
        type                  = COALESCE($3,  type),
        organization_id       = COALESCE($4,  organization_id),
-       ens_configuration_id  = COALESCE($5,  ens_configuration_id),
-       ers_configuration_id  = COALESCE($6,  ers_configuration_id),
-       ivr_flow_id           = COALESCE($7,  ivr_flow_id),
+       ens_configuration_id  = $5,
+       ers_configuration_id  = $6,
+       ivr_flow_id           = $7,
        service_name          = COALESCE($8,  service_name),
        description           = COALESCE($9,  description),
        icon                  = COALESCE($10, icon),
@@ -249,7 +263,7 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
     [
       req.params.id,
       d.number, d.type, d.organization_id,
-      d.ens_configuration_id, d.ers_configuration_id, d.ivr_flow_id,
+      links.ens_configuration_id, links.ers_configuration_id, links.ivr_flow_id,
       d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
       tenantId,
     ]
