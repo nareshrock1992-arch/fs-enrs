@@ -430,6 +430,15 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   const starts = startContexts(inspection);
   const route = { start: starts.phone?.name ?? null, ...followRoute(inspection, starts.phone?.name ?? null, number) };
   const ownRule = (e) => Boolean(e) && e.name === `enrs_ivr_${number}` && platformHandoff(e) === 'IVR';
+  // An active IVR number with no FS-ENRS rule anywhere yet (added or changed, not deployed): when another rule answers
+  // it, the step left is still the deploy, which only then creates the rule.
+  // Only claimed when the server check was complete (an incomplete read could miss an existing rule) and the IVR still
+  // exists (a deploy cannot help a number whose IVR is gone).
+  const notDeployed = !['inactive', 'incomplete'].includes(registry?.status) && dest?.kind === 'IVR' && Boolean(dest.name) &&
+    routingGaps(inspection).length === 0 &&
+    !(inspection.contexts || []).some((c) => (c.entries || []).some(ownRule));
+  const DEPLOY_NOTE = 'The IVR for this number is not deployed yet: deploy it on the Deployment page so the phone system ' +
+    'gets a rule for it. If another rule still answers first after that, ask your platform administrator.';
   const visible = (e) => platform || ownRule(e);
   let determinate = starts.known;
   let verdict;
@@ -540,7 +549,8 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     verdict = 'shadowed';
     step('Another rule on the phone system answers this number first.');
     summary = `Calls to ${number}${fromPhones} do not reach ${destinationWords(dest)}.`;
-    notices.push('Ask your platform administrator to check the phone system for this number.');
+    if (registry?.status === 'inactive') notices.push('This number is switched off on the platform; another rule on the phone system still answers it.');
+    else notices.push(notDeployed ? DEPLOY_NOTE : 'Ask your platform administrator to check the phone system for this number.');
   } else {
     const who = OWNER_WORDS[t.owner] || OWNER_WORDS[OWNER.CUSTOMER];
     step(`FreeSWITCH finds the rule ${quote(t.name)}${tCtx}. It was set up by ${who}, not by the platform, and is read-only here.`);
@@ -549,6 +559,7 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     if (registry) {
       verdict = 'shadowed';
       summary = `Calls to ${number}${fromPhones} are answered by a server rule, not by ${destinationWords(dest)}.`;
+      if (notDeployed) notices.push(DEPLOY_NOTE);
       notices.push(registry.status === 'inactive'
         ? 'This number is switched off on the platform; a rule set up on the server still answers it.'
         : 'A rule set up on the server answers this number before the platform does. If the platform should answer, check that rule with whoever manages the server.');

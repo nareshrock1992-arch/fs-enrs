@@ -7,7 +7,7 @@
  * internal Lua lookup endpoint.
  */
 import { z } from 'zod';
-import { query } from '../db/pool.js';
+import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 
@@ -122,8 +122,8 @@ export const getService = asyncHandler(async (req, res) => {
 // Verifies that a referenced configuration row belongs to the caller's
 // authorized tenant. SUPER_ADMIN in global mode (tenantId = null) bypasses
 // the check — they are operating across all tenants intentionally.
-async function assertConfigOwnership(table, id, tenantId, label) {
-  const { rows: [row] } = await query(
+async function assertConfigOwnership(table, id, tenantId, label, q = query) {
+  const { rows: [row] } = await q(
     `SELECT tenant_id FROM ${table} WHERE id = $1 AND deleted_at IS NULL`,
     [id]
   );
@@ -176,6 +176,29 @@ export const createService = asyncHandler(async (req, res) => {
     if (r.forbidden) return res.status(403).json({ error: 'IVR flow does not belong to the authorized tenant' });
   }
 
+  const values = [
+    d.number, d.type, d.organization_id ?? null, tenantId,
+    d.ens_configuration_id ?? null,
+    d.ers_configuration_id ?? null,
+    d.ivr_flow_id ?? null,
+    d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
+  ];
+  // The base schema keeps number UNIQUE over all rows, removed ones included. A number this tenant removed earlier is
+  // brought back with the new settings (same id), so Remove then Add works. Another tenant's removed number stays a 409.
+  const { rows: [revived] } = await query(
+    `UPDATE emergency_numbers SET
+       type = $2, organization_id = $3, ens_configuration_id = $5, ers_configuration_id = $6, ivr_flow_id = $7,
+       service_name = $8, description = $9, icon = $10, color = $11, sort_order = $12, is_active = $13,
+       deleted_at = NULL, updated_at = now()
+     WHERE id = (SELECT id FROM emergency_numbers WHERE number = $1 AND tenant_id = $4 AND deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC LIMIT 1)
+       AND deleted_at IS NOT NULL            -- two adds at once: the second falls through to INSERT and gets 409
+       AND NOT EXISTS (SELECT 1 FROM emergency_numbers WHERE number = $1 AND type = $2 AND deleted_at IS NULL)
+     RETURNING *`,
+    values
+  );
+  if (revived) return res.status(201).json(revived);
+
   const { rows: [row] } = await query(
     `INSERT INTO emergency_numbers (
        number, type, organization_id, tenant_id,
@@ -183,79 +206,84 @@ export const createService = asyncHandler(async (req, res) => {
        service_name, description, icon, color, sort_order, is_active
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
      RETURNING *`,
-    [
-      d.number, d.type, d.organization_id ?? null, tenantId,
-      d.ens_configuration_id ?? null,
-      d.ers_configuration_id ?? null,
-      d.ivr_flow_id ?? null,
-      d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
-    ]
+    values
   );
   res.status(201).json(row);
 });
 
 // ── Update service ────────────────────────────────────────────────────────────
 
+// Which destination link each number type uses. Only that one is kept when the type changes: the deployment builds an
+// IVR rule for ANY number that still has an ivr_flow_id, so a stale link would keep routing calls to the old IVR.
+const LINK_OF_TYPE = { IVR: 'ivr_flow_id', ENS: 'ens_configuration_id', ERS: 'ers_configuration_id',
+  REJOIN: 'ers_configuration_id', OPEN_ACCESS: 'ers_configuration_id' };
+const LINKS = ['ivr_flow_id', 'ens_configuration_id', 'ers_configuration_id'];
+
 export const updateServiceMeta = asyncHandler(async (req, res) => {
   const d = ServicePatchSchema.parse(req.body);
   const tenantId = effectiveTenantId(req);
 
-  // Validate all FK references against the caller's authorized tenant.
-  // tenant_id on the record is immutable after creation.
-  if (d.organization_id != null) {
-    const { rows: [org] } = await query(
-      `SELECT tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL`,
-      [d.organization_id]
+  // One transaction with the row locked: the links are computed from the current row and written whole, so a
+  // concurrent change must not be overwritten with stale values.
+  const out = await withTransaction(async (tq) => {
+    const { rows: [current] } = await tq(
+      `SELECT * FROM emergency_numbers WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2) FOR UPDATE`,
+      [req.params.id, tenantId]
     );
-    if (!org) return res.status(404).json({ error: 'Organization not found' });
-    if (tenantId !== null && org.tenant_id !== tenantId) {
-      return res.status(403).json({ error: 'Organization does not belong to the authorized tenant' });
-    }
-  }
-  if (d.ens_configuration_id != null) {
-    const r = await assertConfigOwnership('ens_configurations', d.ens_configuration_id, tenantId, 'ENS configuration');
-    if (r.notFound)  return res.status(404).json({ error: 'ENS configuration not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'ENS configuration does not belong to the authorized tenant' });
-  }
-  if (d.ers_configuration_id != null) {
-    const r = await assertConfigOwnership('ers_configurations', d.ers_configuration_id, tenantId, 'ERS configuration');
-    if (r.notFound)  return res.status(404).json({ error: 'ERS configuration not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'ERS configuration does not belong to the authorized tenant' });
-  }
-  if (d.ivr_flow_id != null) {
-    const r = await assertConfigOwnership('ivr_flows', d.ivr_flow_id, tenantId, 'IVR flow');
-    if (r.notFound)  return res.status(404).json({ error: 'IVR flow not found' });
-    if (r.forbidden) return res.status(403).json({ error: 'IVR flow does not belong to the authorized tenant' });
-  }
+    if (!current) return { status: 404, body: { error: 'Service not found' } };
+    // tenant_id on the record is immutable after creation. References are checked against the NUMBER's tenant, so a
+    // SUPER_ADMIN in All Tenants mode cannot link tenant A's number to tenant B's configuration either.
+    const owner = current.tenant_id ?? tenantId;
 
-  const { rows: [row] } = await query(
-    `UPDATE emergency_numbers SET
-       number                = COALESCE($2,  number),
-       type                  = COALESCE($3,  type),
-       organization_id       = COALESCE($4,  organization_id),
-       ens_configuration_id  = COALESCE($5,  ens_configuration_id),
-       ers_configuration_id  = COALESCE($6,  ers_configuration_id),
-       ivr_flow_id           = COALESCE($7,  ivr_flow_id),
-       service_name          = COALESCE($8,  service_name),
-       description           = COALESCE($9,  description),
-       icon                  = COALESCE($10, icon),
-       color                 = COALESCE($11, color),
-       sort_order            = COALESCE($12, sort_order),
-       is_active             = COALESCE($13, is_active),
-       updated_at            = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($14::int IS NULL OR tenant_id = $14)
-     RETURNING *`,
-    [
-      req.params.id,
-      d.number, d.type, d.organization_id,
-      d.ens_configuration_id, d.ers_configuration_id, d.ivr_flow_id,
-      d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
-      tenantId,
-    ]
-  );
-  if (!row) return res.status(404).json({ error: 'Service not found' });
-  res.json(row);
+    if (d.organization_id != null) {
+      const { rows: [org] } = await tq(`SELECT tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL`, [d.organization_id]);
+      if (!org) return { status: 404, body: { error: 'Organization not found' } };
+      if (owner !== null && org.tenant_id !== owner) return { status: 403, body: { error: 'Organization does not belong to the authorized tenant' } };
+    }
+    for (const [field, table, label] of [['ens_configuration_id', 'ens_configurations', 'ENS configuration'],
+      ['ers_configuration_id', 'ers_configurations', 'ERS configuration'], ['ivr_flow_id', 'ivr_flows', 'IVR flow']]) {
+      if (d[field] == null) continue;
+      const r = await assertConfigOwnership(table, d[field], owner, label, tq);   // same client as the locked row
+      if (r.notFound)  return { status: 404, body: { error: `${label} not found` } };
+      if (r.forbidden) return { status: 403, body: { error: `${label} does not belong to the authorized tenant` } };
+    }
+
+    // Destination links: a value in the body wins (an explicit null unlinks). When the type really changes, the links
+    // the new type does not use are cleared even if the body repeats them (the Service Registry form sends hidden old
+    // values back). Without a type change nothing else is cleared: ERS numbers answered by an IVR keep both links.
+    const type = d.type ?? current.type;
+    const links = Object.fromEntries(LINKS.map((k) => [k, d[k] !== undefined ? d[k] : current[k]]));
+    if (d.type && d.type !== current.type) {
+      for (const k of LINKS) if (k !== LINK_OF_TYPE[type]) links[k] = null;
+    }
+
+    const { rows: [row] } = await tq(
+      `UPDATE emergency_numbers SET
+         number                = COALESCE($2,  number),
+         type                  = COALESCE($3,  type),
+         organization_id       = COALESCE($4,  organization_id),
+         ens_configuration_id  = $5,
+         ers_configuration_id  = $6,
+         ivr_flow_id           = $7,
+         service_name          = COALESCE($8,  service_name),
+         description           = $9,
+         icon                  = COALESCE($10, icon),
+         color                 = COALESCE($11, color),
+         sort_order            = COALESCE($12, sort_order),
+         is_active             = COALESCE($13, is_active),
+         updated_at            = now()
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING *`,
+      [
+        req.params.id,
+        d.number, d.type, d.organization_id,
+        links.ens_configuration_id, links.ers_configuration_id, links.ivr_flow_id,
+        d.service_name, d.description !== undefined ? d.description : current.description, d.icon, d.color, d.sort_order, d.is_active,
+      ]
+    );
+    return { status: 200, body: row };
+  });
+  res.status(out.status).json(out.body);
 });
 
 // ── Delete service ────────────────────────────────────────────────────────────

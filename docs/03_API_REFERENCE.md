@@ -677,8 +677,24 @@ Toggles `is_active`.
 }
 ```
 
-### `PUT /api/v1/services/:id`
+Adding a number this tenant removed earlier brings that record back (same id) with the new settings: the base schema
+keeps `number` unique over all rows, removed ones included. Another tenant's removed number is still refused (409).
+
+### `PUT /api/v1/services/:id` (also `PATCH`)
+Partial update; fields left out keep their value (an empty label clears it). Used by the Numbers page (add / edit / switch on-off).
+- **Changing `type` clears the destination links the new type does not use** (`IVR` → `ivr_flow_id`, `ENS` →
+  `ens_configuration_id`, `ERS` / `REJOIN` / `OPEN_ACCESS` → `ers_configuration_id`), even when the body repeats them.
+  The deployment builds an IVR rule for any number that still has an `ivr_flow_id`, so a stale link would keep routing
+  calls to the old IVR. Without a type change, only links the body sets change.
+- **An explicit `null` unlinks** (before this change a `null` was ignored). The Service Registry form sends `null` for
+  the links its chosen type does not use.
+- The row is locked for the update (one transaction), so a concurrent change is not overwritten.
+- IVR / ENS / ERS / organization references must belong to **the number's own tenant** (403 otherwise). This also
+  applies to SUPER_ADMIN in All Tenants mode. `tenant_id` never changes.
+- 404 when the number does not exist or belongs to another tenant (tenant ADMIN).
+
 ### `DELETE /api/v1/services/:id`
+Soft delete (`deleted_at`); 204, or 404 when already removed or another tenant's.
 
 ---
 

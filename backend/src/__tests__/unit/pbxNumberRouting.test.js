@@ -185,6 +185,34 @@ describe('explainNumber — platform numbers', () => {
     expect(ta.verdict).toBe('shadowed');
     expect(JSON.stringify(ta)).not.toMatch(/shadow_1333|carrier1|unloop|“default”|“public”/);
     expect(text(ta)).toMatch(/Another rule on the phone system answers this number first/);
+    expect(notes(ta)).not.toMatch(/not deployed/);          // an ERS number: deploying an IVR would not help
+  });
+
+  it('IVR number added but not deployed, answered by another rule: says the deploy is the step left (lab catch-all case)', async () => {
+    const { inspection: full } = await inspect();
+    // The same server without the FS-ENRS rule for 1333 (number added, IVR not deployed yet)
+    const inspection = { ...full, contexts: full.contexts.map((c) => ({ ...c, entries: (c.entries || []).filter((e) => e.name !== 'enrs_ivr_1333') })) };
+    const registry = reg({ number: '1333' });
+    // deployed but still answered first by a server rule: the deploy would not help, so no deploy advice
+    expect(notes(explainNumber({ number: '1333', registry, inspection: full, platform: false }))).not.toMatch(/not deployed/);
+    const ta = explainNumber({ number: '1333', registry, inspection, platform: false });
+    expect(ta.verdict).toBe('shadowed');
+    expect(notes(ta)).toMatch(/The IVR for this number is not deployed yet: deploy it on the Deployment page/);
+    expect(notes(ta)).not.toMatch(/Ask your platform administrator to check the phone system/);
+    const sa = explainNumber({ number: '1333', registry, inspection, platform: true });
+    expect(notes(sa)).toMatch(/not deployed yet/);
+    // the server check was not complete: an existing rule may have been missed, so no "not deployed" claim
+    const partial = { ...inspection, incompleteReasons: [{ code: 'include_unreadable', detail: 'A file could not be read.' }] };
+    expect(notes(explainNumber({ number: '1333', registry, inspection: partial, platform: false }))).not.toMatch(/not deployed/);
+    // the IVR is gone: choose a new destination, not deploy
+    const gone = reg({ number: '1333', ivr_name: null });
+    expect(notes(explainNumber({ number: '1333', registry: gone, inspection, platform: false }))).not.toMatch(/not deployed/);
+    // switched off: says so (lab check), no deploy advice
+    const off = notes(explainNumber({ number: '1333', registry: reg({ number: '1333', is_active: false }), inspection, platform: false }));
+    expect(off).toMatch(/switched off on the platform; another rule on the phone system still answers it/);
+    expect(off).not.toMatch(/not deployed/);
+    // deployed (its own rule exists): no deploy advice
+    expect(notes(explainNumber({ number: '1222', registry: reg(), inspection, platform: false }))).not.toMatch(/not deployed/);
   });
 });
 
