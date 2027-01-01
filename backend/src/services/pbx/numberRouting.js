@@ -182,6 +182,18 @@ function destinationFails(e, number) {
   return false;
 }
 
+/**
+ * A rule that could not be evaluated but would take the call instead of the rule found after it: its number
+ * condition matches, it does not let the call continue, and it does something with the call. Example: the stock
+ * "enum" rule (condition ${module_exists(mod_enum)}) before "acknowledge_call" — on a server with mod_enum loaded
+ * the call goes to the ENUM lookup, not to the later rule.
+ */
+export function mayTakeCallFirst(e, number) {
+  if (String(e.continue) === 'true' || !(e.actions || []).some((a) => !isHarmlessApp(a))) return false;
+  const dest = (e.conditions || []).filter((c) => c.field === 'destination_number');
+  return dest.length > 0 && !destinationFails(e, number);
+}
+
 /** Why this entry cannot be evaluated statically (null = it can). */
 function unevaluable(e) {
   const conds = e.conditions || [];
@@ -320,8 +332,10 @@ export function describeActions(actions = []) {
         : user ? (/\$/.test(user[1]) ? 'rings the dialled phone' : `rings phone ${user[1]}`)
         : 'connects the call to another line';
     } else if (TRANSFER_APPS.has(app)) {
-      const dest = data.split(/\s+/).filter((x) => !x.startsWith('-'))[0];
-      t = dest && !/\$/.test(dest) ? `passes the call on to ${dest}` : 'passes the call on';
+      const parts = data.split(/\s+/).filter((x) => !x.startsWith('-'));
+      const dest = parts[0];
+      t = /^enum$/i.test(parts[1] || '') ? 'hands the call to an ENUM number lookup (the call ends if nothing is found)'
+        : dest && !/\$/.test(dest) ? `passes the call on to ${dest}` : 'passes the call on';
     } else if (app === 'conference') t = 'puts the caller into a conference room';
     else if (app === 'voicemail') t = 'sends the call to voicemail';
     else if (app === 'playback' || app === 'speak') t = 'plays a message';
@@ -446,6 +460,16 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   const t = route.terminal;
   const tCtx = platform && route.context ? ` in its call rules for ${quote(route.context)}` : '';
 
+  // A rule that could not be checked here and may take the call before the rule found below.
+  const first = (route.hops.at(-1)?.caveats || []).find((c) => mayTakeCallFirst(c, number)) || null;
+  if (first) {
+    determinate = false;
+    const does = describeActions(first.actions);
+    step(`${platform ? `The rule ${quote(first.name)}` : 'A rule on the phone system'} may take the call first, depending on ` +
+      `${platform ? 'a setting of the server or the call that cannot be checked here' : 'the server or the call'}` +
+      `${does.length ? `: it ${join(does)}` : ''}.${t ? ' Only when it does not apply:' : ''}`);
+  }
+
   if (!t) {
     if (registry) {
       verdict = registry.status === 'inactive' ? 'inactive' : 'not_routed';
@@ -567,6 +591,11 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     notices.push(platform
       ? `The check of the phone system was not complete: ${gaps.slice(0, 2).map((r) => r.detail).join(' ')}`
       : 'The check of the phone system was not complete, so the real path may differ.');
+  }
+
+  // "Handled on the server" stays true when the rule that may come first is a server rule too; anything else is hedged.
+  if (first && summary && (verdict !== 'server' || platformHandoff(first))) {
+    summary = `${summary.replace(/\.$/, '')}, unless a rule that cannot be checked here takes the call first.`;
   }
 
   return { number, found: Boolean(registry || t), determinate, verdict, summary, steps, notices };

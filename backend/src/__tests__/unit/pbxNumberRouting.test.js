@@ -418,3 +418,57 @@ describe('second review round: hand-off rules, execute_extension, tenant visibil
     expect(notes(r)).not.toMatch(/before the platform does/);
   });
 });
+
+// Lab check 2027-01-01: on Ubuntu-FS, 7665/7999 matched the stock "enum" rule (${module_exists(mod_enum)} true) and
+// were handed to the ENUM lookup (480), while Test a number said "acknowledge_call" answers. The unevaluable rule that
+// would take the call first must be said, and the headline hedged unless it is a server rule on a server verdict.
+describe('lab check: a rule that cannot be evaluated may take the call first', () => {
+  const ENUM = '<extension name="enum"><condition field="${module_exists(mod_enum)}" expression="true"/>' +
+    `<condition field="destination_number" expression="^(.*)$">${act('transfer', '$1 enum')}</condition></extension>`;
+  const ACK = ext('acknowledge_call', '^(.*)$', act('acknowledge_call', '') + act('playback', 'local_stream://moh'));
+  const GLOBAL = '<extension name="global" continue="true"><condition field="${default_password}" expression="^1234$" break="never">' +
+    `${act('log', 'CRIT change it')}</condition></extension>`;
+  const lab = (pre = '') => ({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + ivrEntry('1222', FLOW_1222) + pre + ENUM + ACK) });
+
+  it('unknown number: says the ENUM rule may take it first; "handled on the server" stays (both are server rules)', async () => {
+    const { inspection } = await inspect(lab());
+    const r = explainNumber({ number: '7999', registry: null, inspection, platform: true });
+    expect(r.verdict).toBe('server');
+    expect(r.determinate).toBe(false);
+    expect(text(r)).toMatch(/The rule “enum” may take the call first.*hands the call to an ENUM number lookup \(the call ends if nothing is found\)\. Only when it does not apply:/);
+    expect(text(r)).toMatch(/acknowledge_call/);
+    expect(r.summary).not.toMatch(/unless/);
+  });
+
+  it('tenant admin: own number before the ENUM rule is not hedged; server numbers stay hidden', async () => {
+    const { inspection } = await inspect(lab());
+    const r = explainNumber({ number: '1222', registry: reg(), inspection, platform: false });
+    expect(text(r)).not.toMatch(/may take the call first/);
+    const other = explainNumber({ number: '7999', registry: null, inspection, platform: false });
+    expect(other.verdict).toBe('not_found');
+  });
+
+  it('platform number whose own rule comes after the ENUM rule: hedged headline', async () => {
+    const { inspection } = await inspect({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + ENUM + ivrEntry('1222', FLOW_1222) + ACK) });
+    const r = explainNumber({ number: '1222', registry: reg(), inspection, platform: true });
+    expect(text(r)).toMatch(/The rule “enum” may take the call first/);
+    expect(r.summary).toMatch(/unless a rule that cannot be checked here takes the call first\.$/);
+    const t = explainNumber({ number: '1222', registry: reg(), inspection, platform: false });
+    expect(text(t)).toMatch(/A rule on the phone system may take the call first/);
+    expect(text(t)).not.toMatch(/“enum”/);
+  });
+
+  it('rules without a number condition, continuing rules and rules whose number does not match are not reported', async () => {
+    const OTHER = '<extension name="night"><condition field="${strftime(%H)}" expression="^2[0-3]$"/>' +
+      `<condition field="destination_number" expression="^8000$">${act('bridge', 'user/1000')}</condition></extension>`;
+    const { inspection } = await inspect({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + OTHER + ivrEntry('1222', FLOW_1222) + ACK) });
+    const r = explainNumber({ number: '1222', registry: reg(), inspection, platform: true });
+    expect(text(r)).not.toMatch(/may take the call first/);
+    expect(r.verdict).toBe('ok');
+  });
+
+  it('describes a transfer to the ENUM dialplan in words', () => {
+    expect(describeActions([{ application: 'transfer', data: '$1 enum' }])).toEqual(['hands the call to an ENUM number lookup (the call ends if nothing is found)']);
+    expect(describeActions([{ application: 'transfer', data: '1222 XML default' }])).toEqual(['passes the call on to 1222']);
+  });
+});
