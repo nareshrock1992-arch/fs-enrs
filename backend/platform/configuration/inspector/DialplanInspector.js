@@ -143,6 +143,22 @@ export function evaluateNumber(entries, number) {
   return { determinate: true, matches };
 }
 
+/**
+ * PBX REL-1: the parts of a parsed entry needed to evaluate a number (no parser ids). Anti-actions are kept: a failed
+ * condition that has them runs them, and the search stops there unless the entry continues.
+ */
+function routingView(ext) {
+  const conds = ext.conditions || [];
+  const act = (a) => ({ application: String(a.application ?? ''), data: a.data ?? '' });
+  return {
+    conditions: conds.map((c) => ({ field: c.field ?? null, expression: c.expression ?? null, break: c.break ?? null,
+      antiActions: (c.antiActions || []).length,
+      ...(Object.keys(c.attrs || {}).length ? { attrs: { ...c.attrs } } : {}) })),
+    actions: conds.flatMap((c) => (c.actions || []).map(act)),
+    antiActions: conds.flatMap((c) => (c.antiActions || []).map(act)),
+  };
+}
+
 export class DialplanInspector {
   #command;
   #readFile;
@@ -174,7 +190,13 @@ export class DialplanInspector {
     return assertReply(cmd, await this.#command(assertAllowedCommand(cmd)));
   }
 
-  async inspect() {
+  /**
+   * @param {object} [opts]
+   * @param {boolean} [opts.routing=false]  PBX REL-1: also return each entry's conditions (field, expression, break,
+   *        time attributes) and actions, so callers can evaluate where a number goes (evaluateNumber). Action data is
+   *        raw dialplan text: callers mask it (maskDeep) before it leaves the server.
+   */
+  async inspect({ routing = false } = {}) {
     const reasons = [];
     const add = (code, detail) => reasons.push({ code, detail });
 
@@ -188,7 +210,7 @@ export class DialplanInspector {
     const blocks = splitContexts(section);
     if (!section || blocks.length === 0) {
       if (!reasons.length) add('no_dialplan', 'FreeSWITCH returned no dialplan contexts (empty or unreadable response).');
-      return this.#result({ reasons, contexts: [], findings: [] });
+      return this.#result({ reasons, contexts: [], findings: [], routing });
     }
 
     // 2. Profiles: dialplan types and contexts
@@ -388,7 +410,7 @@ export class DialplanInspector {
         }
       }
     }
-    return this.#result({ reasons, contexts, findings });
+    return this.#result({ reasons, contexts, findings, routing });
   }
 
   async #checkScript(ctx, e, s, add) {
@@ -467,7 +489,7 @@ export class DialplanInspector {
     if (apps.length) e.scriptFindings.push({ severity: ctx.reachable ? 'unsafe-script' : 'unreachable', script: `IVR menus (ivr.conf)`, applications: apps });
   }
 
-  #result({ reasons, contexts, findings }) {
+  #result({ reasons, contexts, findings, routing = false }) {
     const entries = contexts.flatMap((c) => c.entries);
     const byOwner = {};
     for (const e of entries) byOwner[e.owner] = (byOwner[e.owner] || 0) + 1;
@@ -487,7 +509,8 @@ export class DialplanInspector {
       findings,
       contexts: contexts.map((c) => ({
         name: c.name, reachable: c.reachable, referencedBy: c.referencedBy,
-        entries: c.entries.map(({ _raw, transfers, scriptFindings, routeFindings, hiddenFindings, rawUnsafe, ...rest }) => rest),
+        entries: c.entries.map(({ _raw, transfers, scriptFindings, routeFindings, hiddenFindings, rawUnsafe, ...rest }) => (
+          routing ? { ...rest, continue: _raw.continue ?? null, ...routingView(_raw) } : rest)),
       })),
     };
   }

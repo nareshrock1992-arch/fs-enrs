@@ -19,7 +19,7 @@ import { ProviderRegistry }     from '../../../platform/configuration/ProviderRe
 import { ConfigurationManager } from '../../../platform/configuration/ConfigurationManager.js';
 import { registerAll }          from '../../../platform/configuration/providers/index.js';
 import { PlatformHealthChecker } from '../../../platform/health/PlatformHealthChecker.js';
-import { DialplanInspector }    from '../../../platform/configuration/inspector/DialplanInspector.js';
+import { createLiveInspector, isLocalHost, loadGeneratedNames } from '../../../platform/configuration/inspector/liveInspector.js';
 import { classifyFile, OWNER }  from '../../../platform/configuration/ownership/ownership.js';
 import { maskDeep }             from '../../../platform/configuration/secrets/secretFields.js';
 import { loadTenantGatewayNames, hasGatewayMarker } from '../../../platform/configuration/secrets/tenantGatewayNames.js';
@@ -122,36 +122,14 @@ router.get('/summary', ...auth, asyncHandler(async (req, res) => {
 // complete. Sends only allow-listed read commands to FreeSWITCH; never writes. Platform administrators only.
 // MUST be registered before router.param('providerId').
 router.get('/dialplan/inspection', ...auth, asyncHandler(async (req, res) => {
-  const [eslMod, pathMod] = await Promise.all([
-    import('../../services/eslService.js'),
-    import('../../services/freeSwitchPathService.js'),
-  ]);
-  const inspector = new DialplanInspector({
-    command: (cmd) => eslMod.eslCommand(cmd, 20_000),
-    readFile: (p) => readFile(p, 'utf8'),
-    scriptDir: pathMod.fsPathService.getScriptDir(),
-    loadGeneratedNames,
-    // A script missing here proves nothing when FreeSWITCH runs on another host (checkpoint I1).
-    scriptsLocal: isLocalHost(config.esl.host),
-  });
+  const inspector = await createLiveInspector();
   res.set('Cache-Control', 'no-store');
   // D4: application data (dial strings) can carry {sip_auth_password=…}: masked like every Config Center output.
   res.json(maskDeep(await inspector.inspect(), null));
 }));
 
-/** True when the ESL host is this machine (loopback address). */
-export function isLocalHost(host) {
-  return /^(localhost|127\.\d+\.\d+\.\d+|::1|\[::1\])$/i.test(String(host ?? '').trim());
-}
-
-/** Names of the dialplan entries FS-ENRS really generated (enrs_ivr_<bound number>). */
-export async function loadGeneratedNames(q = query) {
-  const { rows } = await q(
-    `SELECT number FROM emergency_numbers
-      WHERE deleted_at IS NULL AND is_active = true AND ivr_flow_id IS NOT NULL`
-  );
-  return new Set(rows.map((r) => `enrs_ivr_${r.number}`));
-}
+// The inspector wiring lives in platform/configuration/inspector/liveInspector.js (shared with PBX Numbers).
+export { isLocalHost, loadGeneratedNames };
 
 // ── Provider-specific routes ──────────────────────────────────────────────────
 

@@ -241,6 +241,12 @@ export const api = {
     endUserSessions: (id)  => request('POST', `/security/users/${encodeURIComponent(id)}/end-sessions`),
   },
 
+  // PBX REL-1 — Telephony & routing → Numbers (read-only; SUPER_ADMIN, ADMIN). tenant_id is added by request().
+  pbx: {
+    numbers: ()       => request('GET',  '/pbx/numbers'),
+    explain: (number) => request('POST', '/pbx/numbers/explain', { number }),
+  },
+
   // Dashboard
   dashMetrics: () => request('GET', '/dashboard/metrics'),
   dashActive:  () => request('GET', '/dashboard/active'),
