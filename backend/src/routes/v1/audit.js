@@ -57,7 +57,7 @@ export function tenantSafeDetails(value) {
   return value;
 }
 
-// GET /api/v1/audit?from=&to=&action=&entity_type=&user_id=&audit_tenant_id=&page=&limit=
+// GET /api/v1/audit?from=&to=&action=&entity_type=&entity_id=&user_id=&audit_tenant_id=&page=&limit=
 router.get('/', asyncHandler(async (req, res) => {
   const { from, to, page, limit, offset } = parseReportQuery(req.query);
   const platform = req.user.role === 'SUPER_ADMIN';
@@ -66,7 +66,7 @@ router.get('/', asyncHandler(async (req, res) => {
   if (!platform && !ownTenant) return res.status(403).json({ error: 'Forbidden' });
   const filterTenant = platform ? positiveInt(req.query.audit_tenant_id, 'audit_tenant_id') : null;
   const params = [from, to, token(req.query.action, 'action'), token(req.query.entity_type, 'entity_type'),
-    positiveInt(req.query.user_id, 'user_id'), filterTenant, ownTenant];
+    positiveInt(req.query.user_id, 'user_id'), filterTenant, ownTenant, token(req.query.entity_id, 'entity_id')];
   // $6: Super Admin filter (the column, or details.tenant_id for records written before 057).
   // $7: tenant admin scope (the column only).
   const where = `($1::date IS NULL OR a.created_at >= $1::date)
@@ -75,7 +75,8 @@ router.get('/', asyncHandler(async (req, res) => {
        AND ($4::text IS NULL OR a.entity_type = $4)
        AND ($5::int  IS NULL OR (a.user_id = $5 AND ($7::int IS NULL OR $5 IN (SELECT id FROM users WHERE tenant_id = $7))))
        AND ($6::int  IS NULL OR a.tenant_id = $6 OR (a.tenant_id IS NULL AND a.details->>'tenant_id' = $6::text))
-       AND ($7::int  IS NULL OR a.tenant_id = $7)`;
+       AND ($7::int  IS NULL OR a.tenant_id = $7)
+       AND ($8::text IS NULL OR a.entity_id = $8)`;
   const { rows: [count] } = await query(`SELECT COUNT(*)::INT AS total FROM audit_logs a WHERE ${where}`, params);
   // A tenant admin sees the e-mail of users of their own tenant; anyone else is "Platform administrator".
   const { rows } = await query(
@@ -85,7 +86,7 @@ router.get('/', asyncHandler(async (req, res) => {
        FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
       WHERE ${where}
       ORDER BY a.created_at DESC, a.id DESC
-      LIMIT $8 OFFSET $9`,
+      LIMIT $9 OFFSET $10`,
     [...params, limit, offset]
   );
   const scope = 'WHERE ($1::int IS NULL OR tenant_id = $1)';

@@ -8,6 +8,7 @@
  */
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
+import { writeAudit } from '../services/fsServerService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 
@@ -136,6 +137,37 @@ async function assertConfigOwnership(table, id, tenantId, label, q = query) {
 
 // ── Create service (emergency number) ────────────────────────────────────────
 
+// ── Number history (audit) ────────────────────────────────────────────────────
+// Every add / change / switch / remove / revive of a number writes one audit_logs row in the same transaction, with the
+// number's tenant, so each tenant admin sees only their own history on the Audit page and in the Numbers panel.
+const TRACKED = ['number', 'type', 'description', 'service_name', 'is_active', 'organization_id',
+  'ivr_flow_id', 'ens_configuration_id', 'ers_configuration_id'];
+const LINK_TABLES = { ivr_flow_id: 'ivr_flows', ens_configuration_id: 'ens_configurations', ers_configuration_id: 'ers_configurations' };
+
+const same = (a, b) => (a == null ? null : String(a)) === (b == null ? null : String(b));
+const settingsOf = (row) => Object.fromEntries(TRACKED.map((k) => [k, row?.[k] ?? null]));
+
+/** Fields that differ, as { field: [old, new] }; destination links carry their names so the history reads well. */
+async function changesOf(tq, before, after) {
+  const out = {};
+  for (const k of TRACKED) {
+    if (same(before?.[k], after?.[k])) continue;
+    out[k] = [before?.[k] ?? null, after?.[k] ?? null];
+  }
+  for (const k of Object.keys(LINK_TABLES)) {
+    if (!out[k]) continue;
+    out[k] = await Promise.all(out[k].map(async (id) => {
+      if (id == null) return null;
+      const { rows: [r] } = await tq(`SELECT name FROM ${LINK_TABLES[k]} WHERE id = $1`, [id]);
+      return { id: String(id), name: r?.name ?? null };
+    }));
+  }
+  return out;
+}
+
+const auditNumber = (tq, req, action, row, details = {}) =>
+  writeAudit(tq, req.user?.id, action, 'emergency_number', row.id, { number: row.number, ...details }, row.tenant_id);
+
 export const createService = asyncHandler(async (req, res) => {
   const d = ServiceSchema.parse(req.body);
 
@@ -185,29 +217,41 @@ export const createService = asyncHandler(async (req, res) => {
   ];
   // The base schema keeps number UNIQUE over all rows, removed ones included. A number this tenant removed earlier is
   // brought back with the new settings (same id), so Remove then Add works. Another tenant's removed number stays a 409.
-  const { rows: [revived] } = await query(
-    `UPDATE emergency_numbers SET
-       type = $2, organization_id = $3, ens_configuration_id = $5, ers_configuration_id = $6, ivr_flow_id = $7,
-       service_name = $8, description = $9, icon = $10, color = $11, sort_order = $12, is_active = $13,
-       deleted_at = NULL, updated_at = now()
-     WHERE id = (SELECT id FROM emergency_numbers WHERE number = $1 AND tenant_id = $4 AND deleted_at IS NOT NULL
-                 ORDER BY deleted_at DESC LIMIT 1)
-       AND deleted_at IS NOT NULL            -- two adds at once: the second falls through to INSERT and gets 409
-       AND NOT EXISTS (SELECT 1 FROM emergency_numbers WHERE number = $1 AND type = $2 AND deleted_at IS NULL)
-     RETURNING *`,
-    values
-  );
-  if (revived) return res.status(201).json(revived);
-
-  const { rows: [row] } = await query(
-    `INSERT INTO emergency_numbers (
-       number, type, organization_id, tenant_id,
-       ens_configuration_id, ers_configuration_id, ivr_flow_id,
-       service_name, description, icon, color, sort_order, is_active
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-     RETURNING *`,
-    values
-  );
+  // The change and its history entry are one transaction; the revived record's previous settings go into the history.
+  const row = await withTransaction(async (tq) => {
+    const { rows: [old] } = await tq(
+      `SELECT * FROM emergency_numbers WHERE number = $1 AND tenant_id = $2 AND deleted_at IS NOT NULL
+        ORDER BY deleted_at DESC LIMIT 1 FOR UPDATE`, [d.number, tenantId]);
+    if (old) {
+      const { rows: [revived] } = await tq(
+        `UPDATE emergency_numbers SET
+           type = $2, organization_id = $3, ens_configuration_id = $5, ers_configuration_id = $6, ivr_flow_id = $7,
+           service_name = $8, description = $9, icon = $10, color = $11, sort_order = $12, is_active = $13,
+           deleted_at = NULL, updated_at = now()
+         WHERE id = $14 AND tenant_id = $4
+           AND deleted_at IS NOT NULL            -- two adds at once: the second falls through to INSERT and gets 409
+           AND NOT EXISTS (SELECT 1 FROM emergency_numbers WHERE number = $1 AND type = $2 AND deleted_at IS NULL)
+         RETURNING *`,
+        [...values, old.id]
+      );
+      if (revived) {
+        await auditNumber(tq, req, 'number.revived', revived,
+          { previous: settingsOf(old), changes: await changesOf(tq, old, revived) });
+        return revived;
+      }
+    }
+    const { rows: [added] } = await tq(
+      `INSERT INTO emergency_numbers (
+         number, type, organization_id, tenant_id,
+         ens_configuration_id, ers_configuration_id, ivr_flow_id,
+         service_name, description, icon, color, sort_order, is_active
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       RETURNING *`,
+      values
+    );
+    await auditNumber(tq, req, 'number.added', added, { changes: await changesOf(tq, null, added) });
+    return added;
+  });
   res.status(201).json(row);
 });
 
@@ -281,6 +325,14 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
         d.service_name, d.description !== undefined ? d.description : current.description, d.icon, d.color, d.sort_order, d.is_active,
       ]
     );
+    // History: nothing changed → no entry; only the on/off switch → switched_on / switched_off; anything else → changed.
+    const changes = await changesOf(tq, current, row);
+    const keys = Object.keys(changes);
+    if (keys.length === 1 && keys[0] === 'is_active') {
+      await auditNumber(tq, req, row.is_active ? 'number.switched_on' : 'number.switched_off', row);
+    } else if (keys.length) {
+      await auditNumber(tq, req, 'number.changed', row, { changes });
+    }
     return { status: 200, body: row };
   });
   res.status(out.status).json(out.body);
@@ -290,13 +342,18 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
 
 export const deleteService = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
-  const { rowCount } = await query(
-    `UPDATE emergency_numbers SET deleted_at = now(), updated_at = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($2::int IS NULL OR tenant_id = $2)`,
-    [req.params.id, tenantId]
-  );
-  if (!rowCount) return res.status(404).json({ error: 'Service not found' });
+  const removed = await withTransaction(async (tq) => {
+    const { rows: [row] } = await tq(
+      `UPDATE emergency_numbers SET deleted_at = now(), updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL
+         AND ($2::int IS NULL OR tenant_id = $2)
+       RETURNING *`,
+      [req.params.id, tenantId]
+    );
+    if (row) await auditNumber(tq, req, 'number.removed', row, { previous: settingsOf(row) });
+    return row;
+  });
+  if (!removed) return res.status(404).json({ error: 'Service not found' });
   res.status(204).end();
 });
 
