@@ -546,7 +546,8 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     verdict = 'shadowed';
     step('Another rule on the phone system answers this number first.');
     summary = `Calls to ${number}${fromPhones} do not reach ${destinationWords(dest)}.`;
-    notices.push(notDeployed ? DEPLOY_NOTE : 'Ask your platform administrator to check the phone system for this number.');
+    if (registry?.status === 'inactive') notices.push('This number is switched off on the platform; another rule on the phone system still answers it.');
+    else notices.push(notDeployed ? DEPLOY_NOTE : 'Ask your platform administrator to check the phone system for this number.');
   } else {
     const who = OWNER_WORDS[t.owner] || OWNER_WORDS[OWNER.CUSTOMER];
     step(`FreeSWITCH finds the rule ${quote(t.name)}${tCtx}. It was set up by ${who}, not by the platform, and is read-only here.`);

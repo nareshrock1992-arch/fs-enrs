@@ -201,8 +201,10 @@ describe('explainNumber — platform numbers', () => {
     expect(notes(ta)).not.toMatch(/Ask your platform administrator to check the phone system/);
     const sa = explainNumber({ number: '1333', registry, inspection, platform: true });
     expect(notes(sa)).toMatch(/not deployed yet/);
-    // switched off: no deploy advice
-    expect(notes(explainNumber({ number: '1333', registry: reg({ number: '1333', is_active: false }), inspection, platform: false }))).not.toMatch(/not deployed/);
+    // switched off: says so (lab check), no deploy advice
+    const off = notes(explainNumber({ number: '1333', registry: reg({ number: '1333', is_active: false }), inspection, platform: false }));
+    expect(off).toMatch(/switched off on the platform; another rule on the phone system still answers it/);
+    expect(off).not.toMatch(/not deployed/);
     // deployed (its own rule exists): no deploy advice
     expect(notes(explainNumber({ number: '1222', registry: reg(), inspection, platform: false }))).not.toMatch(/not deployed/);
   });
