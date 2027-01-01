@@ -147,6 +147,10 @@ fs_cli -x "console loglevel debug"
 tail -f /path/to/fs-enrs/backend/backend.log
 ```
 
+> **Test systems only.** At DEBUG (and INFO) FreeSWITCH writes every key pressed, including ENS PINs, to its log.
+> Use test PINs only, and set production back to NOTICE: `fs_cli -x "fsctl loglevel notice"` (always give the level —
+> `fsctl loglevel` alone switches logging off). See `docs/freeswitch/switch.conf.xml`.
+
 If the call doesn't route as expected even after a green deploy banner,
 the extension loaded but something else in the flow (ERS/ENS config,
 audio file, Lua executor path) is the next thing to check — the dialplan
