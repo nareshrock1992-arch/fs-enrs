@@ -35,7 +35,12 @@ describe('form model', () => {
     // editing the label of an existing number: no type in the body, so its type never changes by accident
     const edit = { ...M.initialForm(IVR_ITEM), label: 'New label' };
     expect(M.payloadOf(edit)).toEqual({ number: '1222', ivr_flow_id: 10, description: 'New label', is_active: true });
-    expect(M.payloadOf({ ...edit, kind: 'ENS', destinationId: '5' })).toMatchObject({ type: 'ENS', ens_configuration_id: 5 });
+    expect(M.payloadOf({ ...edit, kind: 'ENS', destinationId: '5' }))
+      .toEqual({ number: '1222', type: 'ENS', ens_configuration_id: 5, ivr_flow_id: null, ers_configuration_id: null, description: 'New label', is_active: true });
+    // QA: an ERS number answered by an IVR shows as IVR; moving it to its stored type ERS must still drop the IVR link
+    expect(M.payloadOf({ ...edit, kind: 'ERS', destinationId: '3' })).toMatchObject({ type: 'ERS', ers_configuration_id: 3, ivr_flow_id: null, ens_configuration_id: null });
+    // a new number sends no empty links
+    expect(M.payloadOf({ ...M.initialForm(), number: '9', destinationId: '1' })).not.toHaveProperty('ens_configuration_id');
   });
 
   it('destination options follow the kind, sorted by name', () => {
@@ -49,7 +54,9 @@ describe('form model', () => {
   it('who may change numbers', () => {
     expect(M.editState({ role: 'ADMIN', tenantSelected: true })).toEqual({ can: true, why: null });
     expect(M.editState({ role: 'SUPERVISOR', tenantSelected: true }).can).toBe(false);
-    expect(M.editState({ role: 'SUPER_ADMIN', tenantSelected: false })).toEqual({ can: false, why: 'Choose a tenant at the top of the page first.' });
+    expect(M.editState({ role: 'SUPER_ADMIN', tenantSelected: false })).toEqual({ can: false, why: 'To add a number, choose a tenant at the top of the page.' });
+    // GOVERNANCE: Super Admin edits any tenant's number in All Tenants mode; only adding needs a tenant
+    expect(M.editState({ role: 'SUPER_ADMIN', tenantSelected: false }, IVR_ITEM)).toEqual({ can: true, why: null });
     expect(M.editState({ role: 'SUPER_ADMIN', tenantSelected: true }, { managedBy: 'server' }))
       .toEqual({ can: false, why: 'Set up directly on the server: change it there.' });
   });
@@ -58,6 +65,21 @@ describe('form model', () => {
     expect(M.saveErrorText({ status: 409, message: 'duplicate key value violates unique constraint "x"' })).toBe('This number is already in use.');
     expect(M.saveErrorText({ status: 403 })).toMatch(/another tenant/);
     expect(M.saveErrorText({ status: 500, message: 'relation "emergency_numbers" does not exist' })).toBe('The number could not be saved. Please try again.');
+  });
+});
+
+describe('which record the actions change', () => {
+  const items = [
+    { id: 1, number: '1222', managedBy: 'platform' }, { id: 2, number: '1222', managedBy: 'platform' },
+    { id: 3, number: '3000', managedBy: 'platform' }, { id: null, number: '9999', managedBy: 'server' },
+  ];
+  it('the tested number, not the one the panel was opened for; the clicked row wins among same-number records', () => {
+    expect(M.recordFor(items, '3000', 1)).toMatchObject({ id: 3 });      // opened on 1222, then tested 3000
+    expect(M.recordFor(items, '1222', 2)).toMatchObject({ id: 2 });
+    expect(M.recordFor(items, '1222', null)).toBeNull();                // ambiguous: no actions rather than the wrong one
+    expect(M.recordFor(items, '9999', null)).toBeNull();                // server number: read-only
+    expect(M.recordFor(items, null, 1)).toBeNull();
+    expect(M.recordFor(items, '4444', null)).toBeNull();
   });
 });
 

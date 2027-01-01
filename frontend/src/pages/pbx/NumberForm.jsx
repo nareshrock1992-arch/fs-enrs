@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client.js';
+import { useAuthStore } from '../../store/authStore.js';
 import Drawer from '../../components/ui/Drawer.jsx';
 import {
   DESTINATION_KINDS, kindOf, initialForm, formError, payloadOf, destinationOptions, saveErrorText,
@@ -13,6 +14,7 @@ export default function NumberForm({ open, item = null, onClose, onSaved }) {
   const [error, setError] = useState(null);
   const [busy, setBusy]   = useState(false);
   const firstRef = useRef(null);
+  const activeTenantId = useAuthStore((s) => s.activeTenantId);
 
   useEffect(() => {
     if (!open) return;
@@ -21,12 +23,15 @@ export default function NumberForm({ open, item = null, onClose, onSaved }) {
     setBusy(false);
     setLists(null);
     let live = true;
-    Promise.all([api.ivr.list({ limit: 1000 }), api.ens.list({ limit: 1000 }), api.ers.list({ limit: 1000 })])
+    // Super Admin in All Tenants mode editing a number: the destinations of THAT number's tenant (with a tenant chosen,
+    // the API client adds it itself).
+    const q = !activeTenantId && item?.tenant?.id ? { limit: 1000, tenant_id: item.tenant.id } : { limit: 1000 };
+    Promise.all([api.ivr.list(q), api.ens.list(q), api.ers.list(q)])
       .then(([ivr, ens, ers]) => { if (live) setLists({ ivr: ivr?.flows || [], ens: ens?.configurations || [], ers: ers?.configurations || [] }); })
       .catch(() => { if (live) setLists({ ivr: [], ens: [], ers: [], failed: true }); });
     setTimeout(() => firstRef.current?.focus(), 0);
     return () => { live = false; };
-  }, [open, item]);
+  }, [open, item, activeTenantId]);
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v, ...(k === 'kind' ? { destinationId: '' } : {}) }));
   const options = destinationOptions(form.kind, lists);
@@ -77,7 +82,7 @@ export default function NumberForm({ open, item = null, onClose, onSaved }) {
           </select>
           <select aria-label={kind.label} className="input" value={form.destinationId} disabled={!lists}
                   onChange={(e) => set('destinationId', e.target.value)}>
-            <option value="">{!lists ? 'Loading…' : options.length ? `Choose the ${kind.label}` : `No ${kind.label} set up yet`}</option>
+            <option value="">{!lists ? 'Loading…' : lists.failed ? 'Could not be loaded' : options.length ? `Choose the ${kind.label}` : `No ${kind.label} set up yet`}</option>
             {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
           {lists?.failed && <p className="text-xs text-danger">The list could not be loaded. Close and try again.</p>}

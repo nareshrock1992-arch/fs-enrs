@@ -45,9 +45,15 @@ export function formError(f) {
 export function payloadOf(f) {
   const k = kindOf(f.kind);
   const typeChanged = !f.initialKind || f.kind !== f.initialKind;
+  // Changing "Calls go to" on an existing number: the other links are sent empty. The shown kind is not always the
+  // stored type (an ERS number answered by an IVR shows as IVR), so the server cannot rely on a type change alone.
+  const cleared = typeChanged && f.initialKind
+    ? Object.fromEntries([...new Set(DESTINATION_KINDS.map((x) => x.link))].filter((l) => l !== k.link).map((l) => [l, null]))
+    : {};
   return {
     number: String(f.number).trim(),
     ...(typeChanged ? { type: k.value } : {}),
+    ...cleared,
     [k.link]: Number(f.destinationId),
     description: String(f.label || '').trim() || null,
     is_active: Boolean(f.active),
@@ -61,12 +67,26 @@ export function destinationOptions(kind, lists) {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-/** Who may change numbers on this page, and why not. Numbers found only on the server are read-only. */
+/**
+ * Who may change numbers on this page, and why not. Numbers found only on the server are read-only. Super Admin edits
+ * any tenant's number in All Tenants mode (GOVERNANCE: full access); only ADDING needs a chosen tenant (the new number
+ * must belong to one).
+ */
 export function editState({ role, tenantSelected }, item = null) {
   if (!['ADMIN', 'SUPER_ADMIN'].includes(role)) return { can: false, why: 'Only administrators can change numbers.' };
   if (item && item.managedBy === 'server') return { can: false, why: 'Set up directly on the server: change it there.' };
-  if (role === 'SUPER_ADMIN' && !tenantSelected) return { can: false, why: 'Choose a tenant at the top of the page first.' };
+  if (!item && role === 'SUPER_ADMIN' && !tenantSelected) return { can: false, why: 'To add a number, choose a tenant at the top of the page.' };
   return { can: true, why: null };
+}
+
+/**
+ * The platform record behind the number just tested: the row the admin clicked when it is that number, otherwise the
+ * only platform record with that number. Ambiguous or unknown → null (no actions, never the wrong record).
+ */
+export function recordFor(items, tested, focusId = null) {
+  if (!tested) return null;
+  const same = (items || []).filter((i) => i.managedBy === 'platform' && i.id != null && i.number === tested);
+  return same.find((i) => i.id === focusId) || (same.length === 1 ? same[0] : null);
 }
 
 /** Save errors in the admin's words (never the raw server message for unexpected errors). */

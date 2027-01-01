@@ -7,7 +7,7 @@
  * internal Lua lookup endpoint.
  */
 import { z } from 'zod';
-import { query } from '../db/pool.js';
+import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 
@@ -206,70 +206,67 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
   const d = ServicePatchSchema.parse(req.body);
   const tenantId = effectiveTenantId(req);
 
-  const { rows: [current] } = await query(
-    `SELECT * FROM emergency_numbers WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2)`,
-    [req.params.id, tenantId]
-  );
-  if (!current) return res.status(404).json({ error: 'Service not found' });
-  // tenant_id on the record is immutable after creation. References are checked against the NUMBER's tenant, so a
-  // SUPER_ADMIN in All Tenants mode cannot link tenant A's number to tenant B's configuration either.
-  const owner = current.tenant_id ?? tenantId;
-
-  if (d.organization_id != null) {
-    const { rows: [org] } = await query(
-      `SELECT tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL`,
-      [d.organization_id]
+  // One transaction with the row locked: the links are computed from the current row and written whole, so a
+  // concurrent change must not be overwritten with stale values.
+  const out = await withTransaction(async (tq) => {
+    const { rows: [current] } = await tq(
+      `SELECT * FROM emergency_numbers WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2) FOR UPDATE`,
+      [req.params.id, tenantId]
     );
-    if (!org) return res.status(404).json({ error: 'Organization not found' });
-    if (owner !== null && org.tenant_id !== owner) {
-      return res.status(403).json({ error: 'Organization does not belong to the authorized tenant' });
+    if (!current) return { status: 404, body: { error: 'Service not found' } };
+    // tenant_id on the record is immutable after creation. References are checked against the NUMBER's tenant, so a
+    // SUPER_ADMIN in All Tenants mode cannot link tenant A's number to tenant B's configuration either.
+    const owner = current.tenant_id ?? tenantId;
+
+    if (d.organization_id != null) {
+      const { rows: [org] } = await tq(`SELECT tenant_id FROM organizations WHERE id = $1 AND deleted_at IS NULL`, [d.organization_id]);
+      if (!org) return { status: 404, body: { error: 'Organization not found' } };
+      if (owner !== null && org.tenant_id !== owner) return { status: 403, body: { error: 'Organization does not belong to the authorized tenant' } };
     }
-  }
-  for (const [field, table, label] of [['ens_configuration_id', 'ens_configurations', 'ENS configuration'],
-    ['ers_configuration_id', 'ers_configurations', 'ERS configuration'], ['ivr_flow_id', 'ivr_flows', 'IVR flow']]) {
-    if (d[field] == null) continue;
-    const r = await assertConfigOwnership(table, d[field], owner, label);
-    if (r.notFound)  return res.status(404).json({ error: `${label} not found` });
-    if (r.forbidden) return res.status(403).json({ error: `${label} does not belong to the authorized tenant` });
-  }
+    for (const [field, table, label] of [['ens_configuration_id', 'ens_configurations', 'ENS configuration'],
+      ['ers_configuration_id', 'ers_configurations', 'ERS configuration'], ['ivr_flow_id', 'ivr_flows', 'IVR flow']]) {
+      if (d[field] == null) continue;
+      const r = await assertConfigOwnership(table, d[field], owner, label);
+      if (r.notFound)  return { status: 404, body: { error: `${label} not found` } };
+      if (r.forbidden) return { status: 403, body: { error: `${label} does not belong to the authorized tenant` } };
+    }
 
-  // Destination links: given values win. When the type really changes, the links the new type does not use are
-  // cleared even if the body repeats them (the Service Registry form sends hidden old values back). Without a type
-  // change nothing is cleared: existing numbers of type ERS routed through an IVR keep both links.
-  const type = d.type ?? current.type;
-  const links = Object.fromEntries(LINKS.map((k) => [k, d[k] !== undefined ? d[k] : current[k]]));
-  if (d.type && d.type !== current.type) {
-    for (const k of LINKS) if (k !== LINK_OF_TYPE[type]) links[k] = null;
-  }
+    // Destination links: a value in the body wins (an explicit null unlinks). When the type really changes, the links
+    // the new type does not use are cleared even if the body repeats them (the Service Registry form sends hidden old
+    // values back). Without a type change nothing else is cleared: ERS numbers answered by an IVR keep both links.
+    const type = d.type ?? current.type;
+    const links = Object.fromEntries(LINKS.map((k) => [k, d[k] !== undefined ? d[k] : current[k]]));
+    if (d.type && d.type !== current.type) {
+      for (const k of LINKS) if (k !== LINK_OF_TYPE[type]) links[k] = null;
+    }
 
-  const { rows: [row] } = await query(
-    `UPDATE emergency_numbers SET
-       number                = COALESCE($2,  number),
-       type                  = COALESCE($3,  type),
-       organization_id       = COALESCE($4,  organization_id),
-       ens_configuration_id  = $5,
-       ers_configuration_id  = $6,
-       ivr_flow_id           = $7,
-       service_name          = COALESCE($8,  service_name),
-       description           = COALESCE($9,  description),
-       icon                  = COALESCE($10, icon),
-       color                 = COALESCE($11, color),
-       sort_order            = COALESCE($12, sort_order),
-       is_active             = COALESCE($13, is_active),
-       updated_at            = now()
-     WHERE id = $1 AND deleted_at IS NULL
-       AND ($14::int IS NULL OR tenant_id = $14)
-     RETURNING *`,
-    [
-      req.params.id,
-      d.number, d.type, d.organization_id,
-      links.ens_configuration_id, links.ers_configuration_id, links.ivr_flow_id,
-      d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
-      tenantId,
-    ]
-  );
-  if (!row) return res.status(404).json({ error: 'Service not found' });
-  res.json(row);
+    const { rows: [row] } = await tq(
+      `UPDATE emergency_numbers SET
+         number                = COALESCE($2,  number),
+         type                  = COALESCE($3,  type),
+         organization_id       = COALESCE($4,  organization_id),
+         ens_configuration_id  = $5,
+         ers_configuration_id  = $6,
+         ivr_flow_id           = $7,
+         service_name          = COALESCE($8,  service_name),
+         description           = COALESCE($9,  description),
+         icon                  = COALESCE($10, icon),
+         color                 = COALESCE($11, color),
+         sort_order            = COALESCE($12, sort_order),
+         is_active             = COALESCE($13, is_active),
+         updated_at            = now()
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING *`,
+      [
+        req.params.id,
+        d.number, d.type, d.organization_id,
+        links.ens_configuration_id, links.ers_configuration_id, links.ivr_flow_id,
+        d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
+      ]
+    );
+    return { status: 200, body: row };
+  });
+  res.status(out.status).json(out.body);
 });
 
 // ── Delete service ────────────────────────────────────────────────────────────

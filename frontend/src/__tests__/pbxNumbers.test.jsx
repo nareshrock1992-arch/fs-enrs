@@ -50,13 +50,14 @@ describe('who sees Telephony & routing → Numbers', () => {
     expect(html).toContain('Test a number');
     expect(html).toContain('Loading…');
     expect(html).toMatch(/<button[^>]*type="button"[^>]*>(?:(?!<\/button>).)*Add number/);
-    expect(html).not.toMatch(/disabled=""[^>]*title="Choose a tenant/);
+    expect(html).not.toMatch(/choose a tenant/);
   });
   it('Super Admin in All Tenants mode: Add number is disabled and says to choose a tenant', () => {
     state.user = { id: 1, role: 'SUPER_ADMIN' };
     state.activeTenantId = null;
     const html = renderToStaticMarkup(<Numbers />);
-    expect(html).toMatch(/disabled=""[^>]*title="Choose a tenant at the top of the page first\."/);
+    expect(html).toMatch(/disabled=""[^>]*title="To add a number, choose a tenant at the top of the page\."/);
+    expect(html).toMatch(/<p[^>]*>To add a number, choose a tenant at the top of the page\.<\/p>/);   // visible, not only a tooltip
     state.user = { id: 1, role: 'ADMIN' };
   });
 });
@@ -105,7 +106,7 @@ describe('page states', () => {
     expect(html).not.toContain('No numbers are set up yet');
   });
   it('empty: a short sentence that says where numbers are added', () => {
-    expect(body({ items: [] })).toContain('No numbers are set up yet. Numbers are added in the Service Registry.');
+    expect(body({ items: [] })).toContain('No numbers are set up yet. Use Add number to add one.');
   });
   it('no match', () => {
     expect(body({ search: 'zzz-nothing' })).toContain('No numbers match this search.');

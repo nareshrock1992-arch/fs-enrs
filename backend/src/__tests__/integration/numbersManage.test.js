@@ -132,6 +132,19 @@ describe('edit: destination change', () => {
     await query(`UPDATE emergency_numbers SET type = 'IVR', ers_configuration_id = NULL WHERE id = $1`, [idA1]);
   });
 
+  it('QA: an ERS number answered by an IVR, moved to ERS (same stored type): explicit empty links clear the IVR', async () => {
+    await query(`UPDATE emergency_numbers SET type = 'ERS', ers_configuration_id = $2 WHERE id = $1`, [idA1, ersA]);
+    const res = await api('admin-a', 'put', `/${idA1}`, { type: 'ERS', ers_configuration_id: ersA, ivr_flow_id: null, ens_configuration_id: null });
+    expect(num(res.body)).toMatchObject({ type: 'ERS', ers_configuration_id: ersA, ivr_flow_id: null });
+    await query(`UPDATE emergency_numbers SET type = 'IVR', ivr_flow_id = $2, ers_configuration_id = NULL WHERE id = $1`, [idA1, flowA]);
+  });
+
+  it('a duplicate number on edit is refused (409) and the row is unchanged', async () => {
+    const res = await api('admin-a', 'put', `/${idA2}`, { number: N.a1, type: 'IVR', ivr_flow_id: flowA });
+    expect(res.status).toBe(409);
+    expect((await rowOf(idA2)).number).toBe(N.a2);
+  });
+
   it('ENS → REJOIN keeps only the ERS link the new type uses', async () => {
     const res = await api('admin-a', 'put', `/${idA2}`, { type: 'REJOIN', ers_configuration_id: ersA });
     expect(num(res.body)).toMatchObject({ type: 'REJOIN', ers_configuration_id: ersA, ens_configuration_id: null, ivr_flow_id: null });
@@ -148,9 +161,19 @@ describe('edit: tenant isolation', () => {
     expect(after).toMatchObject({ description: before.description, is_active: true, deleted_at: null });
   });
 
-  it('a tenant admin cannot link an own number to another tenant\'s ERS', async () => {
+  it('a tenant admin cannot link an own number to another tenant\'s ERS, IVR, ENS or organization', async () => {
+    const before = await rowOf(idA2);
     expect((await api('admin-a', 'put', `/${idA2}`, { type: 'ERS', ers_configuration_id: ersB })).status).toBe(403);
-    expect((await rowOf(idA2)).ers_configuration_id).toBe(ersA);
+    expect((await api('admin-a', 'put', `/${idA2}`, { type: 'IVR', ivr_flow_id: flowB })).status).toBe(403);
+    expect((await api('admin-b', 'put', `/${idB1}`, { type: 'ENS', ens_configuration_id: ensA })).status).toBe(403);
+    expect((await api('admin-a', 'put', `/${idA2}`, { organization_id: orgB })).status).toBe(403);
+    expect(await rowOf(idA2)).toMatchObject({ type: before.type, ers_configuration_id: before.ers_configuration_id, ivr_flow_id: before.ivr_flow_id });
+  });
+
+  it('the other direction: tenant B\'s admin cannot see-edit or remove tenant A\'s number', async () => {
+    expect((await api('admin-b', 'put', `/${idA1}`, { description: 'hijack' })).status).toBe(404);
+    expect((await api('admin-b', 'delete', `/${idA1}`)).status).toBe(404);
+    expect((await rowOf(idA1)).deleted_at).toBeNull();
   });
 
   it('Super Admin in All Tenants mode cannot link tenant A\'s number to tenant B\'s IVR (checked against the number\'s tenant)', async () => {

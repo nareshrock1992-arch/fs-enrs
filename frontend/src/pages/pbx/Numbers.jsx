@@ -7,7 +7,7 @@ import Badge from '../../components/ui/Badge.jsx';
 import Drawer from '../../components/ui/Drawer.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import NumberForm from './NumberForm.jsx';
-import { editState } from './numberFormModel.js';
+import { editState, recordFor } from './numberFormModel.js';
 import { SkeletonTable } from '../../components/ui/Skeleton.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { createLatestGuard, loadErrorMessage } from '../reports/reportState.js';
@@ -38,11 +38,16 @@ export default function Numbers() {
   const [removing, setRemoving] = useState(null); // item waiting for "Remove?" confirmation
   const [actionError, setActionError] = useState(null);
   const [acting, setActing]   = useState(false);
+  const [tested, setTested]   = useState(null);   // the number the panel last tested (the actions act on it)
+  const [focusId, setFocusId] = useState(null);   // the row the admin clicked, to tell same-number records apart
   const guard = useRef(createLatestGuard()).current;
+  const closes = useRef(0);                       // counts panel closes: a reload that ends after a close does not reopen it
   const who = { role: me?.role, tenantSelected: !platform || Boolean(tenantId) };
   const addState = editState(who);
-  // The platform record behind the number in the test panel (only numbers the platform manages can be changed).
-  const current = testing ? data.items.find((i) => i.number === testing && i.managedBy === 'platform' && i.id) || null : null;
+  // The platform record behind the number just tested (only numbers the platform manages can be changed).
+  const current = testing !== null ? recordFor(data.items, tested, focusId) : null;
+  const openTest = (n, item = null) => { setNote(null); setActionError(null); setFocusId(item?.id ?? null); setTesting(n); };
+  const closeTest = () => { closes.current += 1; setTesting(null); setNote(null); setActionError(null); setTested(null); };
 
   const load = useCallback(async () => {
     const token = guard.next();
@@ -61,8 +66,10 @@ export default function Numbers() {
   useEffect(() => { setData({ items: [], serverScan: null }); setError(null); load(); }, [load]);
 
   // After any change: reload the list and test the number again, so the admin sees where calls go now.
-  async function afterChange(number, text) {
+  async function afterChange(number, text, { reopen = false } = {}) {
+    const closedBefore = closes.current;
     await load();
+    if (!reopen && closes.current !== closedBefore) return;     // closed while reloading: stay closed
     setNote(text);
     setTesting(null);
     setTimeout(() => setTesting(number), 0);
@@ -97,7 +104,7 @@ export default function Numbers() {
           <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
             <RefreshCw size={13} aria-hidden="true" /> Refresh
           </button>
-          <button type="button" className="btn-secondary btn-sm" onClick={() => { setNote(null); setTesting(''); }}>
+          <button type="button" className="btn-secondary btn-sm" onClick={() => openTest('')}>
             <Search size={13} aria-hidden="true" /> Test a number
           </button>
           <button type="button" className="btn-primary btn-sm" onClick={() => setEditing({ item: null })}
@@ -105,23 +112,24 @@ export default function Numbers() {
             <Plus size={13} aria-hidden="true" /> Add number
           </button>
         </PageHeader>
+        {!addState.can && addState.why && <p className="text-xs text-text-muted mt-1">{addState.why}</p>}
       </div>
 
       <NumbersBody
         platform={platform} tenantName={tenantName} items={data.items} serverScan={data.serverScan} truncated={data.truncated}
         loading={loading} error={error} search={search} kind={kind}
-        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={(n) => { setNote(null); setActionError(null); setTesting(n); }} testing={testing}
+        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={openTest} testing={testing}
       />
     </div>
     {/* Outside the spaced column: space-y would push the fixed panel and its backdrop down. */}
-    <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={() => { setTesting(null); setNote(null); }}
+    <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={closeTest} onTested={setTested}
       note={note} error={actionError}
       actions={current ? (
         <NumberActions item={current} state={editState(who, current)} busy={acting}
           onEdit={() => setEditing({ item: current })} onToggle={() => toggle(current)} onRemove={() => setRemoving(current)} />
       ) : null} />
     <NumberForm open={editing !== null} item={editing?.item ?? null} onClose={() => setEditing(null)}
-      onSaved={(n) => { const was = editing?.item; setEditing(null); afterChange(n, was ? `Saved. This is where calls to ${n} go now.` : `${n} is added. This is where its calls go now.`); }} />
+      onSaved={(n) => { const was = editing?.item; setEditing(null); afterChange(n, was ? `Saved. This is where calls to ${n} go now.` : `${n} is added. This is where its calls go now.`, { reopen: true }); }} />
     <ConfirmDialog open={removing !== null} title={removing ? `Remove ${removing.number}?` : ''}
       message="The number is taken off the platform. Calls to it stop reaching its destination once the phone system is updated (for an IVR: after the next deploy)."
       confirmLabel="Remove" loading={acting} loadingLabel="Removing…" onConfirm={remove} onCancel={() => setRemoving(null)} />
@@ -179,9 +187,9 @@ export function NumbersBody({
               {rows.length === 0 ? (
                 <EmptyRow cols={cols} message={items.length
                   ? 'No numbers match this search.'
-                  : 'No numbers are set up yet. Numbers are added in the Service Registry.'} />
+                  : 'No numbers are set up yet. Use Add number to add one.'} />
               ) : rows.map((i) => (
-                <NumberRow key={i.id} item={i} platform={platform} selected={testing === i.number} onTest={() => onTest(i.number)} />
+                <NumberRow key={i.id} item={i} platform={platform} selected={testing === i.number} onTest={() => onTest(i.number, i)} />
               ))}
             </tbody>
           </Table>
@@ -246,7 +254,7 @@ export function NumberActions({ item, state, busy = false, onEdit, onToggle, onR
   );
 }
 
-export function TestNumberPanel({ open, initial = '', onClose, actions = null, note = null, error: actionError = null }) {
+export function TestNumberPanel({ open, initial = '', onClose, onTested = () => {}, actions = null, note = null, error: actionError = null }) {
   const [value, setValue]   = useState(initial);
   const [result, setResult] = useState(null);
   const [error, setError]   = useState(null);
@@ -268,10 +276,11 @@ export function TestNumberPanel({ open, initial = '', onClose, actions = null, n
 
   async function run(v) {
     const bad = numberInputError(v);
-    if (bad) { guard.next(); setBusy(false); setError(bad); setResult(null); return; }
+    if (bad) { guard.next(); setBusy(false); setError(bad); setResult(null); onTested(null); return; }
     const token = guard.next();
     setBusy(true);
     setError(null);
+    onTested(String(v).replace(/\s+/g, ''));
     try {
       const r = await api.pbx.explain(v);
       if (guard.isCurrent(token)) setResult(r);
