@@ -192,6 +192,7 @@ export const createService = asyncHandler(async (req, res) => {
        deleted_at = NULL, updated_at = now()
      WHERE id = (SELECT id FROM emergency_numbers WHERE number = $1 AND tenant_id = $4 AND deleted_at IS NOT NULL
                  ORDER BY deleted_at DESC LIMIT 1)
+       AND deleted_at IS NOT NULL            -- two adds at once: the second falls through to INSERT and gets 409
        AND NOT EXISTS (SELECT 1 FROM emergency_numbers WHERE number = $1 AND type = $2 AND deleted_at IS NULL)
      RETURNING *`,
     values
