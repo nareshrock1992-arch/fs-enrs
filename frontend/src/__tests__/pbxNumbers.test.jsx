@@ -32,7 +32,7 @@ describe('who sees Telephony & routing → Numbers', () => {
   const links = (role) => visibleNav(NAV, { role }).flatMap((n) => (n.children ? n.children.map((c) => c.to) : [n.to]));
   it.each(['SUPER_ADMIN', 'ADMIN'])('%s: in the menu, under Telephony & routing', (role) => {
     expect(links(role)).toContain('/numbers');
-    expect(NAV.find((n) => n.label === 'Telephony & routing').children.map((c) => c.label)).toEqual(['Numbers']);
+    expect(NAV.find((n) => n.label === 'Telephony & routing').children.map((c) => c.label)).toEqual(['Numbers', 'Phone system']);
     expect(M.canSeeNumbers({ role })).toBe(true);
   });
   it.each(['SUPERVISOR', 'OPERATOR', 'VIEWER'])('%s: not in the menu', (role) => {

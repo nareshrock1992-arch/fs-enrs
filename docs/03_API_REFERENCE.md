@@ -230,6 +230,39 @@ an FS-ENRS script hand-off is described), transfer targets and context names are
 Known limits: nested conditions are not read; only the first SIP profile context is checked for outside lines; a rule
 with `transfer` before the FS-ENRS script is reported as a hand-off.
 
+### `GET /api/v1/pbx/status`
+
+PBX REL-1 slice 2 — phone system status (read-only). `requireAuth` + `superAdminOrAdmin`; `Cache-Control: no-store`.
+Tenant: ADMIN is always its own tenant (a `tenant_id` in the query is ignored); SUPER_ADMIN sees all tenants, or one
+with `?tenant_id=N` (400 when not a positive integer). Nothing is written to the database or to FreeSWITCH: the only
+FreeSWITCH commands are `status`, `sofia xmlstatus`, `sofia xmlstatus gateway` (allow-listed) and, for Super Admin, the
+dialplan inspector's own allow-listed read commands. Each source has a 5 s limit; a missing source gives its part
+`available: false` with a reason, the rest still answers (200).
+
+```json
+{
+  "checkedAt": "ISO time", "scope": "tenant | all",
+  "calling": { "state": "ok | warn | down", "text": "Calling is working." },
+  "trunks": { "available": true, "total": 2, "up": 2, "problems": 1, "lastApplied": { "name": "…", "at": "…" },
+    "items": [{ "name": "hq_avaya", "kind": "Avaya connection", "state": "by_address", "stateText": "…",
+                "applied": "applied | pending | failed | never", "appliedText": "…", "lastAppliedAt": "…", "problem": false }] },
+  "ivr": { "available": true, "total": 1, "pending": 1, "failed": 0, "last": { "name": "…", "at": "…" },
+    "items": [{ "name": "Main IVR", "publishedVersion": 3, "deployedVersion": 2, "state": "pending", "text": "…" }],
+    "sharedFile": { "state": "applied | pending | restored | failed", "text": "…", "problem": false } },
+  "attention": [{ "tone": "bad | warn", "text": "…", "link": "/settings/gateways | /deployment | null" }]
+}
+```
+
+Trunk `state`: `signed_in`, `by_address` (a PBX, SBC or carrier peer that does not register — not a problem),
+`connecting`, `not_signed_in`, `down`, `not_running` (applied but not loaded), `not_applied`, `off`, `unknown`
+(FreeSWITCH not reachable). Super Admin only: `calling.version`, `calling.uptimeSec`, `calling.profiles`
+(`[{ name, running }]`), `trunks.items[].tenant` / `.message`, `trunks.serverOnly` (gateways running on the server that
+no tenant owns), `ivr.items[].by`, `ivr.sharedFile.message`, and `unmanaged`
+(`{ available, total, complete, groups: [{ owner, label, count }] }` — dialplan rules not managed by FS-ENRS, counted
+by owner; informational). Tenant admins never receive addresses, realms, user names, FreeSWITCH version, profile
+names, file paths, deploy messages, other tenants' items or server rules. Known limit: a PBX trusted only by an ACL,
+with no gateway entry, is not listed as a trunk.
+
 ---
 
 # Users (`/api/v1/users`)

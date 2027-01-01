@@ -1,0 +1,248 @@
+// ── PBX REL-1 slice 2: Phone system status (read-only) ───────────────────────────────────────────────────────
+//
+// Brief: FS-ENGINEERING/feature-briefs/pbx-rel1-slice2-phone-system-status.md.
+// Pure builders: the controller fetches (FreeSWITCH read commands + SELECTs) and passes the facts in; this module turns
+// them into plain-language parts. Every part stands alone: a source that fails makes that part "unavailable" and never
+// hides the others.
+//
+// Visibility (platform = SUPER_ADMIN):
+//   platform  FreeSWITCH version / up time / SIP profiles, every tenant's trunks (tenant named), live trunks the
+//             platform does not know (server-only), rules on the server the platform does not manage, deploy messages.
+//   tenant    "Calling: working / not reachable", own trunks (name, kind, state), own IVR deploys, whether the shared
+//             IVR file is applied. Never: addresses, proxies, realms, file paths, FreeSWITCH version, profile names,
+//             other tenants' rows, server rules, deploy messages.
+// External PBXs (Avaya, Cisco, SBCs) connect as trunks (sip_gateways.type); a trunk that does not register (NOREG, usual
+// for IP-authenticated PBX/SBC peers) is "connected by address", never a problem.
+
+/** Read commands this page may send to FreeSWITCH. Any other command throws before it is sent. */
+export const STATUS_COMMANDS = Object.freeze(['status', 'sofia xmlstatus', 'sofia xmlstatus gateway']);
+export function assertStatusCommand(cmd) {
+  if (!STATUS_COMMANDS.includes(cmd)) throw new Error(`Command not allowed on the status page: ${String(cmd).slice(0, 40)}`);
+  return cmd;
+}
+
+export const TRUNK_KIND_LABEL = Object.freeze({
+  avaya: 'Avaya connection', cisco: 'Cisco connection', generic_sip: 'SIP trunk', other: 'SIP connection',
+});
+
+const lowerFirst = (s) => (s ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+
+// ── Calling (FreeSWITCH) ────────────────────────────────────────────────────────────────────────────────────
+
+/** `status` output → { ready, uptimeSec, version }. Unknown text → nulls. */
+export function parseFsStatus(text = '') {
+  const t = String(text);
+  const up = t.match(/^UP\s+(\d+)\s+years?,\s+(\d+)\s+days?,\s+(\d+)\s+hours?,\s+(\d+)\s+minutes?,\s+(\d+)\s+seconds?/m);
+  const uptimeSec = up ? ((+up[1] * 365 + +up[2]) * 86400) + (+up[3] * 3600) + (+up[4] * 60) + +up[5] : null;
+  const v = t.match(/FreeSWITCH[^\n]*?\(Version\s+([0-9][0-9A-Za-z.-]*)/);
+  return { ready: /\bis ready\b/.test(t), uptimeSec, version: v ? v[1] : null };
+}
+
+/** `sofia xmlstatus` → SIP profiles [{ name, running }] (type "profile" only; no addresses are kept). */
+export function parseSofiaProfiles(xml = '') {
+  const out = [];
+  for (const m of String(xml).matchAll(/<profile>([\s\S]*?)<\/profile>/g)) {
+    const get = (tag) => (m[1].match(new RegExp(`<${tag}>([^<]*)</${tag}>`)) || [])[1]?.trim() ?? '';
+    if (get('type') !== 'profile') continue;
+    const name = get('name');
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) continue;
+    out.push({ name, running: /^RUNNING/i.test(get('state')) });
+  }
+  return out;
+}
+
+/** @param {{connected:boolean, status?:{ready,uptimeSec,version}|null, profiles?:object[]|null}} f */
+export function callingPart(f, platform) {
+  const ok = Boolean(f.connected && (f.status ? f.status.ready : true));
+  const part = {
+    state: ok ? 'ok' : 'down',
+    text: ok ? 'Calling is working.' : 'The phone system is not reachable, so calls may not be working.',
+  };
+  if (platform) {
+    part.version = f.status?.version ?? null;
+    part.uptimeSec = f.status?.uptimeSec ?? null;
+    if (Array.isArray(f.profiles)) {
+      part.profiles = f.profiles;
+      const stopped = f.profiles.filter((p) => !p.running).map((p) => p.name);
+      if (ok && stopped.length) {
+        part.state = 'warn';
+        part.text = `Calling is working, but ${stopped.length === 1 ? 'the SIP profile' : 'the SIP profiles'} ${stopped.join(', ')} ${stopped.length === 1 ? 'is' : 'are'} not running.`;
+      }
+    }
+  }
+  return part;
+}
+
+// ── Trunks ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** One trunk's live state in admin words. `live` is the FreeSWITCH gateway (undefined when it is not running). */
+export function trunkState(row, live) {
+  if (!row.is_active) return { state: 'off', text: 'Switched off' };
+  if (!live) {
+    if (!row.last_deployed_at) return { state: 'not_applied', text: 'Not applied to the phone system yet' };
+    return { state: 'not_running', text: 'Not running on the phone system', problem: true };
+  }
+  if (live.status && live.status !== 'UP') return { state: 'down', text: 'Not answering', problem: true };
+  const reg = String(live.registration || '');
+  if (reg === 'REGED') return { state: 'signed_in', text: 'Signed in' };
+  if (reg === 'NOREG' || row.register === false) return { state: 'by_address', text: 'Connected by address (no sign-in needed)' };
+  if (/FAIL|UNREGED|EXPIRED/.test(reg)) return { state: 'not_signed_in', text: 'Not signed in', problem: true };
+  return { state: 'connecting', text: 'Signing in…' };
+}
+
+/** What the last apply of a trunk did, in admin words. */
+export function trunkDeployText(row) {
+  switch (row.deploy_state) {
+    case 'deployed': return { state: 'applied', text: 'Applied' };
+    case 'legacy': return { state: 'applied', text: 'Applied (before change tracking)' };
+    case 'saved': return row.last_deployed_at
+      ? { state: 'pending', text: 'Changed since it was last applied', problem: true }
+      : { state: 'pending', text: 'Saved, not applied yet' };
+    case 'failed': return { state: 'failed', text: 'The last apply failed', problem: true };
+    case 'refused': return { state: 'failed', text: 'The last apply was refused', problem: true };
+    default: return { state: 'never', text: 'Never applied' };
+  }
+}
+
+/**
+ * @param {object[]} rows      sip_gateways rows in scope (not deleted)
+ * @param {object[]|null} live FreeSWITCH gateways (parseGateways) or null when FreeSWITCH could not be asked
+ * @param {Set<string>} allNames names of every platform gateway (all tenants, deleted but still held included)
+ */
+export function trunksPart(rows, live, platform, allNames = new Set()) {
+  const byName = new Map((live || []).map((g) => [g.name, g]));
+  const items = rows.map((r) => {
+    const runtime = live ? trunkState(r, byName.get(r.name)) : { state: 'unknown', text: 'Not checked' };
+    const deploy = trunkDeployText(r);
+    const item = {
+      name: r.name,
+      kind: TRUNK_KIND_LABEL[r.type] || TRUNK_KIND_LABEL.other,
+      state: runtime.state, stateText: runtime.text,
+      applied: deploy.state, appliedText: deploy.text,
+      lastAppliedAt: r.last_deployed_at ?? null,
+      problem: Boolean(runtime.problem || deploy.problem),
+    };
+    if (platform) {
+      item.tenant = r.tenant_name ?? null;
+      if (deploy.problem && r.deploy_message) item.message = String(r.deploy_message).slice(0, 300);
+    }
+    return item;
+  });
+  const last = rows.filter((r) => r.last_deployed_at)
+    .sort((a, b) => new Date(b.last_deployed_at) - new Date(a.last_deployed_at))[0];
+  const part = {
+    available: live !== null,
+    total: items.length,
+    up: items.filter((i) => ['signed_in', 'by_address'].includes(i.state)).length,
+    problems: items.filter((i) => i.problem).length,
+    items,
+    lastApplied: last ? { name: last.name, at: last.last_deployed_at, ...trunkDeployText(last) } : null,
+  };
+  if (platform) {
+    part.serverOnly = live
+      ? live.filter((g) => !allNames.has(g.name))
+        .map((g) => ({ name: g.name, stateText: trunkState({ is_active: true, register: true, last_deployed_at: 'x' }, g).text }))
+      : [];
+  }
+  return part;
+}
+
+// ── IVR deploys ─────────────────────────────────────────────────────────────────────────────────────────────
+
+const FILE_STATE = {
+  deployed: { state: 'applied', text: 'Applied' },
+  restored: { state: 'restored', text: 'The last change was undone automatically; the previous version is running', problem: true },
+  written_not_loaded: { state: 'pending', text: 'Written but not loaded yet', problem: true },
+  refused: { state: 'failed', text: 'The last change was refused', problem: true },
+  failed: { state: 'failed', text: 'The last change failed', problem: true },
+};
+
+/**
+ * @param {object[]} flows per flow in scope: { name, latest_version, deployed_version, deployed_at, deploy_status, deployed_by_name }
+ * @param {object|null} file latest fs_managed_files row for module 'ivr' (state, deployed_at, updated_at, message)
+ */
+export function ivrPart(flows, file, platform) {
+  const items = flows.map((f) => {
+    const notDeployed = f.latest_version != null && (f.deployed_version == null || f.latest_version > f.deployed_version);
+    const failed = Boolean(f.deploy_status && f.deploy_status !== 'success');
+    const item = {
+      name: f.name,
+      publishedVersion: f.latest_version ?? null,
+      deployedVersion: f.deployed_version ?? null,
+      lastDeployAt: f.deployed_at ?? null,
+      state: failed ? 'failed' : notDeployed ? 'pending' : 'applied',
+      text: failed ? (f.deploy_status === 'partial' ? 'The last deploy only partly worked' : 'The last deploy failed')
+        : notDeployed ? (f.deployed_version == null ? 'Published, never deployed' : `Version ${f.latest_version} published, version ${f.deployed_version} running`)
+          : 'Up to date',
+    };
+    item.problem = item.state !== 'applied';
+    if (platform && f.deployed_by_name) item.by = f.deployed_by_name;
+    return item;
+  });
+  const fileState = file ? (FILE_STATE[file.state] || { state: 'unknown', text: 'Unknown' }) : null;
+  const sharedFile = fileState ? {
+    state: fileState.state, text: fileState.text, problem: Boolean(fileState.problem),
+    at: file.deployed_at ?? file.updated_at ?? null,
+    ...(platform && fileState.problem && file.message ? { message: String(file.message).slice(0, 300) } : {}),
+  } : null;
+  const last = items.filter((i) => i.lastDeployAt).sort((a, b) => new Date(b.lastDeployAt) - new Date(a.lastDeployAt))[0] || null;
+  return {
+    available: true,
+    total: items.length,
+    pending: items.filter((i) => i.state === 'pending').length,
+    failed: items.filter((i) => i.state === 'failed').length,
+    items,
+    last: last ? { name: last.name, at: last.lastDeployAt, state: last.state, text: last.text } : null,
+    sharedFile,
+  };
+}
+
+// ── Rules on the server the platform does not manage (Super Admin) ──────────────────────────────────────────
+
+const OWNER_WORDS = {
+  customer: 'Set up directly on the server', sample: 'FreeSWITCH examples', fscc: 'Contact center (FS-CC)',
+  'enrs-legacy': 'Older FS-ENRS rules',
+};
+
+/** From the inspection summary: rule counts by owner, platform rules excluded. Informational, never a problem. */
+export function unmanagedPart(inspection, error) {
+  if (!inspection) return { available: false, reason: error || 'The phone system could not be checked.' };
+  const groups = Object.entries(inspection.summary?.byOwner || {})
+    .filter(([owner]) => owner !== 'enrs')
+    .map(([owner, count]) => ({ owner, label: OWNER_WORDS[owner] || 'Other', count }))
+    .sort((a, b) => b.count - a.count);
+  return {
+    available: true,
+    total: groups.reduce((n, g) => n + g.count, 0),
+    groups,
+    complete: Boolean(inspection.complete),
+    checkedAt: inspection.inspectedAt ?? null,
+  };
+}
+
+// ── Needs attention ─────────────────────────────────────────────────────────────────────────────────────────
+
+const BAD_TRUNK = new Set(['down', 'not_signed_in', 'not_running']);
+
+/** Rows for "Needs attention", most serious first. Each links to the page that fixes it. */
+export function attentionItems({ calling, trunks, ivr, platform }) {
+  const out = [];
+  if (calling?.state === 'down') out.push({ tone: 'bad', text: calling.text, link: platform ? '/deployment' : null });
+  if (calling?.state === 'warn') out.push({ tone: 'warn', text: calling.text, link: platform ? '/deployment' : null });
+  if (trunks && trunks.available === false && trunks.total) {
+    out.push({ tone: 'warn', text: 'Trunk states could not be read from the phone system.', link: null });
+  }
+  for (const t of trunks?.items || []) {
+    if (!t.problem) continue;
+    const runtimeBad = BAD_TRUNK.has(t.state);
+    const why = runtimeBad ? t.stateText : t.appliedText;
+    out.push({ tone: runtimeBad || t.applied === 'failed' ? 'bad' : 'warn', text: `${t.kind} “${t.name}”: ${lowerFirst(why)}.`, link: '/settings/gateways' });
+  }
+  if (ivr?.sharedFile?.problem) {
+    out.push({ tone: ivr.sharedFile.state === 'restored' ? 'warn' : 'bad', text: `IVR call flows on the phone system: ${lowerFirst(ivr.sharedFile.text)}.`, link: '/deployment' });
+  }
+  if (ivr?.failed) out.push({ tone: 'bad', text: `${ivr.failed} IVR${ivr.failed === 1 ? '' : 's'} failed to deploy.`, link: '/deployment' });
+  if (ivr?.pending) out.push({ tone: 'warn', text: `${ivr.pending} IVR${ivr.pending === 1 ? ' has' : 's have'} published changes that are not deployed.`, link: '/deployment' });
+  const rank = { bad: 0, warn: 1 };
+  return out.sort((a, b) => rank[a.tone] - rank[b.tone]);
+}

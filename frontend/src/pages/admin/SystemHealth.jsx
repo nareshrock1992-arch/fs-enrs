@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Download } from 'lucide-react';
 import { api } from '../../api/client.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
+// fs-enrs only (not in the fs-cc copy): PBX REL-1 slice 2 phone system section, loaded from fs-enrs itself.
+import { PhoneSystemSection } from '../pbx/PhoneSystemStatus.jsx';
 
 // OPS-10 — System health (admins only). Read-only: it shows what the server
 // checks; nothing on this page changes anything. The same page is shown in the
@@ -205,6 +207,10 @@ export default function SystemHealth({ load = defaultLoad }) {
           </div>
         )}
       </PageHeader>
+
+      {/* fs-enrs only: trunks, last change, unmanaged rules. FreeSWITCH itself is in the checks below, so the Calling
+          tile shows here only when those checks cannot be loaded. */}
+      <PhoneSystemSection heading="Phone system" showCalling={Boolean(error)} />
 
       {error && (
         <div role="alert" className="card mb-4 px-4 py-3 border-l-4 border-l-status-danger text-sm text-text-primary">
