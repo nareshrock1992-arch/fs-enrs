@@ -149,6 +149,10 @@ describe('model', () => {
     const tile = (trunks) => M.tiles({ ...TENANT, trunks }).find((x) => x.id === 'trunks');
     expect(tile({ available: true, total: 1, up: 0, problems: 0, unchecked: 1, items: [{ state: 'unchecked' }] }))
       .toMatchObject({ value: '0 of 1 connected', sub: '1 not checked (keep-alive off)', tone: 'off' });
+    expect(tile({ available: true, total: 2, up: 1, problems: 0, unchecked: 1, items: [{ state: 'signed_in' }, { state: 'unchecked' }] }))
+      .toMatchObject({ value: '1 of 2 connected', sub: '1 not checked (keep-alive off)', tone: 'ok' });
+    expect(tile({ available: true, total: 2, up: 0, problems: 1, unchecked: 1, items: [{ state: 'not_signed_in', problem: true }, { state: 'unchecked' }] }))
+      .toMatchObject({ sub: '1 needs attention', tone: 'bad' });
     expect(M.trunkTone({ state: 'signed_in', applied: 'failed', problem: true })).toBe('bad');
     expect(M.trunkTone({ state: 'signed_in', applied: 'pending', problem: true })).toBe('warn');
     expect(M.trunkTone({ state: 'not_signed_in', applied: 'applied', problem: true })).toBe('bad');

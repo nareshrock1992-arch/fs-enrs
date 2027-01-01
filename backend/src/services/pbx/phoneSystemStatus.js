@@ -100,8 +100,8 @@ export function trunkState(row, live) {
   if (reg === 'REGED') return { state: 'signed_in', text: 'Signed in' };
   if (reg === 'NOREG' || row.register === false) {
     return live.pingMs == null
-      ? { state: 'unchecked', text: 'No sign-in needed · not checked (the keep-alive check is off)' }
-      : { state: 'by_address', text: 'Answering keep-alive checks (no sign-in needed)' };
+      ? { state: 'unchecked', text: 'No sign-in needed · not checked, the keep-alive check is off' }
+      : { state: 'by_address', text: 'Answering keep-alive checks · no sign-in needed' };
   }
   if (/FAIL|UNREGED|EXPIRED/.test(reg)) return { state: 'not_signed_in', text: 'Not signed in', problem: true };
   return { state: 'connecting', text: 'Signing in…' };

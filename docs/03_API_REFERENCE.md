@@ -246,7 +246,7 @@ or non-XML gateway reply counts as not read.
 {
   "checkedAt": "ISO time", "scope": "tenant | all",
   "calling": { "state": "ok | warn | down", "cause": "no_answer | profiles (warn only)", "text": "Calling is working." },
-  "trunks": { "available": true, "total": 2, "up": 2, "problems": 1, "lastApplied": { "name": "…", "at": "…" },
+  "trunks": { "available": true, "total": 2, "up": 2, "unchecked": 0, "problems": 1, "lastApplied": { "name": "…", "at": "…" },
     "items": [{ "name": "hq_avaya", "kind": "Avaya connection", "state": "by_address", "stateText": "…",
                 "applied": "applied | pending | failed | never", "appliedText": "…", "lastAppliedAt": "…", "problem": false }] },
   "ivr": { "available": true, "total": 1, "pending": 1, "failed": 0, "last": { "name": "…", "at": "…" },

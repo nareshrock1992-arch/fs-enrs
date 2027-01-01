@@ -47,9 +47,9 @@ describe('trunks', () => {
     expect(trunkState(row(), { registration: 'REGED', status: 'UP' }).state).toBe('signed_in');
     // Lab 2027-01-01: FreeSWITCH says UP for a gateway it never pings; that is not "connected".
     expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'UP', pingMs: null }))
-      .toMatchObject({ state: 'unchecked', text: 'No sign-in needed · not checked (the keep-alive check is off)' });
+      .toMatchObject({ state: 'unchecked', text: 'No sign-in needed · not checked, the keep-alive check is off' });
     expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'UP', pingMs: 12 }))
-      .toMatchObject({ state: 'by_address', text: 'Answering keep-alive checks (no sign-in needed)' });
+      .toMatchObject({ state: 'by_address', text: 'Answering keep-alive checks · no sign-in needed' });
     expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'DOWN', pingMs: 0 })).toMatchObject({ state: 'down', problem: true });
     expect(trunkState(row(), { registration: 'NOREG' }).problem).toBeUndefined();        // PBX/SBC peer: never a problem
     expect(trunkState(row(), { registration: 'FAIL_WAIT' })).toMatchObject({ state: 'not_signed_in', problem: true });
@@ -84,6 +84,14 @@ describe('trunks', () => {
     expect(sa.serverOnly).toEqual([{ name: 'stray', stateText: 'Signed in' }]);
     expect(sa.items[0]).toMatchObject({ tenant: 'A', message: 'boom' });
     expect(trunksPart([row()], null, true, new Set()).items[0].state).toBe('unknown');
+    // QA gap: signed in + keep-alive answering count as up; keep-alive off is unchecked; server-only text has no nested brackets
+    const mixed = trunksPart(
+      [row({ name: 'a' }), row({ name: 'b', register: false }), row({ name: 'c', register: false })],
+      [{ name: 'a', registration: 'REGED', status: 'UP', pingMs: null }, { name: 'b', registration: 'NOREG', status: 'UP', pingMs: 9 },
+        { name: 'c', registration: 'NOREG', status: 'UP', pingMs: null }, { name: 'srv', registration: 'NOREG', status: 'UP', pingMs: null }],
+      true, new Set(['a', 'b', 'c']));
+    expect(mixed).toMatchObject({ up: 2, unchecked: 1, total: 3, problems: 0 });
+    expect(mixed.serverOnly).toEqual([{ name: 'srv', stateText: 'No sign-in needed · not checked, the keep-alive check is off' }]);
     expect(trunksPart([row()], null, true, new Set()).serverOnly).toBeUndefined();
     // platform names unreadable: no server-only list (another tenant's trunk must not look "outside the platform")
     expect(trunksPart([row()], live, true, null).serverOnly).toBeUndefined();
