@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Hash, Search, Workflow, Megaphone, Siren, Lock, RefreshCw, Info, AlertTriangle, Plus, Pencil, Power, Trash2 } from 'lucide-react';
 import { api } from '../../api/client.js';
 import { useAuthStore } from '../../store/authStore.js';
@@ -274,7 +275,7 @@ export function NumberHistoryList({ loading = false, entries = [], failed = fals
             ))}
           </ul>
         )}
-      <p className="text-xs text-text-muted mt-2">Older changes are on the <a className="text-brand hover:underline" href="/audit">Audit log</a> page.</p>
+      <p className="text-xs text-text-muted mt-2">Older changes are on the <Link className="text-brand hover:underline" to="/audit">Audit log</Link> page.</p>
     </section>
   );
 }

@@ -14,10 +14,10 @@ const { loginLimiter } = await import('../../routes/v1/auth.js');
 
 const TS = Date.now();
 const SUFFIX = String(TS).slice(-6);
-const N = { a1: `73${SUFFIX}1`, a2: `73${SUFFIX}2`, b1: `74${SUFFIX}1`, new1: `73${SUFFIX}5`, new2: `73${SUFFIX}6`, hist: `73${SUFFIX}7` };
+const N = { a1: `73${SUFFIX}1`, a2: `73${SUFFIX}2`, b1: `74${SUFFIX}1`, new1: `73${SUFFIX}5`, new2: `73${SUFFIX}6`, hist: `73${SUFFIX}7`, ivr: `73${SUFFIX}8` };
 const PW = 'Pbx!Manage1';
 const users = [];
-let tenantA, tenantB, orgA, orgB, flowA, flowB, ensA, ersA, ersB, idA1, idA2, idB1;
+let tenantA, tenantB, orgA, orgB, flowA, flowB, ensA, ersA, ersB, idA1, idA2, idB1, flowC, flowCUuid, idIvr;
 
 const mail = (n) => `numman-${n}-${TS}@test.local`;
 async function makeUser(name, role, tenantId) {
@@ -68,7 +68,7 @@ afterAll(async () => {
   await query(`DELETE FROM emergency_numbers WHERE number = ANY($1::text[])`, [Object.values(N)]);
   await query(`DELETE FROM audit_logs WHERE user_id = ANY($1::int[])`, [users]);
   await query(`DELETE FROM users WHERE id = ANY($1::int[])`, [users]);
-  await query(`DELETE FROM ivr_flows WHERE id = ANY($1::int[])`, [[flowA, flowB]]);
+  await query(`DELETE FROM ivr_flows WHERE id = ANY($1::int[])`, [[flowA, flowB, flowC].filter(Boolean)]);
   await query(`DELETE FROM ens_configurations WHERE id = $1`, [ensA]);
   await query(`DELETE FROM ers_configurations WHERE id = ANY($1::int[])`, [[ersA, ersB]]);
   await query(`DELETE FROM organizations WHERE id = ANY($1::int[])`, [[orgA, orgB]]);
@@ -292,5 +292,63 @@ describe('history of number changes (increment 1b)', () => {
     expect(b.body.entries.every((e) => e.entity_id === String(idB1))).toBe(true);
     const aOnB = await request(server).get(`/api/v1/audit?entity_type=emergency_number&entity_id=${idB1}`).set('Authorization', `Bearer ${await token('admin-a')}`);
     expect(aOnB.body.entries).toEqual([]);
+  });
+});
+
+describe('IVR builder changes write number history (increment 1c)', () => {
+  const history = async (id) => (await query(
+    `SELECT action, details, tenant_id FROM audit_logs WHERE entity_type = 'emergency_number' AND entity_id = $1 ORDER BY id`,
+    [String(id)])).rows;
+  const ivr = async (who, method, path, body) => {
+    const r = request(server)[method](`/api/v1/ivr/flows${path}`).set('Authorization', `Bearer ${await token(who)}`);
+    return body ? r.send(body) : r;
+  };
+
+  beforeAll(async () => {
+    ({ rows: [{ id: flowC, flow_uuid: flowCUuid }] } = await query(
+      `INSERT INTO ivr_flows (tenant_id, organization_id, name, graph) VALUES ($1,$2,'ZZ IVR C','{}') RETURNING id, flow_uuid`, [tenantA, orgA]));
+    flowC = Number(flowC);
+    ({ rows: [{ id: idIvr }] } = await query(
+      `INSERT INTO emergency_numbers (tenant_id, number, type, is_active) VALUES ($1,$2,'IVR',true) RETURNING id`, [tenantA, N.ivr]));
+    idIvr = Number(idIvr);
+  });
+
+  it('bind and unbind write one entry each, with the IVR name and the number\'s tenant; a repeat bind writes none', async () => {
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: idIvr })).status).toBe(200);
+    let h = await history(idIvr);
+    expect(h).toHaveLength(1);
+    expect(h[0].action).toBe('number.changed');
+    expect(Number(h[0].tenant_id)).toBe(Number(tenantA));
+    expect(h[0].details).toMatchObject({ number: N.ivr, type: 'IVR', changes: { ivr_flow_id: [null, { id: String(flowC), name: 'ZZ IVR C' }] } });
+
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: idIvr })).status).toBe(200);
+    expect(await history(idIvr)).toHaveLength(1);
+
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/unbind`, { emergency_number_id: idIvr })).status).toBe(200);
+    h = await history(idIvr);
+    expect(h).toHaveLength(2);
+    expect(h[1].details.changes).toEqual({ ivr_flow_id: [{ id: String(flowC), name: 'ZZ IVR C' }, null] });
+  });
+
+  it('refused bind / unbind write nothing (other tenant\'s flow or number, number not bound)', async () => {
+    const before = (await history(idIvr)).length;
+    const bBefore = (await history(idB1)).length;
+    expect((await ivr('admin-b', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: idIvr })).status).toBe(404);
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: Number(idB1) })).status).toBe(404);
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/unbind`, { emergency_number_id: idIvr })).status).toBe(404);
+    expect((await ivr('op-a', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: idIvr })).status).toBe(403);
+    expect((await history(idIvr)).length).toBe(before);
+    expect((await history(idB1)).length).toBe(bBefore);
+    expect((await rowOf(idIvr)).ivr_flow_id).toBeNull();
+  });
+
+  it('deleting the IVR flow unbinds its numbers and records why', async () => {
+    expect((await ivr('admin-a', 'patch', `/${flowCUuid}/bind`, { emergency_number_id: idIvr })).status).toBe(200);
+    const before = (await history(idIvr)).length;
+    expect((await ivr('admin-a', 'delete', `/${flowCUuid}`)).status).toBe(200);
+    const h = await history(idIvr);
+    expect(h).toHaveLength(before + 1);
+    expect(h.at(-1).details).toMatchObject({ reason: 'ivr_flow_deleted', changes: { ivr_flow_id: [{ id: String(flowC), name: 'ZZ IVR C' }, null] } });
+    expect((await rowOf(idIvr)).ivr_flow_id).toBeNull();
   });
 });

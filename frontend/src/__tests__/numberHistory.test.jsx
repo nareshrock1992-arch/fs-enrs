@@ -1,6 +1,9 @@
 // Number Management increment 1b: the history of one number, in the admin's words.
 import { describe, it, expect, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup as rawMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router-dom';
+// The panel links to the Audit log page inside the app, so it renders inside a router.
+const renderToStaticMarkup = (el) => rawMarkup(<MemoryRouter>{el}</MemoryRouter>);
 
 vi.mock('../store/authStore.js', () => ({ useAuthStore: (sel) => sel({ user: { role: 'ADMIN' } }) }));
 vi.mock('../api/client.js', () => ({ api: new Proxy({}, { get: () => new Proxy({}, { get: () => vi.fn(() => new Promise(() => {})) }) }) }));
@@ -36,6 +39,21 @@ describe('history lines', () => {
     expect(lines[6].who).toBe('Platform');
   });
 
+  it('IVR builder changes (increment 1c): bind, unbind, IVR deleted', () => {
+    const lines = historyLines([
+      e(1, 'number.changed', { type: 'IVR', changes: { ivr_flow_id: [null, { id: '10', name: 'Main' }] } }),
+      e(2, 'number.changed', { type: 'IVR', changes: { ivr_flow_id: [{ id: '10', name: 'Main' }, null] } }),
+      e(3, 'number.changed', { type: 'IVR', reason: 'ivr_flow_deleted', changes: { ivr_flow_id: [{ id: '10', name: 'Main' }, null] } }),
+      e(4, 'number.changed', { type: 'ENS', changes: { ivr_flow_id: [{ id: '10', name: 'Main' }, null] } }),
+    ]).map((l) => l.text);
+    expect(lines).toEqual([
+      'calls go to: no IVR → IVR “Main”',
+      'calls go to: IVR “Main” → no IVR',
+      'IVR deleted · calls go to: IVR “Main” → no IVR',
+      'calls go to: IVR “Main” → ENS broadcast',
+    ]);
+  });
+
   it('adding a removed number again shows what changed, like an edit (lab case)', () => {
     const [line] = historyLines([e(8, 'number.revived', { type: 'IVR', previous: { type: 'IVR', ivr_flow_id: '182' },
       changes: { description: ['Old label', 'New label'],
@@ -58,7 +76,7 @@ describe('history lines', () => {
     expect(changePhrases({ ivr_flow_id: [{ id: '1', name: 'Menu' }, null], ers_configuration_id: [{ id: '3', name: 'Fire' }, { id: '3', name: 'Fire' }] }, 'ERS'))
       .toEqual(['calls go to: IVR “Menu” → ERS response “Fire”']);
     // another tenant's name is never recorded: the kind alone
-    expect(changePhrases({ ers_configuration_id: [{ id: '9', name: null }, null] }, 'ERS')).toEqual(['calls go to: ERS response → ERS response']);
+    expect(changePhrases({ ers_configuration_id: [{ id: '9', name: null }, null] }, 'ERS')).toEqual(['calls go to: ERS response → no ERS response']);
     expect(historyLines([e(9, 'number.something_else')])[0].text).toBe('Changed');
   });
 });
