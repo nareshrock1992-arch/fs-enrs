@@ -78,7 +78,7 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   } else {
     out.push({
       id: 'last', label: 'Last deploy',
-      value: last ? last.what : 'No changes yet',
+      value: last ? last.what : 'No deploys yet',
       sub: shared?.problem ? `IVR call flows: ${shared.text.charAt(0).toLowerCase()}${shared.text.slice(1)}` : last ? `${last.text} · ${whenText(last.at)}` : '',
       tone: shared?.problem ? (shared.state === 'restored' ? 'warn' : 'bad') : last ? last.tone : 'off',
     });

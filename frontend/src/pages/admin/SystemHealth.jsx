@@ -260,7 +260,7 @@ export default function SystemHealth({ load = defaultLoad }) {
       <div className="mt-4">
         <PhoneSystemSection
           heading="Phone system (FS-ENRS)"
-          intro="Trunks and PBX connections by organization and whether their last change was applied, IVR deploys, and server rules FS-ENRS does not manage. The line checks above come from the contact center."
+          intro="Trunks and PBX connections by organization and how their last deploy went, IVR deploys, and server rules FS-ENRS does not manage. The line checks above come from the contact center."
           showCalling={Boolean(error)} ownButton={false} refreshSignal={phoneTick} />
       </div>
     </div>

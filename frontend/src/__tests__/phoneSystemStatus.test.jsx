@@ -82,7 +82,7 @@ describe('tenant admin view', () => {
     expect(out).toMatch(/Nothing needs attention/);
     expect(out).toMatch(/No trunks or PBX connections are set up/);
     expect(out).toMatch(/No IVR has been published yet/);
-    expect(out).toMatch(/No changes yet/);
+    expect(out).toMatch(/No deploys yet/);
   });
   it('FreeSWITCH down: "Not reachable", trunk state not checked', () => {
     const down = { ...TENANT, calling: { state: 'down', text: 'The phone system is not reachable, so calls may not be working.' },
@@ -169,7 +169,7 @@ describe('model', () => {
     expect(t.find((x) => x.id === 'trunks').value).toBe('Not checked');
     expect(t.find((x) => x.id === 'last')).toMatchObject({ value: 'Not checked', tone: 'warn' });
     const out = html(<PhoneSystemBody data={d} />);
-    expect(out).not.toMatch(/Nothing needs attention|No changes yet/);
+    expect(out).not.toMatch(/Nothing needs attention|No deploys yet/);
     expect(out).toMatch(/IVR deploys could not be checked/);
   });
   it('load error words never show raw technical messages', () => {
