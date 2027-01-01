@@ -216,14 +216,19 @@ the number is not in the registry) | `server` (answered by a server rule, Super 
 not be asked, or returned no readable dialplan).
 How the path is worked out: starting from the phones' context (directory `user_context`) and, as an extra step, the
 SIP profiles' context (outside lines); entries in order, conditions AND-ed, first match wins unless it continues;
-static `transfer`/`execute_extension` hops are followed (at most 5). A rule counts as the platform's when FS-ENRS
-generated it or when it runs an FS-ENRS script (`ivr_executor.lua`, `ers_*.lua`, `ens_*.lua`), whoever wrote it.
-`determinate: false` when a rule before the match depends on call data, has anti-actions or another `break` mode,
+static `transfer` hops are followed (at most 5); `execute_extension` is not followed (it returns to the rule) and
+counts as a transfer that could not be followed. A rule counts as the platform's when FS-ENRS generated it or when it
+runs an FS-ENRS script (`ivr_executor.lua`, `ers_*.lua`, `ens_*.lua`), whoever wrote it; such a rule ends the path.
+`determinate: false` when a rule before the match depends on call data, has anti-actions or another `break` mode
+(a notice says when such a rule would hand calls to FS-ENRS),
 uses an expression PCRE and JavaScript read differently, already handles the call and continues, when a transfer
 cannot be followed, or when the inspection has routing gaps. The stock loop guard and continuing rules that only set
 variables are not counted. A tenant admin asking about a number of another tenant, or an unknown one, gets
 `{ found: false, verdict: "not_found", summary: "This number is not set up for your organisation." }` and FreeSWITCH is
-not asked; names of rules FS-ENRS did not create, and context names, are shown to Super Admin only.
+not asked. A tenant admin sees a rule name only for `enrs_ivr_<that number>`; other rule names, their actions (only
+an FS-ENRS script hand-off is described), transfer targets and context names are shown to Super Admin only.
+Known limits: nested conditions are not read; only the first SIP profile context is checked for outside lines; a rule
+with `transfer` before the FS-ENRS script is reported as a hand-off.
 
 ---
 
