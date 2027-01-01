@@ -52,6 +52,7 @@ describe('history lines', () => {
       'IVR deleted · calls go to: IVR “Main” → no IVR',
       'calls go to: IVR “Main” → ENS broadcast',
     ]);
+    expect(changePhrases({ ers_configuration_id: [{ id: '3', name: 'Rejoin' }, null] }, 'REJOIN')).toEqual(['calls go to: ERS rejoin “Rejoin” → no ERS service']);
   });
 
   it('adding a removed number again shows what changed, like an edit (lab case)', () => {

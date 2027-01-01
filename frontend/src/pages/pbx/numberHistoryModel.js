@@ -21,7 +21,7 @@ function destinationSide(changes, side, fallbackType) {
   const field = LINK_OF_TYPE[type];
   const link = field && changes[field] ? changes[field][side] : null;
   // The number's own kind of link was taken away (an IVR number unbound from its IVR): say so.
-  if (type && field && changes[field] && !link) return `no ${KIND_WORDS[type] || type}`;
+  if (type && field && changes[field] && !link) return ['REJOIN', 'OPEN_ACCESS'].includes(type) ? 'no ERS service' : `no ${KIND_WORDS[type] || type}`;
   if (type) return named(KIND_WORDS[type] || type, link);
   const only = LINKS.find((k) => changes[k]?.[side]);
   return only ? named(KIND_OF_LINK[only], changes[only][side]) : null;

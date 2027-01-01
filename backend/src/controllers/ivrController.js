@@ -320,10 +320,13 @@ export const deleteFlow = asyncHandler(async (req, res) => {
     // Each number that loses this IVR gets a history entry, in the same transaction.
     const { rows: unbound } = await tq(
       `UPDATE emergency_numbers SET ivr_flow_id = NULL WHERE ivr_flow_id = $1
-       RETURNING id, number, type, tenant_id`,
+       RETURNING id, number, type, tenant_id, deleted_at`,
       [flow.id]
     );
-    for (const num of unbound) await auditIvrLink(tq, req, num, flow.id, null, { reason: 'ivr_flow_deleted' });
+    // History only for numbers that still exist (a removed number keeps its last entry, "Removed").
+    for (const num of unbound.filter((n) => !n.deleted_at)) {
+      await auditIvrLink(tq, req, num, flow.id, null, { reason: 'ivr_flow_deleted' });
+    }
     await tq(
       `UPDATE ivr_flows SET deleted_at = now(), updated_by = $1 WHERE id = $2`,
       [req.user.id, flow.id]
@@ -474,6 +477,10 @@ export const bindNumber = asyncHandler(async (req, res) => {
   // under "All Tenants" has no caller tenant, and must never bind one tenant's IVR to
   // another tenant's number. For every other role the two are equal (fetchFlow above).
   const num = await withTransaction(async tq => {
+    // The flow may have been deleted since fetchFlow: re-check it inside the transaction (FOR SHARE blocks a parallel delete).
+    const { rows: [live] } = await tq(
+      `SELECT id FROM ivr_flows WHERE id = $1 AND deleted_at IS NULL FOR SHARE`, [flow.id]);
+    if (!live) return 'flow_gone';
     const { rows: [row] } = await tq(
       `SELECT id, number, type, tenant_id, ivr_flow_id FROM emergency_numbers
        WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL
@@ -488,6 +495,7 @@ export const bindNumber = asyncHandler(async (req, res) => {
     await auditIvrLink(tq, req, row, row.ivr_flow_id, flow.id);
     return row;
   });
+  if (num === 'flow_gone') return res.status(404).json({ error: 'Flow not found' });
   if (!num) return res.status(404).json({ error: 'Emergency number not found' });
 
   res.json({ message: `Number ${num.number} bound to flow "${flow.name}"`,
