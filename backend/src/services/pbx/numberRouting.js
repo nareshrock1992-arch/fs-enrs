@@ -198,7 +198,7 @@ function transferOf(e, context) {
   const t = String(a.data ?? '').trim().split(/\s+/).filter((x) => x && !x.startsWith('-'));
   const dialplan = t[1] ?? 'XML';
   const ctx = t[2] ?? context;
-  return { dest: t[0] ?? '', context: ctx, dynamic: /\$/.test(`${t[0] ?? ''} ${ctx}`) || !t[0] || !/^(xml|enum)$/i.test(dialplan) };
+  return { app: appOf(a), dest: t[0] ?? '', context: ctx, dynamic: /\$/.test(`${t[0] ?? ''} ${ctx}`) || !t[0] || !/^(xml|enum)$/i.test(dialplan) };
 }
 
 /** Actions that handle the call (anything but set/log-style ones). */
@@ -261,9 +261,10 @@ export function followRoute(inspection, startName, number) {
     const r = routeInContext(ctx.entries, num);
     hops.push({ context: ctxName, ...r });
     if (!r.final) return { hops, terminal: null, context: ctxName, unfollowed: null };
-    const t = transferOf(r.final, ctxName);
+    const t = platformHandoff(r.final) ? null : transferOf(r.final, ctxName);
     if (!t) return { hops, terminal: r.final, context: ctxName, unfollowed: null };
-    if (t.dynamic || !byName.has(t.context) || i === MAX_HOPS) {
+    // execute_extension comes back and runs the rest of the rule, so its path is not followed.
+    if (t.app !== 'transfer' || t.dynamic || !byName.has(t.context) || i === MAX_HOPS) {
       return { hops, terminal: r.final, context: ctxName, unfollowed: { dest: t.dest, context: t.context } };
     }
     ctxName = t.context;
@@ -413,7 +414,8 @@ export function explainNumber({ number, registry = null, inspection = null, insp
 
   const starts = startContexts(inspection);
   const route = { start: starts.phone?.name ?? null, ...followRoute(inspection, starts.phone?.name ?? null, number) };
-  const visible = (e) => platform || isPlatformRule(e);
+  const ownRule = (e) => Boolean(e) && e.name === `enrs_ivr_${number}` && platformHandoff(e) === 'IVR';
+  const visible = (e) => platform || ownRule(e);
   let determinate = starts.known;
   let verdict;
   let summary;
@@ -469,7 +471,7 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     const staleIvrRule = !generatedByUs && /^enrs_ivr_/.test(t.name) && svc === 'IVR';
     const who = generatedByUs || staleIvrRule ? 'FS-ENRS created it' : 'it was set up on the server and hands the call to FS-ENRS';
     // Tenant admins see the name only of rules FS-ENRS itself created (enrs_ivr_<their number>).
-    step(platform || generatedByUs || staleIvrRule
+    step(platform || ownRule(t)
       ? `FreeSWITCH finds the rule ${quote(t.name)}${tCtx}; ${who}.`
       : `FreeSWITCH finds a rule that hands the call to FS-ENRS${svc ? ` (${svc === 'IVR' ? 'the IVR' : svc})` : ''}.`);
     const flowUuid = flowUuidOf(t);
@@ -497,7 +499,8 @@ export function explainNumber({ number, registry = null, inspection = null, insp
       summary = `Calls to ${number}${fromPhones} go to ${destinationWords(dest)}.`;
     } else if (registry) {
       verdict = 'ok';
-      const does = describeActions(t.actions);
+      // Tenant admins: only the FS-ENRS script hand-off, never other actions (trunks, numbers) of a server rule.
+      const does = describeActions(platform ? t.actions : (t.actions || []).filter((a) => appOf(a) === 'lua'));
       step(`The rule ${does.length ? join(does) : 'hands the call to the platform'}, which answers with ${destinationWords(dest)}.`);
       summary = `Calls to ${number}${fromPhones} go to ${destinationWords(dest)}.`;
     } else {
@@ -519,7 +522,9 @@ export function explainNumber({ number, registry = null, inspection = null, insp
     if (registry) {
       verdict = 'shadowed';
       summary = `Calls to ${number}${fromPhones} are answered by a server rule, not by ${destinationWords(dest)}.`;
-      notices.push('A rule set up on the server answers this number before the platform does. If the platform should answer, check that rule with whoever manages the server.');
+      notices.push(registry.status === 'inactive'
+        ? 'This number is switched off on the platform; a rule set up on the server still answers it.'
+        : 'A rule set up on the server answers this number before the platform does. If the platform should answer, check that rule with whoever manages the server.');
     } else {
       verdict = 'server';
       summary = `Calls to ${number}${fromPhones} are handled on the server (read-only here).`;
@@ -529,7 +534,7 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   // A transfer that could not be followed: the end of the path is not known.
   if (route.unfollowed) {
     determinate = false;
-    const where = route.unfollowed.dest && !/\$/.test(route.unfollowed.dest) ? ` to ${route.unfollowed.dest}` : '';
+    const where = platform && route.unfollowed.dest && !/\$/.test(route.unfollowed.dest) ? ` to ${route.unfollowed.dest}` : '';
     notices.push(`The call is passed on${where}${platform && route.unfollowed.context ? ` in ${quote(route.unfollowed.context)}` : ''}; where it goes from there was not checked.`);
   }
 
@@ -537,13 +542,19 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   if (starts.outside) {
     const out = { start: starts.outside.name, ...followRoute(inspection, starts.outside.name, number) };
     step(outsideLine(out, platform, registry));
-    if (out.unfollowed || out.hops.some((h) => h.caveats.length || h.early.length)) determinate = false;
+    if (out.unfollowed || out.hops.some((h) => h.caveats.length || h.early.length)) {
+      determinate = false;
+      notices.push('For outside lines, some rules depend on the call or pass it on further, so the outside path was not fully checked.');
+    }
   }
   if (!starts.known) {
     notices.push('The phone system did not say where its calls start, so the usual rules for phones were checked.');
   }
 
   const caveats = route.hops.flatMap((h) => h.caveats);
+  if (!t && caveats.some((c) => platformHandoff(c))) {
+    notices.push('A rule that hands calls to FS-ENRS depends on the call (time of day, the caller or call settings), so calls may still reach FS-ENRS.');
+  }
   if (caveats.length) {
     determinate = false;
     const names = platform ? `: ${caveats.slice(0, 4).map((c) => quote(c.name)).join(', ')}${caveats.length > 4 ? '…' : ''}` : '';

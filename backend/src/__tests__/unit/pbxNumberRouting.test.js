@@ -370,3 +370,51 @@ describe('helpers', () => {
     expect(r.early).toEqual([]);
   });
 });
+
+describe('second review round: hand-off rules, execute_extension, tenant visibility', () => {
+  const extra = [
+    ext('hw_pre_4601', '^4601$', act('lua', 'ers_conference_bridge.lua pre'), ' continue="true"'),
+    ext('hw_main_4601', '^4601$', act('lua', 'ers_conference_bridge.lua')),
+    ext('hw_exec_4700', '^4700$', act('execute_extension', '9999 XML default') + act('lua', 'ers_conference_bridge.lua')),
+    ext('hw_exec_4800', '^4800$', act('execute_extension', '1222 XML default')),
+    '<extension name="hw_night_4900"><condition wday="1-7" hour="0-6"/><condition field="destination_number" expression="^4900$"><action application="lua" data="ens_blast_trigger.lua"/></condition></extension>',
+  ].join('');
+  const answers = { ...ANSWERS, 'xml_locate dialplan': section(DEFAULT_CTX + extra) };
+
+  it('a tenant admin never sees names of hand-written server rules, even continuing ones', async () => {
+    const { inspection } = await inspect(answers);
+    const ta = explainNumber({ number: '4601', registry: svc('4601', 'ERS', 'Gate'), inspection, platform: false });
+    expect(JSON.stringify(ta)).not.toMatch(/hw_pre_4601|hw_main_4601/);
+    const sa = explainNumber({ number: '4601', registry: svc('4601', 'ERS', 'Gate'), inspection, platform: true });
+    expect(text(sa)).toMatch(/hw_main_4601/);
+  });
+
+  it('a hand-off rule that also runs execute_extension still hands the call to FS-ENRS', async () => {
+    const { inspection } = await inspect(answers);
+    const r = explainNumber({ number: '4700', registry: svc('4700', 'ERS', 'Gate'), inspection, platform: true });
+    expect(r.verdict).toBe('ok');
+  });
+
+  it('execute_extension alone is not followed (it returns to the rule) and says so', async () => {
+    const { inspection } = await inspect(answers);
+    const r = explainNumber({ number: '4800', inspection, platform: true });
+    expect(r.determinate).toBe(false);
+    expect(notes(r)).toMatch(/passed on to 1222.*not checked/);
+    const ta = explainNumber({ number: '4800', registry: svc('4800', 'ERS', 'Gate'), inspection, platform: false });
+    expect(notes(ta)).not.toMatch(/1222/);
+  });
+
+  it('a time-dependent hand-off rule: says calls may still reach FS-ENRS', async () => {
+    const { inspection } = await inspect(answers);
+    const r = explainNumber({ number: '4900', registry: svc('4900', 'ENS', 'Night blast'), inspection, platform: true });
+    expect(r.determinate).toBe(false);
+    expect(notes(r)).toMatch(/may still reach FS-ENRS/);
+  });
+
+  it('an inactive number answered by a server rule is not told the platform answers later', async () => {
+    const { inspection } = await inspect();
+    const r = explainNumber({ number: '1333', registry: svc('1333', 'ERS', 'Fire', { is_active: false }), inspection, platform: true });
+    expect(notes(r)).toMatch(/switched off on the platform; a rule set up on the server still answers it/);
+    expect(notes(r)).not.toMatch(/before the platform does/);
+  });
+});

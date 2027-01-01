@@ -133,7 +133,7 @@ export function footerText({ serverScan, truncated } = {}) {
   if (n > 0) {
     parts.push(`${n} rule${n === 1 ? '' : 's'} on the server answer${n === 1 ? 's' : ''} a range of numbers (for example all extensions) and ${n === 1 ? 'is' : 'are'} not listed here. Use Test a number to check one.`);
   }
-  if (truncated) parts.push('Only the first 2,000 numbers are shown. Use the search to find others.');
+  if (truncated) parts.push('Only the first 2,000 numbers are shown. Use Test a number to check others.');
   return parts.join(' ');
 }
 
