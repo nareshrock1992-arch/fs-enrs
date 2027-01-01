@@ -33,9 +33,10 @@ describe('FreeSWITCH facts', () => {
       .toEqual({ state: 'ok', text: 'Calling is working.' });
     expect(callingPart({ connected: false }, false).state).toBe('down');
     expect(callingPart({ connected: true, status: { ready: false } }, false).state).toBe('down');
-    expect(callingPart({ connected: true, status: null }, false)).toMatchObject({ state: 'warn', text: expect.stringMatching(/did not answer in time/) });
+    expect(callingPart({ connected: true, status: null }, false)).toMatchObject({ state: 'warn', cause: 'no_answer', text: expect.stringMatching(/did not answer in time/) });
+    expect(callingPart({ connected: true, status: null, profiles: [{ name: 'external', running: false }] }, true).cause).toBe('no_answer');
     const sa = callingPart({ connected: true, status: { ready: true, uptimeSec: 9, version: '1.10' }, profiles: [{ name: 'external', running: false }] }, true);
-    expect(sa).toMatchObject({ state: 'warn', version: '1.10', uptimeSec: 9 });
+    expect(sa).toMatchObject({ state: 'warn', cause: 'profiles', version: '1.10', uptimeSec: 9 });
     expect(sa.text).toMatch(/the SIP profile external is not running/);
   });
 });

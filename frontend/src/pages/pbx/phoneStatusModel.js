@@ -48,11 +48,10 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   const out = [];
   if (showCalling && data.calling) {
     const c = data.calling;
-    const stopped = Array.isArray(c.profiles) && c.profiles.some((p) => !p.running);
     out.push({
       id: 'calling', label: 'Calling',
       // warn is either a stopped SIP profile (Super Admin) or no answer to the status check in time
-      value: c.state === 'down' ? 'Not reachable' : c.state === 'warn' ? (stopped ? 'Working, check profiles' : 'Not answering in time') : 'Working',
+      value: c.state === 'down' ? 'Not reachable' : c.state === 'warn' ? (c.cause === 'profiles' ? 'Working, check profiles' : 'Not answering in time') : 'Working',
       sub: platform && c.state !== 'down' ? [c.version && `FreeSWITCH ${c.version}`, c.uptimeSec != null && `up ${uptimeText(c.uptimeSec)}`].filter(Boolean).join(' · ') : '',
       tone: c.state === 'down' ? 'bad' : c.state === 'warn' ? 'warn' : 'ok',
     });
@@ -75,10 +74,10 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   const shared = data.ivr?.sharedFile;
   const unread = [data.ivr?.available === false && 'IVR deploys', data.trunks?.available === false && !Array.isArray(data.trunks?.items) && 'trunks'].filter(Boolean);
   if (!last && unread.length) {
-    out.push({ id: 'last', label: 'Last change applied', value: 'Not checked', sub: `${unread.join(' and ')} could not be read`, tone: 'warn' });
+    out.push({ id: 'last', label: 'Last deploy', value: 'Not checked', sub: `${unread.join(' and ')} could not be read`, tone: 'warn' });
   } else {
     out.push({
-      id: 'last', label: 'Last change applied',
+      id: 'last', label: 'Last deploy',
       value: last ? last.what : 'No changes yet',
       sub: shared?.problem ? `IVR call flows: ${shared.text.charAt(0).toLowerCase()}${shared.text.slice(1)}` : last ? `${last.text} · ${whenText(last.at)}` : '',
       tone: shared?.problem ? (shared.state === 'restored' ? 'warn' : 'bad') : last ? last.tone : 'off',

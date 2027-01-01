@@ -96,8 +96,11 @@ describe('tenant admin view', () => {
   it('connected but no answer in time: the tile never says "Working"', () => {
     const t = M.tiles({ ...TENANT, calling: { state: 'warn', text: 'The phone system is connected but did not answer in time, so calls may be affected.' } });
     expect(t[0]).toMatchObject({ id: 'calling', value: 'Not answering in time', tone: 'warn' });
-    const p = M.tiles({ ...PLATFORM, calling: { ...PLATFORM.calling, state: 'warn', profiles: [{ name: 'external', running: false }] } }, { platform: true });
+    const p = M.tiles({ ...PLATFORM, calling: { ...PLATFORM.calling, state: 'warn', cause: 'profiles', profiles: [{ name: 'external', running: false }] } }, { platform: true });
     expect(p[0].value).toBe('Working, check profiles');
+    // timeout with a stopped profile too: still "not answering"
+    const both = M.tiles({ ...PLATFORM, calling: { state: 'warn', cause: 'no_answer', profiles: [{ name: 'external', running: false }] } }, { platform: true });
+    expect(both[0].value).toBe('Not answering in time');
   });
   it('error and loading states; a failed refresh keeps the last known state under the error', () => {
     expect(html(<PhoneSystemBody error="The phone system status could not be loaded. Please try again." />)).toMatch(/role="alert"/);

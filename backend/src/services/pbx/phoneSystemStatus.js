@@ -58,7 +58,7 @@ export function callingPart(f, platform) {
   const part = ok
     ? { state: 'ok', text: 'Calling is working.' }
     : noAnswer
-      ? { state: 'warn', text: 'The phone system is connected but did not answer in time, so calls may be affected.' }
+      ? { state: 'warn', cause: 'no_answer', text: 'The phone system is connected but did not answer in time, so calls may be affected.' }
       : { state: 'down', text: 'The phone system is not reachable, so calls may not be working.' };
   if (platform) {
     part.version = f.status?.version ?? null;
@@ -68,6 +68,7 @@ export function callingPart(f, platform) {
       const stopped = f.profiles.filter((p) => !p.running).map((p) => p.name);
       if (ok && stopped.length) {
         part.state = 'warn';
+        part.cause = 'profiles';
         part.text = `Calling is working, but ${stopped.length === 1 ? 'the SIP profile' : 'the SIP profiles'} ${stopped.join(', ')} ${stopped.length === 1 ? 'is' : 'are'} not running.`;
       }
     }

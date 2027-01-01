@@ -245,7 +245,7 @@ or non-XML gateway reply counts as not read.
 ```json
 {
   "checkedAt": "ISO time", "scope": "tenant | all",
-  "calling": { "state": "ok | warn | down", "text": "Calling is working." },
+  "calling": { "state": "ok | warn | down", "cause": "no_answer | profiles (warn only)", "text": "Calling is working." },
   "trunks": { "available": true, "total": 2, "up": 2, "problems": 1, "lastApplied": { "name": "…", "at": "…" },
     "items": [{ "name": "hq_avaya", "kind": "Avaya connection", "state": "by_address", "stateText": "…",
                 "applied": "applied | pending | failed | never", "appliedText": "…", "lastAppliedAt": "…", "problem": false }] },

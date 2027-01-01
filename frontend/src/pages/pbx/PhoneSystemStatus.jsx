@@ -189,7 +189,7 @@ export default function PhoneSystemPage() {
   return (
     <div>
       <p className="text-xs text-text-muted mb-1">Telephony &amp; routing</p>
-      <PageHeader title="Phone system" description="Is calling working, are your trunks connected, and was your last change applied? Read-only." />
+      <PageHeader title="Phone system" description="Is calling working, are your trunks connected, and did your last deploy work? Read-only." />
       <PhoneSystemSection heading="Status" />
       <p className="text-xs text-text-muted">
         Updates every 30 seconds. Nothing on this page changes anything; fixes are made on the pages each row links to.
