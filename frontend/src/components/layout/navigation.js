@@ -1,5 +1,5 @@
 import {
-  LayoutDashboard, ShieldAlert, Building2, FileBarChart2, Settings, Radio, Workflow, Lock,
+  LayoutDashboard, ShieldAlert, Building2, FileBarChart2, Settings, Radio, Workflow, Lock, PhoneIncoming,
 } from 'lucide-react';
 
 // Application navigation. Grouped by what the operator is doing: live operations first,
@@ -14,6 +14,13 @@ export const NAV = [
       { label: 'Live Monitoring', to: '/monitoring' },
       { label: 'ERS Live View',   to: '/ers/live' },
       { label: 'ENS Campaigns',   to: '/ens/campaigns' },
+    ],
+  },
+
+  {
+    // PBX REL-1: read-only routing overview ("where does this number go, and why?"). More pages follow (REL-2+).
+    label: 'Telephony & routing', icon: PhoneIncoming, children: [
+      { label: 'Numbers', to: '/numbers', adminOnly: true },
     ],
   },
 

@@ -175,6 +175,49 @@ Sets `HttpOnly` refresh token cookie (`enrs_refresh`).
 
 ---
 
+# PBX numbers (`/api/v1/pbx`) — read-only (PBX REL-1)
+
+All endpoints: `requireAuth` + `superAdminOrAdmin` (other roles 403). Nothing is written to the database or FreeSWITCH:
+the registry (`emergency_numbers`) is read with SELECTs, and FreeSWITCH only gets the DialplanInspector's allow-listed
+read commands (Super Admin lists, and tests of numbers the caller may see). Responses are masked (`maskDeep`) and
+`Cache-Control: no-store`.
+
+---
+
+### `GET /api/v1/pbx/numbers`
+**Query:** `tenant_id` (Super Admin only; a tenant admin is always bound to their own tenant). Malformed → 400.
+
+**Response 200:**
+```json
+{ "items": [{ "id": 1, "number": "1222", "label": "Medical emergency", "tenant": { "id": 2, "name": "Al Noor" },
+              "destination": { "kind": "IVR", "id": 10, "name": "Main IVR" }, "managedBy": "platform", "status": "live" }],
+  "total": 1, "kinds": ["IVR","ENS","ERS","REJOIN","OPEN_ACCESS"],
+  "serverScan": { "complete": true, "checkedAt": "…", "patterns": 2, "reasons": [] } }
+```
+`status`: `live` | `inactive` | `incomplete` (the configuration it points to no longer exists) | `read-only` (server rows).
+Super Admin also gets numbers answered by dialplan entries the platform does not own: `managedBy: "server"`,
+`destination.kind: "SERVER"`, `tenant: null`, `serverOwner` (`customer` | `sample` | `fscc`). Entries that match more
+than one number are counted in `serverScan.patterns`, not listed. FreeSWITCH unreachable → platform rows as usual and
+`serverScan: { complete: false, unavailable: true, reasons: ["FreeSWITCH is not reachable"] }`. Tenant admins:
+`serverScan: null`.
+
+---
+
+### `POST /api/v1/pbx/numbers/explain`
+**Purpose:** "Where does this number go, and why?" **Body:** `{ "number": "+966 11 410 2000" }` (spaces, dashes, dots and
+brackets ignored; then digits with an optional leading `+`, `*`, `#`, ≤ 32) → 400 otherwise.
+**Limit:** 30 per minute per administrator.
+
+**Response 200:** `{ number, found, determinate, verdict, summary, steps: [{ text }], notices: [], destination, tenant (Super Admin only), checkedAt }`.
+`verdict`: `ok` | `not_found` | `not_routed` (set up, but no FreeSWITCH rule sends it to the platform) | `shadowed` (another
+rule answers first) | `out_of_date` (the deployed rule starts another IVR) | `server` (answered by a server rule, Super
+Admin) | `unchecked` (FreeSWITCH could not be asked). `determinate: false` when a rule before the match depends on call
+data (time, caller, variables) or the inspection has routing gaps. A tenant admin asking about a number of another
+tenant, or an unknown one, gets `{ found: false, verdict: "not_found", summary: "This number is not set up for your
+organisation." }` and FreeSWITCH is not asked; server rule names are shown to Super Admin only.
+
+---
+
 # Users (`/api/v1/users`)
 
 All endpoints: `requireAuth` + `adminOnly`

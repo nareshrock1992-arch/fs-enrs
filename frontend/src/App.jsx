@@ -47,6 +47,7 @@ import TenantList          from './pages/admin/TenantList.jsx';
 import AuditLog            from './pages/admin/AuditLog.jsx';
 import SystemHealth        from './pages/admin/SystemHealth.jsx';
 import ActiveSessions      from './pages/security/ActiveSessions.jsx';
+import Numbers             from './pages/pbx/Numbers.jsx';
 
 function RequireAuth({ children }) {
   const token = useAuthStore(s => s.token);
@@ -84,6 +85,9 @@ export default function App() {
       <Route element={<RequireAuth><AppShell /></RequireAuth>}>
         <Route index                        element={<Dashboard />} />
         <Route path="monitoring"            element={<Monitoring />} />
+
+        {/* Telephony & routing (PBX REL-1, read-only) */}
+        <Route path="numbers"               element={<RequireAdmin><Numbers /></RequireAdmin>} />
 
         {/* Service Registry */}
         <Route path="services"              element={<ServiceRegistry />} />

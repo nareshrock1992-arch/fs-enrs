@@ -28,6 +28,7 @@ import systemHealthRoutes from './systemHealth.js';
 import freeswitchServerRoutes from './freeswitchServer.js';
 import phoneRegistrationRoutes from './phoneRegistrations.js';
 import securityRoutes from './security.js';
+import pbxRoutes from './pbx.js';
 
 const router = Router();
 
@@ -63,5 +64,6 @@ router.use('/system-health',   systemHealthRoutes);   // OPS-10, super admins, r
 router.use('/freeswitch-server', freeswitchServerRoutes); // 0-G1 WP7, super admins
 router.use('/phone-registrations', phoneRegistrationRoutes);
 router.use('/security',        securityRoutes);       // 0d PR 2: Active sessions (SUPER_ADMIN, ADMIN)
+router.use('/pbx',             pbxRoutes);            // PBX REL-1: Numbers, read-only (SUPER_ADMIN, ADMIN)
 
 export default router;
