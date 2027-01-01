@@ -468,6 +468,17 @@ describe('lab check: a rule that cannot be evaluated may take the call first', (
     expect(r.verdict).toBe('ok');
   });
 
+  it('tenant admin: an unchecked hand-off rule shows only the FS-ENRS hand-off, never its trunk or transfer target', async () => {
+    const MIXED = '<extension name="zz_secret_mixed"><condition field="$' + '{strftime(%H)}" expression="^0[0-6]$"/>' +
+      `<condition field="destination_number" expression="^1222$">${act('lua', 'ivr_executor.lua')}${act('bridge', 'sofia/gateway/zz_carrier/1222')}${act('transfer', '4455 XML zz_ctx')}</condition></extension>`;
+    const { inspection } = await inspect({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + MIXED + ivrEntry('1222', FLOW_1222) + ACK) });
+    const t = explainNumber({ number: '1222', registry: reg(), inspection, platform: false });
+    expect(text(t)).toMatch(/A rule on the phone system may take the call first.*runs the FS-ENRS IVR/);
+    expect(JSON.stringify(t)).not.toMatch(/zz_carrier|4455|zz_ctx|zz_secret_mixed/);
+    const sa = explainNumber({ number: '1222', registry: reg(), inspection, platform: true });
+    expect(text(sa)).toMatch(/zz_secret_mixed.*trunk “zz_carrier”/);
+  });
+
   it('describes a transfer to the ENUM dialplan in words', () => {
     expect(describeActions([{ application: 'transfer', data: '$1 enum' }])).toEqual(['hands the call to an ENUM number lookup (the call ends if nothing is found)']);
     expect(describeActions([{ application: 'transfer', data: '1222 XML default' }])).toEqual(['passes the call on to 1222']);
