@@ -14,7 +14,7 @@ const { loginLimiter } = await import('../../routes/v1/auth.js');
 
 const TS = Date.now();
 const SUFFIX = String(TS).slice(-6);
-const N = { a1: `73${SUFFIX}1`, a2: `73${SUFFIX}2`, b1: `74${SUFFIX}1`, new1: `73${SUFFIX}5`, new2: `73${SUFFIX}6` };
+const N = { a1: `73${SUFFIX}1`, a2: `73${SUFFIX}2`, b1: `74${SUFFIX}1`, new1: `73${SUFFIX}5`, new2: `73${SUFFIX}6`, hist: `73${SUFFIX}7` };
 const PW = 'Pbx!Manage1';
 const users = [];
 let tenantA, tenantB, orgA, orgB, flowA, flowB, ensA, ersA, ersB, idA1, idA2, idB1;
@@ -203,5 +203,94 @@ describe('remove', () => {
   it('architect: clearing the label really clears it', async () => {
     const res = await api('admin-a', 'put', `/${idA2}`, { description: '' });
     expect(num(res.body).description).toBeNull();
+  });
+});
+
+describe('history of number changes (increment 1b)', () => {
+  const history = async (id) => (await query(
+    `SELECT action, details, tenant_id FROM audit_logs WHERE entity_type = 'emergency_number' AND entity_id = $1 ORDER BY id`,
+    [String(id)])).rows;
+  let id;
+
+  it('add, label change, no-op edit, switch off / on, destination change: one entry each (none for a no-op)', async () => {
+    const add = await api('admin-a', 'post', '', { number: N.hist, type: 'IVR', ivr_flow_id: flowA, description: 'ZZ one' });
+    expect(add.status).toBe(201);
+    id = add.body.id;
+    await api('admin-a', 'put', `/${id}`, { description: 'ZZ two' });
+    await api('admin-a', 'put', `/${id}`, { description: 'ZZ two' });                 // nothing changes
+    await api('admin-a', 'put', `/${id}`, { is_active: false });
+    await api('admin-a', 'put', `/${id}`, { is_active: true });
+    await api('admin-a', 'put', `/${id}`, { type: 'ENS', ens_configuration_id: ensA, ivr_flow_id: null });
+    const h = await history(id);
+    expect(h.map((r) => r.action)).toEqual(['number.added', 'number.changed', 'number.switched_off', 'number.switched_on', 'number.changed']);
+    expect(h.every((r) => Number(r.tenant_id) === Number(tenantA) && r.details.number === N.hist)).toBe(true);
+    expect(h[1].details.changes).toEqual({ description: ['ZZ one', 'ZZ two'] });
+    expect(h[4].details.changes.type).toEqual(['IVR', 'ENS']);
+    expect(h[4].details.changes.ivr_flow_id).toEqual([{ id: String(flowA), name: 'ZZ IVR A' }, null]);
+    expect(h[4].details.changes.ens_configuration_id).toEqual([null, { id: String(ensA), name: 'ZZ ENS A' }]);
+    expect(h[4].details.type).toBe('ENS');
+  });
+
+  it('QA: same kind, another destination (ENS A → ENS A2): the entry carries the type and both names', async () => {
+    const { rows: [{ id: ensA2 }] } = await query(
+      `INSERT INTO ens_configurations (tenant_id, organization_id, name) VALUES ($1,$2,'ZZ ENS A2') RETURNING id`, [tenantA, orgA]);
+    expect((await api('admin-a', 'put', `/${id}`, { ens_configuration_id: Number(ensA2) })).status).toBe(200);
+    const last = (await history(id)).at(-1);
+    expect(last.action).toBe('number.changed');
+    expect(last.details.type).toBe('ENS');
+    expect(last.details.changes).toEqual({ ens_configuration_id: [{ id: String(ensA), name: 'ZZ ENS A' }, { id: String(ensA2), name: 'ZZ ENS A2' }] });
+    await api('admin-a', 'put', `/${id}`, { ens_configuration_id: ensA });
+    await query(`DELETE FROM ens_configurations WHERE id = $1`, [ensA2]);
+  });
+
+  it('a link to another tenant\'s configuration (old data) shows its id, never the other tenant\'s name', async () => {
+    await query(`UPDATE emergency_numbers SET ers_configuration_id = $2 WHERE id = $1`, [id, ersB]);   // legacy cross-tenant link
+    expect((await api('admin-a', 'put', `/${id}`, { ers_configuration_id: null })).status).toBe(200);
+    const last = (await history(id)).at(-1);
+    expect(last.details.changes.ers_configuration_id).toEqual([{ id: String(ersB), name: null }, null]);
+    expect(JSON.stringify(last.details)).not.toMatch(/ZZ ERS B/);
+  });
+
+  it('a refused change writes no entry', async () => {
+    const before = (await history(id)).length;
+    expect((await api('admin-a', 'put', `/${id}`, { number: N.a1 })).status).toBe(409);      // duplicate number
+    expect((await api('admin-a', 'put', `/${id}`, { ivr_flow_id: flowB })).status).toBe(403); // another tenant's IVR
+    expect((await api('admin-b', 'put', `/${id}`, { description: 'x' })).status).toBe(404);
+    expect((await api('admin-b', 'delete', `/${id}`)).status).toBe(404);
+    expect((await history(id)).length).toBe(before);
+    // a refused add (duplicate number) writes no entry for the number it collided with
+    const a1Before = (await history(idA1)).length;
+    expect((await api('admin-a', 'post', '', { number: N.a1, type: 'IVR', ivr_flow_id: flowA })).status).toBe(409);
+    expect((await history(idA1)).length).toBe(a1Before);
+  });
+
+  it('remove, then add again: removed keeps the settings, revived records the previous ones', async () => {
+    expect((await api('admin-a', 'delete', `/${id}`)).status).toBe(204);
+    expect((await api('admin-a', 'post', '', { number: N.hist, type: 'ERS', ers_configuration_id: ersA })).status).toBe(201);
+    const h = await history(id);
+    const removed = h.at(-2); const revived = h.at(-1);
+    expect(removed.action).toBe('number.removed');
+    expect(removed.details.previous).toMatchObject({ type: 'ENS', description: 'ZZ two', is_active: true });
+    expect(revived.action).toBe('number.revived');
+    expect(revived.details.previous).toMatchObject({ type: 'ENS', description: 'ZZ two' });
+    expect(revived.details.changes.type).toEqual(['ENS', 'ERS']);
+  });
+
+  it('the Audit API shows a number\'s history to its own tenant (and Super Admin) only', async () => {
+    const get = async (who) => request(server).get(`/api/v1/audit?entity_type=emergency_number&entity_id=${id}&limit=50`)
+      .set('Authorization', `Bearer ${await token(who)}`);
+    const a = await get('admin-a');
+    expect(a.status).toBe(200);
+    expect(a.body.entries.length).toBeGreaterThanOrEqual(7);
+    expect(a.body.entries.every((e) => e.entity_id === String(id))).toBe(true);
+    expect((await get('admin-b')).body.entries).toEqual([]);
+    expect((await get('sa')).body.entries.length).toBe(a.body.entries.length);
+    // the other direction: tenant B's number history is not shown to tenant A's admin
+    expect((await api('admin-b', 'put', `/${idB1}`, { description: 'ZZ B label' })).status).toBe(200);
+    const b = await request(server).get(`/api/v1/audit?entity_type=emergency_number&entity_id=${idB1}`).set('Authorization', `Bearer ${await token('admin-b')}`);
+    expect(b.body.entries.length).toBeGreaterThanOrEqual(1);
+    expect(b.body.entries.every((e) => e.entity_id === String(idB1))).toBe(true);
+    const aOnB = await request(server).get(`/api/v1/audit?entity_type=emergency_number&entity_id=${idB1}`).set('Authorization', `Bearer ${await token('admin-a')}`);
+    expect(aOnB.body.entries).toEqual([]);
   });
 });

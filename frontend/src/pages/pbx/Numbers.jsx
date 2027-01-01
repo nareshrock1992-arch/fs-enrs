@@ -8,6 +8,7 @@ import Drawer from '../../components/ui/Drawer.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import NumberForm from './NumberForm.jsx';
 import { editState, recordFor } from './numberFormModel.js';
+import { historyLines } from './numberHistoryModel.js';
 import { SkeletonTable } from '../../components/ui/Skeleton.jsx';
 import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { createLatestGuard, loadErrorMessage } from '../reports/reportState.js';
@@ -127,7 +128,8 @@ export default function Numbers() {
       actions={current ? (
         <NumberActions item={current} state={editState(who, current)} busy={acting}
           onEdit={() => setEditing({ item: current })} onToggle={() => toggle(current)} onRemove={() => setRemoving(current)} />
-      ) : null} />
+      ) : null}
+      footer={current && editState(who, current).can ? <NumberHistory key={current.id} id={current.id} version={data.items} /> : null} />
     <NumberForm open={editing !== null} item={editing?.item ?? null} onClose={() => setEditing(null)}
       onSaved={(n) => { const was = editing?.item; setEditing(null); afterChange(n, was ? `Saved. This is where calls to ${n} go now.` : `${n} is added. This is where its calls go now.`, { reopen: true }); }} />
     <ConfirmDialog open={removing !== null} title={removing ? `Remove ${removing.number}?` : ''}
@@ -239,6 +241,44 @@ function Note({ tone = 'info', title, children }) {
 
 // "Test a number": where does this number go, and why? Asks the server, which reads the platform's setup and (read
 // only) the phone system's call rules.
+/** The last changes of one number (admins only: the history comes from the Audit log). Reloads after every change. */
+function NumberHistory({ id, version }) {
+  const [state, setState] = useState({ loading: true, entries: [], failed: false });
+  useEffect(() => {
+    let live = true;
+    setState((s) => ({ ...s, loading: true }));
+    api.audit.list({ entity_type: 'emergency_number', entity_id: id, limit: 5 })
+      .then((r) => live && setState({ loading: false, entries: r.entries || [], failed: false }))
+      .catch(() => live && setState({ loading: false, entries: [], failed: true }));
+    return () => { live = false; };
+  }, [id, version]);
+  return <NumberHistoryList {...state} />;
+}
+
+/** The history list itself: pure (props only). */
+export function NumberHistoryList({ loading = false, entries = [], failed = false }) {
+  const lines = historyLines(entries);
+  return (
+    <section aria-labelledby="number-history-title">
+      <h3 id="number-history-title" className="text-xs font-medium text-text-muted mb-1">Recent changes</h3>
+      {failed ? <p className="text-xs text-text-muted">The history could not be loaded.</p>
+        : loading && !lines.length ? <p className="text-xs text-text-muted">Loading…</p>
+        : !lines.length ? <p className="text-xs text-text-muted">No changes recorded yet.</p>
+        : (
+          <ul className="space-y-1">
+            {lines.map((l) => (
+              <li key={l.id} className="text-xs text-text-secondary">
+                <span className="text-text-muted">{new Date(l.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · {l.who}</span>
+                <span className="block">{l.text}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      <p className="text-xs text-text-muted mt-2">Older changes are on the <a className="text-brand hover:underline" href="/audit">Audit log</a> page.</p>
+    </section>
+  );
+}
+
 /** Edit / switch on-off / remove for the number shown in the test panel. */
 export function NumberActions({ item, state, busy = false, onEdit, onToggle, onRemove }) {
   if (!state.can) return <p className="text-xs text-text-muted">{state.why}</p>;
@@ -254,7 +294,7 @@ export function NumberActions({ item, state, busy = false, onEdit, onToggle, onR
   );
 }
 
-export function TestNumberPanel({ open, initial = '', onClose, onTested = () => {}, actions = null, note = null, error: actionError = null }) {
+export function TestNumberPanel({ open, initial = '', onClose, onTested = () => {}, actions = null, footer = null, note = null, error: actionError = null }) {
   const [value, setValue]   = useState(initial);
   const [result, setResult] = useState(null);
   const [error, setError]   = useState(null);
@@ -310,6 +350,7 @@ export function TestNumberPanel({ open, initial = '', onClose, onTested = () => 
         {error && <p className="text-sm text-danger" role="alert">{error}</p>}
         {result && <TestResult result={result} />}
       </div>
+      {footer && <div className="px-5 py-4 border-t border-surface-border">{footer}</div>}
     </Drawer>
   );
 }

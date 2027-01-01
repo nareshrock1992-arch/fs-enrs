@@ -696,6 +696,15 @@ Partial update; fields left out keep their value (an empty label clears it). Use
 ### `DELETE /api/v1/services/:id`
 Soft delete (`deleted_at`); 204, or 404 when already removed or another tenant's.
 
+### Number history (audit)
+Every add, edit, switch on/off, remove and revive through these endpoints writes one `audit_logs` row in the same
+transaction (a refused change writes none; an edit that changes nothing writes none). `entity_type = emergency_number`,
+`entity_id` = the number's id, `tenant_id` = the number's tenant. Actions: `number.added`, `number.changed`,
+`number.switched_on`, `number.switched_off`, `number.removed`, `number.revived`. `details`: `number`; `changes`
+(`{ field: [old, new] }`, destination links as `{ id, name }`); `previous` (settings before a remove or a revive).
+Read them with `GET /api/v1/audit?entity_type=emergency_number&entity_id=<id>` (admins; a tenant admin sees only their tenant's).
+The audit list also accepts `entity_id` as a filter.
+
 ---
 
 # Campaigns (`/api/v1/campaigns`)
