@@ -230,6 +230,51 @@ an FS-ENRS script hand-off is described), transfer targets and context names are
 Known limits: nested conditions are not read; only the first SIP profile context is checked for outside lines; a rule
 with `transfer` before the FS-ENRS script is reported as a hand-off.
 
+### `GET /api/v1/pbx/status`
+
+PBX REL-1 slice 2 — phone system status (read-only). `requireAuth` + `superAdminOrAdmin`; `Cache-Control: no-store`;
+at most 20 checks a minute per user (429).
+Tenant: ADMIN is always its own tenant (a `tenant_id` in the query is ignored); SUPER_ADMIN sees all tenants, or one
+with `?tenant_id=N` (400 when not a positive integer). Nothing is written to the database or to FreeSWITCH: the only
+FreeSWITCH commands are `status`, `sofia xmlstatus`, `sofia xmlstatus gateway` (allow-listed) and, for Super Admin, the
+dialplan inspector's own allow-listed read commands. Each FreeSWITCH command and query has a 5 s limit (the Super
+Admin dialplan inspection shares the Numbers page's inspection, 15 s); a missing source gives its part
+`available: false` with a reason and a "could not be checked" attention row, the rest still answers (200). An `-ERR`
+or non-XML gateway reply counts as not read.
+
+```json
+{
+  "checkedAt": "ISO time", "scope": "tenant | all",
+  "calling": { "state": "ok | warn | down", "cause": "no_answer | profiles (warn only)", "text": "Calling is working." },
+  "trunks": { "available": true, "total": 2, "up": 2, "unchecked": 0, "problems": 1, "lastApplied": { "name": "…", "at": "…" },
+    "items": [{ "name": "hq_avaya", "kind": "Avaya connection", "state": "by_address", "stateText": "…",
+                "applied": "applied | pending | failed | never", "appliedText": "…", "lastAppliedAt": "…", "problem": false }] },
+  "ivr": { "available": true, "total": 1, "pending": 1, "failed": 0, "last": { "name": "…", "at": "…" },
+    "items": [{ "id": "flow uuid", "name": "Main IVR", "publishedVersion": 3, "lastDeployAt": "…",
+                "state": "applied | pending | failed", "text": "Deployed · callers hear version 3" }],
+    "sharedFile": { "state": "applied | pending | restored | failed", "text": "…", "problem": false } },
+  "attention": [{ "tone": "bad | warn", "text": "…", "link": "/settings/gateways | /deployment | null" }]
+}
+```
+
+Trunk `state`: `signed_in`, `by_address` (a peer that does not register and answers FreeSWITCH's keep-alive check),
+`unchecked` (does not register and the keep-alive check is off: FreeSWITCH's "UP" proves nothing, so it is neither
+connected nor a problem; `trunks.unchecked` counts them, `trunks.up` does not),
+`connecting`, `not_signed_in`, `down`, `not_running` (applied but not loaded), `not_applied` (never applied; a running
+gateway of the same name is not reported), `off`, `off_running` (switched off but still running), `removing` (deleted,
+still held on the phone system until released; not counted in `total`), `unknown` (FreeSWITCH not reachable).
+Trunk `applied`: `applied`, `failed` (the last apply failed or was refused), `never`; `pending` only when the gateway
+module records a saved-but-not-applied edit (`deploy_state = 'saved'`, not written yet — known limit). IVR: callers
+always hear the latest published version (the internal lookup serves it); a deploy writes the number bindings, so
+`pending` means published but never deployed, and `failed` means the last deploy failed or only partly worked. Super Admin only: `calling.version`, `calling.uptimeSec`, `calling.profiles`
+(`[{ name, running }]`), `trunks.items[].tenant` / `.message`, `trunks.serverOnly` (gateways running on the server that
+no tenant owns; left out when the platform's trunk names could not be read), `ivr.items[].by` / `.tenant`,
+`ivr.sharedFile.message` / `.at`, and `unmanaged`
+(`{ available, total, complete, groups: [{ owner, label, count }] }` — dialplan rules not managed by FS-ENRS, counted
+by owner; informational). Tenant admins never receive addresses, realms, user names, FreeSWITCH version, profile
+names, file paths, deploy messages, other tenants' items or server rules. Known limits: a PBX trusted only by an ACL,
+with no gateway entry, is not listed as a trunk; a trunk edited but not applied yet still reads "Applied" (see above).
+
 ---
 
 # Users (`/api/v1/users`)

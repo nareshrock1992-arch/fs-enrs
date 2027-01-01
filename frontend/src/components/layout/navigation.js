@@ -21,6 +21,7 @@ export const NAV = [
     // PBX REL-1: read-only routing overview ("where does this number go, and why?"). More pages follow (REL-2+).
     label: 'Telephony & routing', icon: PhoneIncoming, children: [
       { label: 'Numbers', to: '/numbers', adminOnly: true },
+      { label: 'Phone system', to: '/phone-system', adminOnly: true },
     ],
   },
 

@@ -245,6 +245,8 @@ export const api = {
   pbx: {
     numbers: ()       => request('GET',  '/pbx/numbers'),
     explain: (number) => request('POST', '/pbx/numbers/explain', { number }),
+    // REL-1 slice 2 — phone system status (read-only; SUPER_ADMIN, ADMIN).
+    status:  ()       => request('GET',  '/pbx/status'),
   },
 
   // Dashboard
