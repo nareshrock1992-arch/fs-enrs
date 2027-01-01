@@ -122,8 +122,8 @@ export const getService = asyncHandler(async (req, res) => {
 // Verifies that a referenced configuration row belongs to the caller's
 // authorized tenant. SUPER_ADMIN in global mode (tenantId = null) bypasses
 // the check — they are operating across all tenants intentionally.
-async function assertConfigOwnership(table, id, tenantId, label) {
-  const { rows: [row] } = await query(
+async function assertConfigOwnership(table, id, tenantId, label, q = query) {
+  const { rows: [row] } = await q(
     `SELECT tenant_id FROM ${table} WHERE id = $1 AND deleted_at IS NULL`,
     [id]
   );
@@ -226,7 +226,7 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
     for (const [field, table, label] of [['ens_configuration_id', 'ens_configurations', 'ENS configuration'],
       ['ers_configuration_id', 'ers_configurations', 'ERS configuration'], ['ivr_flow_id', 'ivr_flows', 'IVR flow']]) {
       if (d[field] == null) continue;
-      const r = await assertConfigOwnership(table, d[field], owner, label);
+      const r = await assertConfigOwnership(table, d[field], owner, label, tq);   // same client as the locked row
       if (r.notFound)  return { status: 404, body: { error: `${label} not found` } };
       if (r.forbidden) return { status: 403, body: { error: `${label} does not belong to the authorized tenant` } };
     }

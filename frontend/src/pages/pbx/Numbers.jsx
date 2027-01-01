@@ -66,8 +66,7 @@ export default function Numbers() {
   useEffect(() => { setData({ items: [], serverScan: null }); setError(null); load(); }, [load]);
 
   // After any change: reload the list and test the number again, so the admin sees where calls go now.
-  async function afterChange(number, text, { reopen = false } = {}) {
-    const closedBefore = closes.current;
+  async function afterChange(number, text, { reopen = false, closedBefore = closes.current } = {}) {
     await load();
     if (!reopen && closes.current !== closedBefore) return;     // closed while reloading: stay closed
     setNote(text);
@@ -75,10 +74,11 @@ export default function Numbers() {
     setTimeout(() => setTesting(number), 0);
   }
   async function toggle(item) {
+    const closedBefore = closes.current;           // a close while saving must not reopen the panel
     setActing(true); setActionError(null);
     try {
       await api.services.update(item.id, { is_active: item.status === 'inactive' });
-      await afterChange(item.number, item.status === 'inactive' ? `${item.number} is switched on.` : `${item.number} is switched off.`);
+      await afterChange(item.number, item.status === 'inactive' ? `${item.number} is switched on.` : `${item.number} is switched off.`, { closedBefore });
     } catch { setActionError('The change could not be saved. Please try again.'); } finally { setActing(false); }
   }
   async function remove() {
@@ -276,11 +276,12 @@ export function TestNumberPanel({ open, initial = '', onClose, onTested = () => 
 
   async function run(v) {
     const bad = numberInputError(v);
-    if (bad) { guard.next(); setBusy(false); setError(bad); setResult(null); onTested(null); return; }
+    // The actions still follow the typed number: a registry number may hold letters that Test cannot check.
+    onTested(String(v).replace(/\s+/g, '') || null);
+    if (bad) { guard.next(); setBusy(false); setError(bad); setResult(null); return; }
     const token = guard.next();
     setBusy(true);
     setError(null);
-    onTested(String(v).replace(/\s+/g, ''));
     try {
       const r = await api.pbx.explain(v);
       if (guard.isCurrent(token)) setResult(r);
