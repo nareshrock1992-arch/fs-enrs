@@ -432,7 +432,10 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   const ownRule = (e) => Boolean(e) && e.name === `enrs_ivr_${number}` && platformHandoff(e) === 'IVR';
   // An active IVR number with no FS-ENRS rule anywhere yet (added or changed, not deployed): when another rule answers
   // it, the step left is still the deploy, which only then creates the rule.
-  const notDeployed = registry?.status !== 'inactive' && dest?.kind === 'IVR' &&
+  // Only claimed when the server check was complete (an incomplete read could miss an existing rule) and the IVR still
+  // exists (a deploy cannot help a number whose IVR is gone).
+  const notDeployed = !['inactive', 'incomplete'].includes(registry?.status) && dest?.kind === 'IVR' && Boolean(dest.name) &&
+    routingGaps(inspection).length === 0 &&
     !(inspection.contexts || []).some((c) => (c.entries || []).some(ownRule));
   const DEPLOY_NOTE = 'The IVR for this number is not deployed yet: deploy it on the Deployment page so the phone system ' +
     'gets a rule for it. If another rule still answers first after that, ask your platform administrator.';

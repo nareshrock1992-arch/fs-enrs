@@ -201,6 +201,12 @@ describe('explainNumber — platform numbers', () => {
     expect(notes(ta)).not.toMatch(/Ask your platform administrator to check the phone system/);
     const sa = explainNumber({ number: '1333', registry, inspection, platform: true });
     expect(notes(sa)).toMatch(/not deployed yet/);
+    // the server check was not complete: an existing rule may have been missed, so no "not deployed" claim
+    const partial = { ...inspection, incompleteReasons: [{ code: 'include_unreadable', detail: 'A file could not be read.' }] };
+    expect(notes(explainNumber({ number: '1333', registry, inspection: partial, platform: false }))).not.toMatch(/not deployed/);
+    // the IVR is gone: choose a new destination, not deploy
+    const gone = reg({ number: '1333', ivr_name: null });
+    expect(notes(explainNumber({ number: '1333', registry: gone, inspection, platform: false }))).not.toMatch(/not deployed/);
     // switched off: says so (lab check), no deploy advice
     const off = notes(explainNumber({ number: '1333', registry: reg({ number: '1333', is_active: false }), inspection, platform: false }));
     expect(off).toMatch(/switched off on the platform; another rule on the phone system still answers it/);
