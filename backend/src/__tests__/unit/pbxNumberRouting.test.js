@@ -479,6 +479,19 @@ describe('lab check: a rule that cannot be evaluated may take the call first', (
     expect(text(sa)).toMatch(/zz_secret_mixed.*trunk “zz_carrier”/);
   });
 
+  it('FreeSWITCH review: a continuing rule that transfers counts; a literal ENUM transfer is not followed as XML', async () => {
+    const CONT = '<extension name="zz_cont" continue="true"><condition field="$' + '{strftime(%H)}" expression="^0[0-6]$"/>' +
+      `<condition field="destination_number" expression="^(.*)$">${act('transfer', '$1 enum')}</condition></extension>`;
+    const { inspection } = await inspect({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + CONT + ACK) });
+    const r = explainNumber({ number: '7999', registry: null, inspection, platform: true });
+    expect(text(r)).toMatch(/The rule “zz_cont” may take the call first/);
+    const LIT = ext('to_enum', '^5000$', act('transfer', '5000 enum'));
+    const { inspection: i2 } = await inspect({ ...ANSWERS, 'xml_locate dialplan': section(GLOBAL + LIT + ACK) });
+    const r2 = explainNumber({ number: '5000', registry: null, inspection: i2, platform: true });
+    expect(r2.determinate).toBe(false);
+    expect(text(r2)).toMatch(/ENUM number lookup/);
+  });
+
   it('describes a transfer to the ENUM dialplan in words', () => {
     expect(describeActions([{ application: 'transfer', data: '$1 enum' }])).toEqual(['hands the call to an ENUM number lookup (the call ends if nothing is found)']);
     expect(describeActions([{ application: 'transfer', data: '1222 XML default' }])).toEqual(['passes the call on to 1222']);

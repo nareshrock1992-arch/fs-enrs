@@ -189,7 +189,8 @@ function destinationFails(e, number) {
  * the call goes to the ENUM lookup, not to the later rule.
  */
 export function mayTakeCallFirst(e, number) {
-  if (String(e.continue) === 'true' || !(e.actions || []).some((a) => !isHarmlessApp(a))) return false;
+  const transfers = (e.actions || []).some((a) => TRANSFER_APPS.has(appOf(a)));
+  if ((String(e.continue) === 'true' && !transfers) || !(e.actions || []).some((a) => !isHarmlessApp(a))) return false;
   const dest = (e.conditions || []).filter((c) => c.field === 'destination_number');
   return dest.length > 0 && !destinationFails(e, number);
 }
@@ -210,7 +211,7 @@ function transferOf(e, context) {
   const t = String(a.data ?? '').trim().split(/\s+/).filter((x) => x && !x.startsWith('-'));
   const dialplan = t[1] ?? 'XML';
   const ctx = t[2] ?? context;
-  return { app: appOf(a), dest: t[0] ?? '', context: ctx, dynamic: /\$/.test(`${t[0] ?? ''} ${ctx}`) || !t[0] || !/^(xml|enum)$/i.test(dialplan) };
+  return { app: appOf(a), dest: t[0] ?? '', context: ctx, dynamic: /\$/.test(`${t[0] ?? ''} ${ctx}`) || !t[0] || !/^xml$/i.test(dialplan) };
 }
 
 /** Actions that handle the call (anything but set/log-style ones). */
@@ -469,7 +470,7 @@ export function explainNumber({ number, registry = null, inspection = null, insp
       : (first.actions || []).filter((a) => platformHandoff({ actions: [a] })));
     step(`${platform ? `The rule ${quote(first.name)}` : 'A rule on the phone system'} may take the call first, depending on ` +
       `${platform ? 'a setting of the server or the call that cannot be checked here' : 'the server or the call'}` +
-      `${does.length ? `: it ${join(does)}` : ''}.${t ? ' Only when it does not apply:' : ''}`);
+      `${does.length ? `: it ${join(does)}` : ''}.${t ? ' Only when it does not apply:' : ' If it does not apply:'}`);
   }
 
   if (!t) {
