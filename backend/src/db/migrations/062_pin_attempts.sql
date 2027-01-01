@@ -1,7 +1,9 @@
--- Migration 062: wrong-PIN counting and lockout for ENS / ERS services — W0 PR-A (owner-approved 2026-12-28,
+-- Migration 062: wrong-PIN counting and lockout for the ENS operator PIN — W0 PR-A (owner-approved 2026-12-28,
 -- "Approve PR-A").
 --
--- Plan: FS-ENGINEERING/feature-briefs/pbx-w0-pr-a-pin-security.md §5 (blockers B-1, B-2, B-9).
+-- Plan: FS-ENGINEERING/feature-briefs/pbx-w0-pr-a-pin-security.md §5 (blocker B-1). Blockers B-2 / B-9 (ERS PIN,
+-- ERS caller check) were superseded by the owner decision of 2026-12-31: ERS invocation is open to anyone and never
+-- writes here. 'ERS' stays allowed in service_type only so the table shape does not depend on that product rule.
 --
 -- ADDITIVE ONLY: one new table, no change to any existing table or row.
 --   pin_attempts — one row per explicit wrong PIN (outcome FAILED), one row per lockout (outcome LOCKOUT, with

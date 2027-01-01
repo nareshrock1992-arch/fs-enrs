@@ -31,7 +31,7 @@ Response 200:
     "name": "Fire Alarm ENS",
     "blast_clid": "9995",       // shown on recipient phone
     "reply_clid": "9996",       // recipient dials back to replay
-    "pin": "1234",              // null = no PIN required
+    "pin_required": true,       // the PIN itself is never returned; Lua asks for it and checks it via /ens/verify-pin
     "retry_count": 2,
     "max_concurrent": 50,       // 0 = auto-detect from FS
     "recording_retention_hours": 24,

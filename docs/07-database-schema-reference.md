@@ -873,7 +873,7 @@ Configuration profile for one ERS service (emergency conference bridge). Control
 | `organization_id` | `INT` | NO | — | FK → `organizations(id)` ON DELETE CASCADE |
 | `name` | `VARCHAR(128)` | NO | — | — |
 | `description` | `TEXT` | YES | `NULL` | — |
-| `pin` | `VARCHAR(32)` | YES | `NULL` | If set, callers must enter this PIN. Never returned to Lua. |
+| `pin` | `VARCHAR(32)` | YES | `NULL` | Stored only. Never asked when someone reports an emergency: anyone can start an ERS emergency (owner decision 2026-12-31). Never returned by the API or to Lua. |
 | `primary_bridge_number` | `VARCHAR(32)` | YES | `NULL` | STATIC conference room name for primary tier. |
 | `secondary_bridge_number` | `VARCHAR(32)` | YES | `NULL` | STATIC conference room name for secondary tier. |
 | `conference_profile` | `VARCHAR(64)` | NO | `'default'` | FreeSWITCH conference profile name. |
@@ -893,7 +893,7 @@ Configuration profile for one ERS service (emergency conference bridge). Control
 | `retry_ring_count` | `INT` | NO | `3` | Number of ring attempts per responder dial. |
 | `retry_ring_interval` | `INT` | NO | `30` | Seconds between ring retry attempts. |
 | `allow_rejoin` | `BOOLEAN` | NO | `true` | Allow responders to rejoin after leaving. |
-| `cli_authentication` | `BOOLEAN` | NO | `false` | Verify caller identity against tier contact list before admitting. |
+| `cli_authentication` | `BOOLEAN` | NO | `false` | Stored only; not applied. It never restricts who can start an ERS emergency (owner decision 2026-12-31). |
 | `primary_retry_count` | `INT` | NO | `3` | Retry count for primary tier responders. |
 | `primary_retry_interval_sec` | `INT` | NO | `30` | — |
 | `secondary_retry_count` | `INT` | NO | `3` | — |

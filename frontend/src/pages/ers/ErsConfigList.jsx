@@ -192,7 +192,6 @@ export default function ErsConfigList() {
     [contacts, form.organization_id]
   );
 
-
   async function handleSave() {
     if (pinError(form.pin)) { setError(pinError(form.pin)); return; }
     setSaving(true); setError('');
