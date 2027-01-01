@@ -143,13 +143,19 @@ export function evaluateNumber(entries, number) {
   return { determinate: true, matches };
 }
 
-/** PBX REL-1: the parts of a parsed entry needed to evaluate a number (no anti-actions, no parser ids). */
+/**
+ * PBX REL-1: the parts of a parsed entry needed to evaluate a number (no parser ids). Anti-actions are kept: a failed
+ * condition that has them runs them, and the search stops there unless the entry continues.
+ */
 function routingView(ext) {
   const conds = ext.conditions || [];
+  const act = (a) => ({ application: String(a.application ?? ''), data: a.data ?? '' });
   return {
     conditions: conds.map((c) => ({ field: c.field ?? null, expression: c.expression ?? null, break: c.break ?? null,
+      antiActions: (c.antiActions || []).length,
       ...(Object.keys(c.attrs || {}).length ? { attrs: { ...c.attrs } } : {}) })),
-    actions: conds.flatMap((c) => (c.actions || []).map((a) => ({ application: String(a.application ?? ''), data: a.data ?? '' }))),
+    actions: conds.flatMap((c) => (c.actions || []).map(act)),
+    antiActions: conds.flatMap((c) => (c.antiActions || []).map(act)),
   };
 }
 

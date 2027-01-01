@@ -43,17 +43,18 @@ export const NUMBER_RE = /^\+?[0-9*#]{1,31}$/;
 
 /** The destination of a registry row: which service, its name, and whether it still exists. */
 export function destinationOf(r) {
+  // The deployment generates the IVR rule for any number bound to an IVR, whatever its type: it goes to that IVR.
+  if (r.ivr_flow_id && r.ivr_name) return { kind: 'IVR', id: r.ivr_flow_id, name: r.ivr_name };
   const kind = KINDS.includes(r.type) ? r.type : 'IVR';
-  const pick = {
+  const [id, name] = {
     IVR: [r.ivr_flow_id, r.ivr_name],
     ENS: [r.ens_configuration_id, r.ens_name],
     ERS: [r.ers_configuration_id, r.ers_name],
     REJOIN: [r.ers_configuration_id, r.ers_name],
     OPEN_ACCESS: [r.ers_configuration_id, r.ers_name],
   }[kind];
-  // An IVR-bound number of another type (older rows) still goes to its IVR first (the generated dialplan entry).
-  const [id, name] = r.ivr_flow_id && kind !== 'IVR' && !pick[1] ? [r.ivr_flow_id, r.ivr_name] : pick;
-  return { kind, id: id ?? null, name: name ?? null };
+  // No name = the configuration is gone or belongs to another tenant: its id is not shown either.
+  return { kind, id: name ? id ?? null : null, name: name ?? null };
 }
 
 /** Registry row (emergency_numbers joined to names) → list item. */
@@ -144,11 +145,36 @@ export function routingGaps(inspection) {
 }
 
 // ── Evaluation ────────────────────────────────────────────────────────────────
+//
+// FreeSWITCH's XML dialplan, as far as it can be worked out without a call: entries in order, conditions AND-ed
+// (break="on-false"), first matching entry wins unless it continues. Anything that depends on the call (time, caller,
+// variables), anti-actions, other break modes and regular expressions that FreeSWITCH (PCRE) and JavaScript read
+// differently make the answer "not determinate"; the walk then goes on as if that entry did not apply, and says so.
+
+// Applications that only set or log things: a continuing entry that runs nothing else cannot change where a call goes.
+const HARMLESS_APPS = new Set(['set', 'export', 'unset', 'log', 'info', 'hash', 'db', 'set_global', 'sleep', 'answer',
+  'pre_answer', 'ring_ready', 'event', 'set_zombie_exec', 'sched_hangup', 'multiset', 'push', 'set_user', 'set_profile_var']);
+// FreeSWITCH's stock loop guard ("unloop") only acts on a call that is already looping back into itself.
+const LOOP_GUARD_FIELDS = new Set(['${unroll_loops}', '${sip_looped_call}']);
+// Written the same in PCRE and JavaScript but meaning something else (or nothing) in JavaScript.
+const PCRE_ONLY = /\\[AZzG]|\[\[:|\$\{|^\/.*\/[a-z]*$|\(\?[imsx]/;
+const TRANSFER_APPS = new Set(['transfer', 'execute_extension']);
+const MAX_HOPS = 5;
+
+const appOf = (a) => String(a?.application || '').toLowerCase();
+const isHarmlessApp = (a) => HARMLESS_APPS.has(appOf(a));
+
+/** The entry can change nothing for this call: a continuing set/log entry, or the stock loop guard. */
+function harmlessEntry(e) {
+  const nonDest = (e.conditions || []).filter((c) => c.field !== 'destination_number');
+  if (nonDest.length && nonDest.every((c) => LOOP_GUARD_FIELDS.has(c.field))) return true;
+  return String(e.continue) === 'true' && [...(e.actions || []), ...(e.antiActions || [])].every(isHarmlessApp);
+}
 
 /** True when a plain destination_number condition of the entry certainly does not match (the entry cannot run). */
 function destinationFails(e, number) {
   for (const c of e.conditions || []) {
-    if (c.field !== 'destination_number' || !c.expression || (c.break && c.break !== 'on-false')) continue;
+    if (c.field !== 'destination_number' || !c.expression || PCRE_ONLY.test(c.expression)) continue;
     let re;
     try { re = new RegExp(c.expression); } catch { continue; }
     if (!re.test(number)) return true;
@@ -156,66 +182,143 @@ function destinationFails(e, number) {
   return false;
 }
 
+/** Why this entry cannot be evaluated statically (null = it can). */
+function unevaluable(e) {
+  const conds = e.conditions || [];
+  if (conds.some((c) => c.expression && PCRE_ONLY.test(c.expression))) return 'pcre';
+  if (conds.some((c) => c.antiActions > 0)) return 'anti-actions';
+  if (conds.some((c) => c.break && c.break !== 'on-false')) return 'break';
+  return null;
+}
+
+/** First static transfer (transfer / execute_extension) of an entry: { dest, context, dynamic }. */
+function transferOf(e, context) {
+  const a = (e.actions || []).find((x) => TRANSFER_APPS.has(appOf(x)));
+  if (!a) return null;
+  const t = String(a.data ?? '').trim().split(/\s+/).filter((x) => x && !x.startsWith('-'));
+  const dialplan = t[1] ?? 'XML';
+  const ctx = t[2] ?? context;
+  return { dest: t[0] ?? '', context: ctx, dynamic: /\$/.test(`${t[0] ?? ''} ${ctx}`) || !t[0] || !/^(xml|enum)$/i.test(dialplan) };
+}
+
+/** Actions that handle the call (anything but set/log-style ones). */
+const handlesCall = (e) => (e.actions || []).some((a) => !isHarmlessApp(a));
+
 /**
- * Where a number goes in one context, in FreeSWITCH's order. Built on evaluateNumber, one entry at a time, so an
- * entry that depends on call data (time of day, caller, variables) is noted as a caveat and the walk goes on as if
- * it did not apply — the answer is then not determinate, and says so.
- * @returns {{ matches: object[], final: object|null, caveats: object[] }}
+ * Where a number goes in one context, in FreeSWITCH's order.
+ * @returns {{ matches: object[], final: object|null, caveats: object[], early: object[] }}
+ *   early = continuing entries that already handle the call (bridge, script…) before the final one
  */
 export function routeInContext(entries, number) {
   const matches = [];
   const caveats = [];
+  const early = [];
   for (const e of entries || []) {
-    if (e.enabled === false || destinationFails(e, number)) continue;
+    if (e.enabled === false) continue;
+    const odd = unevaluable(e);
+    if (!odd && destinationFails(e, number)) continue;
+    if (odd) { if (!harmlessEntry(e)) caveats.push(e); continue; }
     const r = evaluateNumber([e], number);
-    if (!r.determinate) { caveats.push(e); continue; }
+    if (!r.determinate) { if (!harmlessEntry(e)) caveats.push(e); continue; }
     if (!r.matches.length) continue;
     matches.push(e);
-    if (String(e.continue) !== 'true') return { matches, final: e, caveats };
+    const transfer = (e.actions || []).some((a) => TRANSFER_APPS.has(appOf(a)));
+    if (String(e.continue) === 'true' && !transfer) { if (handlesCall(e)) early.push(e); continue; }
+    if (!(e.actions || []).length) continue;            // a match without actions does not stop the search
+    return { matches, final: e, caveats, early };
   }
-  return { matches, final: null, caveats };
+  return { matches, final: null, caveats, early };
 }
 
-/** Phones' contexts first (the directory's user_context), then the other reachable ones. */
-function orderedContexts(inspection) {
-  const list = usableContexts(inspection);
-  const phone = (c) => /phone directory/.test(String(c.referencedBy ?? '')) || c.name === 'default';
-  return [...list.filter(phone), ...list.filter((c) => !phone(c))];
+/** Contexts a call really starts in: from phones (directory user_context) and from SIP profiles (trunks). */
+export function startContexts(inspection) {
+  const all = inspection?.contexts || [];
+  const referenced = all.filter((c) => c.referencedBy);
+  if (!referenced.length) {
+    const phone = all.find((c) => c.name === 'default') || all[0] || null;
+    return { phone, outside: null, known: false };
+  }
+  const phones = referenced.filter((c) => /phone directory/.test(c.referencedBy));
+  const trunks = referenced.filter((c) => /SIP profile/.test(c.referencedBy) && !phones.includes(c));
+  const phone = phones.find((c) => c.name === 'default') || phones[0] || null;
+  const outside = trunks[0] || null;
+  return { phone: phone || outside, outside: phone ? outside : null, known: true };
 }
 
-/** First context where the number reaches a final entry; else the first with any match or caveat. */
+/**
+ * The route of a number from one starting context, following static transfers (at most MAX_HOPS).
+ * @returns {{ hops: {context, matches, final, caveats, early}[], terminal: object|null, context: string|null,
+ *             unfollowed: null|{dest, context} }}
+ */
+export function followRoute(inspection, startName, number) {
+  const byName = new Map((inspection?.contexts || []).map((c) => [c.name, c]));
+  const hops = [];
+  let ctxName = startName;
+  let num = number;
+  for (let i = 0; i <= MAX_HOPS && ctxName; i++) {
+    const ctx = byName.get(ctxName);
+    if (!ctx) return { hops, terminal: null, context: ctxName, unfollowed: { dest: num, context: ctxName } };
+    const r = routeInContext(ctx.entries, num);
+    hops.push({ context: ctxName, ...r });
+    if (!r.final) return { hops, terminal: null, context: ctxName, unfollowed: null };
+    const t = transferOf(r.final, ctxName);
+    if (!t) return { hops, terminal: r.final, context: ctxName, unfollowed: null };
+    if (t.dynamic || !byName.has(t.context) || i === MAX_HOPS) {
+      return { hops, terminal: r.final, context: ctxName, unfollowed: { dest: t.dest, context: t.context } };
+    }
+    ctxName = t.context;
+    num = t.dest;
+  }
+  return { hops, terminal: null, context: ctxName, unfollowed: null };
+}
+
+/** Back-compat helper (tests): the route from the phones' context. */
 export function routeNumber(inspection, number) {
-  let fallback = null;
-  for (const ctx of orderedContexts(inspection)) {
-    const r = routeInContext(ctx.entries, number);
-    if (r.final) return { context: ctx.name, ...r };
-    if (!fallback && (r.matches.length || r.caveats.length)) fallback = { context: ctx.name, ...r };
-  }
-  return fallback || { context: null, matches: [], final: null, caveats: [] };
+  const start = startContexts(inspection).phone;
+  const r = followRoute(inspection, start?.name ?? null, number);
+  const last = r.hops.at(-1) || { matches: [], caveats: [] };
+  return { context: r.context, matches: last.matches, final: r.terminal, caveats: r.hops.flatMap((h) => h.caveats) };
 }
 
 // ── Plain words ───────────────────────────────────────────────────────────────
 
 const quote = (s) => `“${s}”`;
+const baseName = (f) => String(f ?? '').split(/[\\/]/).pop();
+
+/** Which FS-ENRS service a rule hands the call to through its own scripts: 'IVR' | 'ERS' | 'ENS' | null. */
+export function platformHandoff(entry) {
+  for (const a of entry?.actions || []) {
+    if (appOf(a) !== 'lua') continue;
+    const file = baseName(String(a.data ?? '').trim().split(/\s+/)[0]);
+    if (file === 'ivr_executor.lua') return 'IVR';
+    if (/^ers_[\w-]*\.lua$/i.test(file)) return 'ERS';
+    if (/^ens_[\w-]*\.lua$/i.test(file)) return 'ENS';
+  }
+  return null;
+}
+const SERVICE_OF_KIND = { IVR: 'IVR', ENS: 'ENS', ERS: 'ERS', REJOIN: 'ERS', OPEN_ACCESS: 'ERS' };
 
 /** What an entry does with the call, in a few words (no raw dial strings). */
 export function describeActions(actions = []) {
   const out = [];
   for (const a of actions) {
-    const app = String(a.application || '').toLowerCase();
+    const app = appOf(a);
     const data = String(a.data ?? '').trim();
     let t = null;
     if (app === 'lua') {
-      const file = data.split(/\s+/)[0] || '';
-      t = /ivr_executor\.lua$/.test(file) ? 'runs the FS-ENRS IVR'
-        : /^ens_/.test(file) ? 'runs the FS-ENRS broadcast script'
-        : /^ers_/.test(file) ? 'runs the FS-ENRS emergency response script'
+      const file = baseName(data.split(/\s+/)[0] || '');
+      t = file === 'ivr_executor.lua' ? 'runs the FS-ENRS IVR'
+        : /^ens_/i.test(file) ? 'runs the FS-ENRS broadcast script'
+        : /^ers_/i.test(file) ? 'runs the FS-ENRS emergency response script'
         : 'runs a script';
     } else if (app === 'bridge') {
       const gw = /sofia\/gateway\/([^/\s]+)\//.exec(data);
-      const user = /^user\/([^@\s,|]+)/.exec(data);
-      t = gw ? `sends the call out through trunk ${quote(gw[1])}` : user ? `rings phone ${user[1]}` : 'connects the call to another line';
-    } else if (app === 'transfer' || app === 'execute_extension') {
+      const user = /^(?:\{[^}]*\})?user\/([^@\s,|]+)/.exec(data);
+      t = /loopback\//.test(data) ? 'passes the call back into the dialplan'
+        : gw ? `sends the call out through trunk ${quote(gw[1])}`
+        : user ? (/\$/.test(user[1]) ? 'rings the dialled phone' : `rings phone ${user[1]}`)
+        : 'connects the call to another line';
+    } else if (TRANSFER_APPS.has(app)) {
       const dest = data.split(/\s+/).filter((x) => !x.startsWith('-'))[0];
       t = dest && !/\$/.test(dest) ? `passes the call on to ${dest}` : 'passes the call on';
     } else if (app === 'conference') t = 'puts the caller into a conference room';
@@ -224,8 +327,9 @@ export function describeActions(actions = []) {
     else if (app === 'ivr') t = 'plays a voice menu';
     else if (app === 'callcenter') t = 'puts the caller in a contact-centre queue';
     else if (app === 'hangup') t = 'ends the call';
+    else if (app === 'deflect' || app === 'redirect') t = 'sends the call back to the caller\'s system';
     else if (['socket', 'httapi', 'system', 'bgsystem'].includes(app)) t = 'hands the call to an outside program';
-    else if (['answer', 'set', 'export', 'sleep', 'log', 'info', 'pre_answer', 'ring_ready', 'unset', 'hash', 'db'].includes(app)) continue;
+    else if (HARMLESS_APPS.has(app)) continue;
     else if (app) t = `runs the ${app} application`;
     if (t && !out.includes(t)) out.push(t);
     if (out.length >= 3) break;
@@ -246,9 +350,27 @@ export function destinationWords(d) {
 function flowUuidOf(entry) {
   for (const a of entry?.actions || []) {
     const m = /^enrs_flow_uuid=([0-9a-f-]{36})$/i.exec(String(a.data ?? '').trim());
-    if (String(a.application).toLowerCase() === 'set' && m) return m[1].toLowerCase();
+    if (appOf(a) === 'set' && m) return m[1].toLowerCase();
   }
   return null;
+}
+
+/** A rule FS-ENRS manages or that hands the call to an FS-ENRS script. */
+const isPlatformRule = (e) => Boolean(e) && (PLATFORM_OWNERS.has(e.owner) || Boolean(platformHandoff(e)));
+
+/** One line for the route from outside lines (trunks). */
+function outsideLine(route, platform, registry) {
+  const ctx = platform && route.start ? ` (${quote(route.start)})` : '';
+  const t = route.terminal;
+  if (!t) return `From outside lines${ctx}: no rule answers this number, so outside callers cannot reach it${route.unfollowed ? ' as far as could be checked' : ''}.`;
+  if (isPlatformRule(t)) {
+    const svc = platformHandoff(t);
+    const passed = route.hops.length > 1 ? 'is passed on and ' : '';
+    return `From outside lines${ctx}: the call ${passed}reaches ${platform ? `the rule ${quote(t.name)}, which ` : 'a rule that '}${svc ? `hands it to FS-ENRS${registry && SERVICE_OF_KIND[registry.destination?.kind] === svc ? '' : ` (${svc})`}` : 'belongs to FS-ENRS'}.`;
+  }
+  return platform
+    ? `From outside lines${ctx}: the rule ${quote(t.name)} answers the call (${describeActions(t.actions).join(', ') || 'set up on the server'}).`
+    : 'From outside lines: another rule on the phone system answers the call.';
 }
 
 /**
@@ -266,6 +388,7 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   const notices = [];
   const step = (text) => steps.push({ text });
   const dest = registry?.destination;
+  const kindService = SERVICE_OF_KIND[dest?.kind] ?? null;
 
   if (!platform && !registry) {
     return { number, found: false, determinate: true, verdict: 'not_found',
@@ -275,12 +398,12 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   if (registry) {
     const where = registry.tenant?.name && platform ? ` for ${registry.tenant.name}` : '';
     step(`The number is set up on the platform${where}: calls go to ${destinationWords(dest)}.`);
-    if (registry.status === 'inactive') notices.push('This number is switched off on the platform, so the platform does not answer it.');
     if (registry.status === 'incomplete') notices.push('The service this number points to no longer exists. Choose a new destination for it.');
   }
 
   // FreeSWITCH could not be asked: say what the platform has, and that the server was not checked.
   if (!inspection) {
+    if (registry?.status === 'inactive') notices.push('This number is switched off on the platform.');
     notices.push(`The phone system could not be checked right now${inspectorError ? ` (${inspectorError})` : ''}. ` +
       'This is what the platform has set up; whether calls really arrive there was not checked.');
     return { number, found: Boolean(registry), determinate: false, verdict: 'unchecked',
@@ -288,83 +411,143 @@ export function explainNumber({ number, registry = null, inspection = null, insp
       steps, notices };
   }
 
-  const route = routeNumber(inspection, number);
-  const final = route.final;
-  const visible = (e) => platform || PLATFORM_OWNERS.has(e.owner);
+  const starts = startContexts(inspection);
+  const route = { start: starts.phone?.name ?? null, ...followRoute(inspection, starts.phone?.name ?? null, number) };
+  const visible = (e) => platform || isPlatformRule(e);
+  let determinate = starts.known;
   let verdict;
   let summary;
+  const fromPhones = starts.outside ? ' from phones on this server' : '';
 
-  // Entries that ran before the final one and let the call continue.
-  for (const e of route.matches.filter((m) => m !== final)) {
-    if (!visible(e)) { step('A rule on the phone system looks at the call first and lets it continue.'); continue; }
-    const does = describeActions(e.actions);
-    step(`The rule ${quote(e.name)} looks at the call first${does.length ? ` (${join(does)})` : ''} and lets it continue.`);
-  }
+  // Each hop: continuing rules first, then the rule that passes the call on.
+  route.hops.forEach((h, i) => {
+    const ctxWords = platform ? ` in its call rules for ${quote(h.context)}` : '';
+    for (const e of h.matches.filter((m) => m !== h.final)) {
+      if (!visible(e)) { step('A rule on the phone system looks at the call first and lets it continue.'); continue; }
+      const does = describeActions(e.actions);
+      step(`The rule ${quote(e.name)} looks at the call first${does.length ? ` (${join(does)})` : ''} and lets it continue.`);
+    }
+    if (h.early.length) {
+      determinate = false;
+      notices.push(platform
+        ? `The rule${h.early.length > 1 ? 's' : ''} ${h.early.map((e) => quote(e.name)).join(', ')} may already handle the call and then let it continue; what happens after that depends on the call.`
+        : 'A rule on the phone system may already handle the call before the rule below; what happens then depends on the call.');
+    }
+    if (h.final && i < route.hops.length - 1) {
+      const next = route.hops[i + 1];
+      step(visible(h.final)
+        ? `FreeSWITCH finds the rule ${quote(h.final.name)}${ctxWords}; it passes the call on${platform ? ` to ${quote(next.context)}` : ''}.`
+        : 'A rule on the phone system passes the call on to another set of rules.');
+    }
+  });
 
-  if (!final) {
+  const t = route.terminal;
+  const tCtx = platform && route.context ? ` in its call rules for ${quote(route.context)}` : '';
+
+  if (!t) {
     if (registry) {
-      verdict = 'not_routed';
-      step('FreeSWITCH has no rule for this number, so calls to it do not reach the platform.');
-      summary = `Calls to ${number} do not reach ${destinationWords(dest)}.`;
-      notices.push(dest?.kind === 'IVR'
+      verdict = registry.status === 'inactive' ? 'inactive' : 'not_routed';
+      step(fromPhones
+        ? `FreeSWITCH has no rule for this number${fromPhones}, so those calls do not reach the platform.`
+        : 'FreeSWITCH has no rule for this number, so calls to it do not reach the platform.');
+      summary = `Calls to ${number}${fromPhones} do not reach ${destinationWords(dest)}.`;
+      if (registry.status === 'inactive') notices.push('This number is switched off on the platform, and the phone system has no rule for it.');
+      else notices.push(dest?.kind === 'IVR'
         ? 'Deploy the IVR on the Deployment page to create the rule.'
-        : 'No rule on the phone system sends this number to the platform yet.');
+        : `The phone system needs a rule that hands this number to the FS-ENRS ${kindService === 'ENS' ? 'broadcast' : 'emergency response'} script. Ask your platform administrator.`);
+    } else if (starts.outside && followRoute(inspection, starts.outside.name, number).terminal) {
+      // Not listed and not answered from phones, but outside lines do reach a rule (shown in the outside step).
+      verdict = 'server';
+      summary = `${number} is not set up on the platform. Calls from phones on this server are not answered; calls from outside lines are handled on the server (see below).`;
     } else {
       verdict = 'not_found';
       summary = 'This number is not set up on the platform, and no rule on the phone system answers it.';
     }
-  } else if (PLATFORM_OWNERS.has(final.owner)) {
-    const ctxWords = platform && route.context ? ` in its call rules for ${quote(route.context)}` : '';
-    step(`FreeSWITCH finds the rule ${quote(final.name)}${ctxWords}; FS-ENRS created it.`);
-    const flowUuid = flowUuidOf(final);
-    if (registry && dest?.kind === 'IVR' && flowUuid && registry.flowUuid && flowUuid !== String(registry.flowUuid).toLowerCase()) {
+  } else if (isPlatformRule(t)) {
+    const svc = platformHandoff(t);
+    const generatedByUs = PLATFORM_OWNERS.has(t.owner);
+    const staleIvrRule = !generatedByUs && /^enrs_ivr_/.test(t.name) && svc === 'IVR';
+    const who = generatedByUs || staleIvrRule ? 'FS-ENRS created it' : 'it was set up on the server and hands the call to FS-ENRS';
+    // Tenant admins see the name only of rules FS-ENRS itself created (enrs_ivr_<their number>).
+    step(platform || generatedByUs || staleIvrRule
+      ? `FreeSWITCH finds the rule ${quote(t.name)}${tCtx}; ${who}.`
+      : `FreeSWITCH finds a rule that hands the call to FS-ENRS${svc ? ` (${svc === 'IVR' ? 'the IVR' : svc})` : ''}.`);
+    const flowUuid = flowUuidOf(t);
+    if (registry?.status === 'inactive') {
+      verdict = 'inactive';
+      summary = `${number} is switched off on the platform, but the phone system still sends its calls to FS-ENRS.`;
+      notices.push(svc === 'IVR'
+        ? 'Deploy again on the Deployment page so the phone system stops answering this number.'
+        : 'Callers will reach FS-ENRS, which finds no active service for this number.');
+    } else if (registry && svc && kindService && svc !== kindService) {
+      verdict = 'out_of_date';
+      step(`That rule starts the FS-ENRS ${svc === 'IVR' ? 'IVR' : svc} service, but this number is set up for ${destinationWords(dest)}.`);
+      notices.push(svc === 'IVR' ? 'Deploy again on the Deployment page so the phone system uses the setup chosen here.'
+        : 'Ask your platform administrator to check which rule should answer this number.');
+      summary = `Calls to ${number}${fromPhones} reach a different FS-ENRS service than ${destinationWords(dest)}.`;
+    } else if (registry && dest?.kind === 'IVR' && flowUuid && registry.flowUuid && flowUuid !== String(registry.flowUuid).toLowerCase()) {
       verdict = 'out_of_date';
       step('That rule starts a different IVR than the one this number is set up for.');
       notices.push('Deploy again on the Deployment page so the phone system uses the IVR chosen here.');
-      summary = `Calls to ${number} reach an older IVR setup, not ${destinationWords(dest)}.`;
+      summary = `Calls to ${number}${fromPhones} reach an older IVR setup, not ${destinationWords(dest)}.`;
     } else if (registry && dest?.kind === 'IVR' && flowUuid) {
       verdict = 'ok';
       const v = registry.version ? ` (published version ${registry.version})` : '';
       step(`The IVR ${quote(dest.name || 'unnamed')}${v} answers the call.`);
-      summary = `Calls to ${number} go to ${destinationWords(dest)}.`;
+      summary = `Calls to ${number}${fromPhones} go to ${destinationWords(dest)}.`;
     } else if (registry) {
       verdict = 'ok';
-      const does = describeActions(final.actions);
+      const does = describeActions(t.actions);
       step(`The rule ${does.length ? join(does) : 'hands the call to the platform'}, which answers with ${destinationWords(dest)}.`);
-      summary = `Calls to ${number} go to ${destinationWords(dest)}.`;
+      summary = `Calls to ${number}${fromPhones} go to ${destinationWords(dest)}.`;
     } else {
-      verdict = 'ok';
-      const does = describeActions(final.actions);
+      verdict = 'unlisted';
+      const does = describeActions(t.actions);
       if (does.length) step(`The rule ${join(does)}.`);
-      summary = `Calls to ${number} are handled by an FS-ENRS rule, but the number is not in the platform's list.`;
+      summary = `Calls to ${number} reach FS-ENRS, but the number is not in the platform's list, so FS-ENRS has nothing to answer with.`;
     }
   } else if (!platform) {
     verdict = 'shadowed';
     step('Another rule on the phone system answers this number first.');
-    summary = `Calls to ${number} do not reach ${destinationWords(dest)}.`;
+    summary = `Calls to ${number}${fromPhones} do not reach ${destinationWords(dest)}.`;
     notices.push('Ask your platform administrator to check the phone system for this number.');
   } else {
-    const who = OWNER_WORDS[final.owner] || OWNER_WORDS[OWNER.CUSTOMER];
-    const ctxWords = route.context ? ` in its call rules for ${quote(route.context)}` : '';
-    step(`FreeSWITCH finds the rule ${quote(final.name)}${ctxWords}. It was set up by ${who}, not by the platform, and is read-only here.`);
-    const does = describeActions(final.actions);
+    const who = OWNER_WORDS[t.owner] || OWNER_WORDS[OWNER.CUSTOMER];
+    step(`FreeSWITCH finds the rule ${quote(t.name)}${tCtx}. It was set up by ${who}, not by the platform, and is read-only here.`);
+    const does = describeActions(t.actions);
     if (does.length) step(`That rule ${join(does)}.`);
     if (registry) {
       verdict = 'shadowed';
-      summary = `Calls to ${number} are answered by a server rule, not by ${destinationWords(dest)}.`;
-      notices.push('A rule on the server answers this number before the platform does. Remove or change that rule on the server if the platform should answer.');
+      summary = `Calls to ${number}${fromPhones} are answered by a server rule, not by ${destinationWords(dest)}.`;
+      notices.push('A rule set up on the server answers this number before the platform does. If the platform should answer, check that rule with whoever manages the server.');
     } else {
       verdict = 'server';
-      summary = `Calls to ${number} are handled on the server (read-only here).`;
+      summary = `Calls to ${number}${fromPhones} are handled on the server (read-only here).`;
     }
   }
 
-  let determinate = true;
-  const caveats = route.caveats; // only entries before the final one (the walk stops there)
+  // A transfer that could not be followed: the end of the path is not known.
+  if (route.unfollowed) {
+    determinate = false;
+    const where = route.unfollowed.dest && !/\$/.test(route.unfollowed.dest) ? ` to ${route.unfollowed.dest}` : '';
+    notices.push(`The call is passed on${where}${platform && route.unfollowed.context ? ` in ${quote(route.unfollowed.context)}` : ''}; where it goes from there was not checked.`);
+  }
+
+  // Outside lines start in another context (usually "public"): say where their calls go too.
+  if (starts.outside) {
+    const out = { start: starts.outside.name, ...followRoute(inspection, starts.outside.name, number) };
+    step(outsideLine(out, platform, registry));
+    if (out.unfollowed || out.hops.some((h) => h.caveats.length || h.early.length)) determinate = false;
+  }
+  if (!starts.known) {
+    notices.push('The phone system did not say where its calls start, so the usual rules for phones were checked.');
+  }
+
+  const caveats = route.hops.flatMap((h) => h.caveats);
   if (caveats.length) {
     determinate = false;
     const names = platform ? `: ${caveats.slice(0, 4).map((c) => quote(c.name)).join(', ')}${caveats.length > 4 ? '…' : ''}` : '';
-    notices.push(`Some rules depend on the call itself (time of day, the caller or call settings) and were not evaluated${names}. ` +
+    notices.push(`Some rules depend on the call itself (time of day, the caller or call settings) or cannot be read exactly here, and were not evaluated${names}. ` +
       'The path shown is what happens when they do not apply.');
   }
   const gaps = routingGaps(inspection);
@@ -375,5 +558,5 @@ export function explainNumber({ number, registry = null, inspection = null, insp
       : 'The check of the phone system was not complete, so the real path may differ.');
   }
 
-  return { number, found: Boolean(registry || final), determinate, verdict, summary, steps, notices };
+  return { number, found: Boolean(registry || t), determinate, verdict, summary, steps, notices };
 }

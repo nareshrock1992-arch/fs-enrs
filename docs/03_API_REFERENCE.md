@@ -191,7 +191,7 @@ read commands (Super Admin lists, and tests of numbers the caller may see). Resp
 ```json
 { "items": [{ "id": 1, "number": "1222", "label": "Medical emergency", "tenant": { "id": 2, "name": "Al Noor" },
               "destination": { "kind": "IVR", "id": 10, "name": "Main IVR" }, "managedBy": "platform", "status": "live" }],
-  "total": 1, "kinds": ["IVR","ENS","ERS","REJOIN","OPEN_ACCESS"],
+  "total": 1, "truncated": false, "kinds": ["IVR","ENS","ERS","REJOIN","OPEN_ACCESS"],
   "serverScan": { "complete": true, "checkedAt": "…", "patterns": 2, "reasons": [] } }
 ```
 `status`: `live` | `inactive` | `incomplete` (the configuration it points to no longer exists) | `read-only` (server rows).
@@ -209,12 +209,21 @@ brackets ignored; then digits with an optional leading `+`, `*`, `#`, ≤ 32) �
 **Limit:** 30 per minute per administrator.
 
 **Response 200:** `{ number, found, determinate, verdict, summary, steps: [{ text }], notices: [], destination, tenant (Super Admin only), checkedAt }`.
-`verdict`: `ok` | `not_found` | `not_routed` (set up, but no FreeSWITCH rule sends it to the platform) | `shadowed` (another
-rule answers first) | `out_of_date` (the deployed rule starts another IVR) | `server` (answered by a server rule, Super
-Admin) | `unchecked` (FreeSWITCH could not be asked). `determinate: false` when a rule before the match depends on call
-data (time, caller, variables) or the inspection has routing gaps. A tenant admin asking about a number of another
-tenant, or an unknown one, gets `{ found: false, verdict: "not_found", summary: "This number is not set up for your
-organisation." }` and FreeSWITCH is not asked; server rule names are shown to Super Admin only.
+`verdict`: `ok` | `not_found` | `not_routed` (set up, but no FreeSWITCH rule sends it to the platform) | `shadowed` (a
+rule that does not hand the call to FS-ENRS answers first) | `out_of_date` (the deployed rule starts another IVR or
+another FS-ENRS service) | `inactive` (switched off on the platform) | `unlisted` (a rule hands the call to FS-ENRS but
+the number is not in the registry) | `server` (answered by a server rule, Super Admin) | `unchecked` (FreeSWITCH could
+not be asked, or returned no readable dialplan).
+How the path is worked out: starting from the phones' context (directory `user_context`) and, as an extra step, the
+SIP profiles' context (outside lines); entries in order, conditions AND-ed, first match wins unless it continues;
+static `transfer`/`execute_extension` hops are followed (at most 5). A rule counts as the platform's when FS-ENRS
+generated it or when it runs an FS-ENRS script (`ivr_executor.lua`, `ers_*.lua`, `ens_*.lua`), whoever wrote it.
+`determinate: false` when a rule before the match depends on call data, has anti-actions or another `break` mode,
+uses an expression PCRE and JavaScript read differently, already handles the call and continues, when a transfer
+cannot be followed, or when the inspection has routing gaps. The stock loop guard and continuing rules that only set
+variables are not counted. A tenant admin asking about a number of another tenant, or an unknown one, gets
+`{ found: false, verdict: "not_found", summary: "This number is not set up for your organisation." }` and FreeSWITCH is
+not asked; names of rules FS-ENRS did not create, and context names, are shown to Super Admin only.
 
 ---
 

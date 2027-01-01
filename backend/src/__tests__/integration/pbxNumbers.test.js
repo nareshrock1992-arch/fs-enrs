@@ -29,11 +29,13 @@ const { query } = await import('../../db/pool.js');
 const { assertAllowedCommand } = await import('../../../platform/configuration/inspector/DialplanInspector.js');
 const { explainLimiter } = await import('../../routes/v1/pbx.js');
 const { loginLimiter } = await import('../../routes/v1/auth.js');
+const { inspectSafely } = await import('../../controllers/pbxNumbersController.js');
 
 const TS = Date.now();
 const SUFFIX = String(TS).slice(-6);
 const N = {
   a1: `71${SUFFIX}1`, a2: `71${SUFFIX}2`, aOff: `71${SUFFIX}3`, b1: `72${SUFFIX}1`, server: `+96611${SUFFIX}9`,
+  aCross: `71${SUFFIX}4`, aDeleted: `71${SUFFIX}5`,
 };
 const PW = 'Pbx!Numbers1';
 const users = [];
@@ -65,7 +67,8 @@ function dialplan() {
     `<action application="set" data="enrs_flow_uuid=${uuid}"/><action application="lua" data="ivr_executor.lua"/></condition></extension>`;
   const server = `<extension name="old_fax"><condition field="destination_number" expression="^\\${N.server}$">` +
     '<action application="bridge" data="{sip_auth_password=zz-secret-pw}sofia/gateway/carrier/2999"/></condition></extension>';
-  return `<document><section name="dialplan"><context name="default">${ivr(N.a1, flowAUuid)}${server}</context></section></document>`;
+  const a2rule = `<extension name="zz_a2"><condition field="destination_number" expression="^${N.a2}$"><action application="playback" data="x.wav"/></condition></extension>`;
+  return `<document><section name="dialplan"><context name="default">${ivr(N.a1, flowAUuid)}${server}${a2rule}</context></section></document>`;
 }
 
 beforeAll(async () => {
@@ -85,8 +88,11 @@ beforeAll(async () => {
        ($1,$3,'IVR',$6,NULL,NULL,'ZZ reception',true),
        ($1,$4,'ENS',NULL,$7,NULL,'ZZ fire line',true),
        ($1,$5,'ENS',NULL,$7,NULL,'ZZ old line',false),
-       ($2,$8,'ERS',NULL,NULL,$9,'ZZ B emergency',true)`,
-    [tenantA, tenantB, N.a1, N.a2, N.aOff, flowA, ensA, N.b1, ersB]);
+       ($2,$8,'ERS',NULL,NULL,$9,'ZZ B emergency',true),
+       ($1,$10,'ERS',NULL,NULL,$9,'ZZ points at B',true)`,
+    [tenantA, tenantB, N.a1, N.a2, N.aOff, flowA, ensA, N.b1, ersB, N.aCross]);
+  await query(`INSERT INTO emergency_numbers (tenant_id, number, type, ens_configuration_id, description, is_active, deleted_at)
+               VALUES ($1,$2,'ENS',$3,'ZZ deleted',true,now())`, [tenantA, N.aDeleted, ensA]);
   await makeUser('sa', 'SUPER_ADMIN', null);
   await makeUser('admin-a', 'ADMIN', tenantA);
   await makeUser('admin-b', 'ADMIN', tenantB);
@@ -127,7 +133,7 @@ describe('GET /pbx/numbers', () => {
     for (const qs of ['', `?tenant_id=${tenantB}`]) {
       const res = await list('admin-a', qs);
       expect(res.status).toBe(200);
-      expect(numbersOf(res).sort()).toEqual([N.a1, N.a2, N.aOff].sort());
+      expect(numbersOf(res).sort()).toEqual([N.a1, N.a2, N.aOff, N.aCross].sort());
       expect(res.body.serverScan).toBeNull();
       expect(res.body.items.every((i) => i.tenant?.id === tenantA && i.managedBy === 'platform')).toBe(true);
     }
@@ -136,6 +142,10 @@ describe('GET /pbx/numbers', () => {
     expect(by[N.a1]).toMatchObject({ label: 'ZZ reception', destination: { kind: 'IVR', name: 'ZZ Main IVR', id: flowA }, status: 'live' });
     expect(by[N.a2]).toMatchObject({ destination: { kind: 'ENS', name: 'ZZ Fire broadcast' }, status: 'live' });
     expect(by[N.aOff].status).toBe('inactive');
+    // a row pointing at another tenant's configuration never names it (nor its id); the deleted row is not listed
+    expect(by[N.aCross]).toMatchObject({ destination: { kind: 'ERS', name: null, id: null }, status: 'incomplete' });
+    expect(JSON.stringify(res.body)).not.toContain('ZZ B response');
+    expect(numbersOf(res)).not.toContain(N.aDeleted);
     expect(fs.sent).toEqual([]); // tenant admins never trigger a server scan
     expect(JSON.stringify(res.body)).not.toContain('4821'); // the ENS PIN is never part of it
   });
@@ -148,6 +158,9 @@ describe('GET /pbx/numbers', () => {
 
   it('SUPER_ADMIN sees every tenant plus server-only numbers (read-only, masked); ?tenant_id narrows (AC2, AC5)', async () => {
     const before = await snapshot();
+    const audits = async () => (await query(`SELECT COUNT(*)::int AS n FROM audit_logs`)).rows[0].n;
+    await token('sa');                 // signing in writes its own audit row; count after it
+    const auditBefore = await audits();
     const res = await list('sa');
     expect(res.status).toBe(200);
     expect(numbersOf(res)).toEqual(expect.arrayContaining([N.a1, N.a2, N.aOff, N.b1, N.server]));
@@ -164,9 +177,13 @@ describe('GET /pbx/numbers', () => {
     expect(fs.sent.length).toBeGreaterThan(0);
     for (const c of fs.sent) expect(() => assertAllowedCommand(c)).not.toThrow();
     expect(await snapshot()).toEqual(before);
+    expect(await audits()).toBe(auditBefore);
 
+    expect(res.body.items.filter((i) => i.number === N.a2)).toHaveLength(1);
     const onlyB = await list('sa', `?tenant_id=${tenantB}`);
     expect(numbersOf(onlyB).filter((n) => !n.startsWith('+'))).toEqual([N.b1]);
+    expect(numbersOf(onlyB)).not.toContain(N.a2);   // another tenant's number is never a "server-only" row
+    expect(numbersOf(onlyB)).not.toContain(N.aDeleted);
     expect((await list('sa', '?tenant_id=abc')).status).toBe(400);
   });
 
@@ -202,9 +219,11 @@ describe('POST /pbx/numbers/explain', () => {
     expect(res.headers['cache-control']).toBe('no-store');
   });
 
-  it('ADMIN explains its ENS number that has no rule on the server → not routed', async () => {
+  it('ADMIN: its ENS number answered first by a server rule → "another rule", no rule name; a number with no rule → not routed', async () => {
     const res = await explain('admin-a', { number: N.a2 });
-    expect(res.body.verdict).toBe('not_routed');
+    expect(res.body.verdict).toBe('shadowed');
+    expect(JSON.stringify(res.body)).not.toContain('zz_a2');
+    expect((await explain('admin-a', { number: N.aCross })).body.verdict).toBe('not_routed');
   });
 
   it('ADMIN asking about another tenant\'s number, or a server-only one, gets "not set up for your organisation"; FreeSWITCH not asked (AC4)', async () => {
@@ -215,6 +234,17 @@ describe('POST /pbx/numbers/explain', () => {
       expect(JSON.stringify(res.body)).not.toMatch(/ZZ B|ERS|old_fax/);
     }
     expect(fs.sent).toEqual([]);
+    const forged = await explain('admin-a', { number: N.b1 }, `?tenant_id=${tenantB}`);
+    expect(forged.body).toMatchObject({ found: false, verdict: 'not_found' });
+    expect((await explain('admin-a', { number: N.aDeleted })).body).toMatchObject({ found: false, verdict: 'not_found' });
+    expect(fs.sent).toEqual([]);
+  });
+
+  it('ADMIN explains its number that points at another tenant\'s configuration: no name of it anywhere', async () => {
+    const res = await explain('admin-a', { number: N.aCross });
+    expect(res.body.destination).toEqual({ kind: 'ERS', id: null, name: null });
+    expect(JSON.stringify(res.body)).not.toContain('ZZ B response');
+    expect(res.body.notices.join(' ')).toMatch(/no longer exists/);
   });
 
   it('SUPER_ADMIN explains a server-only number (read-only, masked) and another tenant\'s number with its tenant', async () => {
@@ -222,6 +252,7 @@ describe('POST /pbx/numbers/explain', () => {
     const srv = await explain('sa', { number: N.server.replace(/(\d{3})/, '$1 ') }); // spaces are formatting only
     expect(srv.body).toMatchObject({ number: N.server, verdict: 'server', found: true });
     expect(JSON.stringify(srv.body)).not.toContain('zz-secret-pw');
+    expect(fs.sent.length).toBeGreaterThan(0);
     const b = await explain('sa', { number: N.b1 });
     expect(b.body).toMatchObject({ verdict: 'not_routed', tenant: { id: tenantB } });
     for (const c of fs.sent) expect(() => assertAllowedCommand(c)).not.toThrow();
@@ -240,4 +271,23 @@ describe('POST /pbx/numbers/explain', () => {
     'invalid input %j → 400', async (body) => {
       expect((await explain('admin-a', body)).status).toBe(400);
     });
+});
+
+describe('FreeSWITCH that answers badly', () => {
+  it('empty dialplan reply: treated as "not checked", never as "no rule for this number"', async () => {
+    fs.answers['xml_locate dialplan'] = '';
+    const res = await explain('admin-a', { number: N.a1 });
+    expect(res.body).toMatchObject({ verdict: 'unchecked', determinate: false });
+    expect(res.body.notices.join(' ')).toMatch(/no readable call rules/);
+    const l = await list('sa');
+    expect(l.body.serverScan).toMatchObject({ unavailable: true, reasons: ['FreeSWITCH returned no readable call rules'] });
+  });
+
+  it('inspectSafely: a hanging inspection times out; a failing one is "not reachable"; neither throws', async () => {
+    expect(await inspectSafely(async () => ({ inspect: () => new Promise(() => {}) }), 20))
+      .toEqual({ inspection: null, error: 'FreeSWITCH did not answer in time' });
+    await new Promise((r) => setTimeout(r, 50));   // the hung one is given up after twice the timeout
+    expect(await inspectSafely(async () => { throw new Error('boom'); }, 20))
+      .toEqual({ inspection: null, error: 'FreeSWITCH is not reachable' });
+  });
 });

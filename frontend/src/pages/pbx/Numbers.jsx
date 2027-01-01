@@ -10,7 +10,7 @@ import { Table, Th, Td, Tr, EmptyRow } from '../../components/ui/Table.jsx';
 import { createLatestGuard, loadErrorMessage } from '../reports/reportState.js';
 import {
   destinationFilters, filterNumbers, callsGoTo, managedByText, statusPill, tenantText, scanNotice,
-  numberInputError, verdictView, testErrorText, itemsOf,
+  numberInputError, verdictView, testErrorText, itemsOf, footerText,
 } from './numbersModel.js';
 
 const KIND_ICON = { IVR: Workflow, ENS: Megaphone, ERS: Siren, REJOIN: Siren, OPEN_ACCESS: Siren, SERVER: Lock };
@@ -24,7 +24,7 @@ export default function Numbers() {
   const tenantName = useAuthStore((s) => s.activeTenantName);
   const platform   = me?.role === 'SUPER_ADMIN';
 
-  const [data, setData]       = useState({ items: [], serverScan: null });
+  const [data, setData]       = useState({ items: [], serverScan: null, truncated: false });
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState(null);
   const [search, setSearch]   = useState('');
@@ -37,17 +37,19 @@ export default function Numbers() {
     setLoading(true);
     try {
       const r = await api.pbx.numbers();
-      if (guard.isCurrent(token)) { setData({ items: itemsOf(r), serverScan: r?.serverScan ?? null }); setError(null); }
+      if (guard.isCurrent(token)) { setData({ items: itemsOf(r), serverScan: r?.serverScan ?? null, truncated: Boolean(r?.truncated) }); setError(null); }
     } catch (e) {
-      if (guard.isCurrent(token)) { setData({ items: [], serverScan: null }); setError(loadErrorMessage(e)); }
+      if (guard.isCurrent(token)) { setData({ items: [], serverScan: null }); setError(e?.message ? loadErrorMessage(e) : 'Please try again.'); }
     } finally {
       if (guard.isCurrent(token)) setLoading(false);
     }
   }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { load(); }, [load]);
+  // A new tenant: drop the previous tenant's rows at once, so they never show under the new tenant's note.
+  useEffect(() => { setData({ items: [], serverScan: null }); setError(null); load(); }, [load]);
 
   return (
+    <>
     <div className="space-y-5">
       <div>
         <p className="text-xs text-text-muted mb-1">Telephony &amp; routing</p>
@@ -66,24 +68,26 @@ export default function Numbers() {
       </div>
 
       <NumbersBody
-        platform={platform} tenantName={tenantName} items={data.items} serverScan={data.serverScan}
+        platform={platform} tenantName={tenantName} items={data.items} serverScan={data.serverScan} truncated={data.truncated}
         loading={loading} error={error} search={search} kind={kind}
-        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={(n) => setTesting(n)}
+        onSearch={setSearch} onKind={setKind} onRetry={load} onTest={(n) => setTesting(n)} testing={testing}
       />
-
-      <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={() => setTesting(null)} />
     </div>
+    {/* Outside the spaced column: space-y would push the fixed panel and its backdrop down. */}
+    <TestNumberPanel open={testing !== null} initial={testing ?? ''} onClose={() => setTesting(null)} />
+    </>
   );
 }
 
 // The page below the header: notes, filters and the table. Pure (props only), so every state can be tested.
 export function NumbersBody({
-  platform, tenantName, items = [], serverScan = null, loading = false, error = null, search = '', kind = '',
-  onSearch = () => {}, onKind = () => {}, onRetry = () => {}, onTest = () => {},
+  platform, tenantName, items = [], serverScan = null, truncated = false, loading = false, error = null, search = '', kind = '',
+  onSearch = () => {}, onKind = () => {}, onRetry = () => {}, onTest = () => {}, testing = null,
 }) {
   const rows = filterNumbers(items, { search, kind });
   const notice = scanNotice(serverScan);
   const cols = platform ? 6 : 5;
+  const footer = !error && !loading ? footerText({ serverScan, truncated }) : '';
   return (
     <>
       {platform && (
@@ -127,21 +131,22 @@ export function NumbersBody({
                   ? 'No numbers match this search.'
                   : 'No numbers are set up yet. Numbers are added in the Service Registry.'} />
               ) : rows.map((i) => (
-                <NumberRow key={i.id} item={i} platform={platform} onTest={() => onTest(i.number)} />
+                <NumberRow key={i.id} item={i} platform={platform} selected={testing === i.number} onTest={() => onTest(i.number)} />
               ))}
             </tbody>
           </Table>
         )}
       </div>
+      {footer && <p className="text-xs text-text-muted">{footer}</p>}
     </>
   );
 }
 
-export function NumberRow({ item, platform, onTest }) {
+export function NumberRow({ item, platform, onTest, selected = false }) {
   const Icon = KIND_ICON[item.destination?.kind] || Hash;
   const pill = statusPill(item);
   return (
-    <Tr onClick={onTest} label={`Test ${item.number}`}>
+    <Tr onClick={onTest} selected={selected} label={`Test ${item.number}`}>
       <Td className="font-mono tabular-nums whitespace-nowrap">{item.number}</Td>
       <Td>{item.label || <span className="text-text-muted">—</span>}</Td>
       {platform && <Td className={item.managedBy === 'server' ? 'text-text-muted' : ''}>{tenantText(item)}</Td>}
@@ -182,19 +187,23 @@ export function TestNumberPanel({ open, initial = '', onClose }) {
   const [error, setError]   = useState(null);
   const [busy, setBusy]     = useState(false);
   const guard = useRef(createLatestGuard()).current;
+  const inputRef = useRef(null);
 
   // Opening from a row tests that number at once; opening from the button starts empty.
   useEffect(() => {
+    guard.next();            // any answer still on its way belongs to the previous opening: ignore it
+    setBusy(false);
     if (!open) return;
     setValue(initial);
     setResult(null);
     setError(null);
     if (initial) run(initial);
+    else setTimeout(() => inputRef.current?.focus(), 0);   // opened empty: ready to type
   }, [open, initial]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function run(v) {
     const bad = numberInputError(v);
-    if (bad) { setError(bad); setResult(null); return; }
+    if (bad) { guard.next(); setBusy(false); setError(bad); setResult(null); return; }
     const token = guard.next();
     setBusy(true);
     setError(null);
@@ -213,7 +222,7 @@ export function TestNumberPanel({ open, initial = '', onClose }) {
       <form className="px-5 py-4 space-y-2 border-b border-surface-border" onSubmit={(e) => { e.preventDefault(); run(value); }}>
         <label className="label" htmlFor="test-number">Number</label>
         <div className="flex gap-2">
-          <input id="test-number" className="input flex-1 font-mono" inputMode="tel" autoComplete="off" placeholder="e.g. 1222 or +966 11 410 2000"
+          <input id="test-number" ref={inputRef} className="input flex-1 font-mono" inputMode="tel" autoComplete="off" placeholder="e.g. 1222 or +966 11 410 2000"
                  value={value} onChange={(e) => setValue(e.target.value)} />
           <button type="submit" className="btn-primary" disabled={busy}>{busy ? 'Testing…' : 'Test'}</button>
         </div>

@@ -112,6 +112,8 @@ export function verdictView(result) {
     case 'shadowed':    return { tone: 'warning', label: 'Answered by another rule' };
     case 'out_of_date': return { tone: 'warning', label: 'Needs a new deployment' };
     case 'unchecked':   return { tone: 'warning', label: 'Phone system not checked' };
+    case 'inactive':    return { tone: 'default', label: 'Switched off' };
+    case 'unlisted':    return { tone: 'warning', label: 'Not in the list' };
     default:            return { tone: 'default', label: 'Result' };
   }
 }
@@ -122,6 +124,17 @@ export function testErrorText(e) {
   if (e?.status === 400) return e?.message || 'That number cannot be tested. Use digits only.';
   if (e?.status === 403) return 'Only administrators can test numbers.';
   return 'The test could not be run right now. Try again in a moment.';
+}
+
+/** The line under the table: server rules that answer ranges of numbers, and a cut-off list. */
+export function footerText({ serverScan, truncated } = {}) {
+  const parts = [];
+  const n = Number(serverScan?.patterns) || 0;
+  if (n > 0) {
+    parts.push(`${n} rule${n === 1 ? '' : 's'} on the server answer${n === 1 ? 's' : ''} a range of numbers (for example all extensions) and ${n === 1 ? 'is' : 'are'} not listed here. Use Test a number to check one.`);
+  }
+  if (truncated) parts.push('Only the first 2,000 numbers are shown. Use the search to find others.');
+  return parts.join(' ');
 }
 
 export function itemsOf(r) {

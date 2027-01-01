@@ -43,18 +43,35 @@ const explainSchema = z.object({
     .refine((v) => NUMBER_RE.test(v), { message: 'Enter a phone number: digits, with an optional + at the start, * or #' }),
 }).passthrough(); // tenant_id (added by the browser for Super Admin) is read through tenantScope, never trusted here
 
+// One inspection at a time for all callers: a request that arrives while one runs shares its answer, so slow
+// FreeSWITCH answers never pile up (the race below does not cancel a running inspection).
+// One that hangs for longer than twice the timeout is given up, so a stuck FreeSWITCH cannot block later checks.
+let inFlight = null;
+let inFlightAt = 0;
+function sharedInspection(makeInspector, timeoutMs) {
+  if (!inFlight || Date.now() - inFlightAt > timeoutMs * 2) {
+    const p = Promise.resolve().then(makeInspector).then((i) => i.inspect({ routing: true }))
+      .finally(() => { if (inFlight === p) inFlight = null; });
+    p.catch(() => {});          // the losing side of a timeout race must not become an unhandled rejection
+    inFlight = p;
+    inFlightAt = Date.now();
+  }
+  return inFlight;
+}
+
 /** The inspection with routing details, or { error } when FreeSWITCH cannot be asked in time. Never throws. */
 export async function inspectSafely(makeInspector = createLiveInspector, timeoutMs = INSPECT_TIMEOUT_MS) {
   let timer;
   try {
-    const inspector = await makeInspector();
     const inspection = await Promise.race([
-      inspector.inspect({ routing: true }),
+      sharedInspection(makeInspector, timeoutMs),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('FreeSWITCH did not answer in time')), timeoutMs); }),
     ]);
-    // Nothing could be read at all (ESL down): same as not answering.
-    const down = (inspection.incompleteReasons || []).find((r) => r.code === 'esl_unavailable');
-    if (down && !(inspection.contexts || []).length) return { inspection: null, error: 'FreeSWITCH is not reachable' };
+    // No dialplan could be read at all (ESL down, empty or unreadable reply): the server was not really checked.
+    if (!(inspection.contexts || []).length) {
+      const down = (inspection.incompleteReasons || []).some((r) => r.code === 'esl_unavailable');
+      return { inspection: null, error: down ? 'FreeSWITCH is not reachable' : 'FreeSWITCH returned no readable call rules' };
+    }
     return { inspection, error: null };
   } catch (err) {
     return { inspection: null, error: /in time/.test(err?.message) ? 'FreeSWITCH did not answer in time' : 'FreeSWITCH is not reachable' };
@@ -70,6 +87,7 @@ export async function listNumbers(req, res) {
   const tenantId = effectiveTenantId(req);   // ADMIN: own tenant (403 without one); SUPER_ADMIN: selected or null
   const { rows } = await query(`${REGISTRY_SQL} AND ($1::int IS NULL OR en.tenant_id = $1) ORDER BY en.number LIMIT ${MAX_ROWS}`, [tenantId]);
   const items = rows.map(registryItem);
+  const truncated = rows.length === MAX_ROWS;
 
   let serverScan = null;
   if (isPlatform(req)) {
@@ -92,7 +110,7 @@ export async function listNumbers(req, res) {
   }
 
   res.set('Cache-Control', 'no-store');
-  res.json(maskDeep({ items, total: items.length, kinds: KINDS, serverScan }, null));
+  res.json(maskDeep({ items, total: items.length, truncated, kinds: KINDS, serverScan }, null));
 }
 
 // POST /pbx/numbers/explain { number }

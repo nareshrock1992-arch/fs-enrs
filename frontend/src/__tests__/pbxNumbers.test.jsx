@@ -119,6 +119,16 @@ describe('page states', () => {
     expect(M.scanNotice({ complete: true })).toBeNull();
     expect(M.scanNotice(null)).toBeNull();
   });
+  it('footer: server rules for ranges of numbers, and a cut-off list', () => {
+    expect(body({ platform: true, serverScan: { complete: true, patterns: 2 } })).toContain('2 rules on the server answer a range of numbers');
+    expect(body({ truncated: true })).toContain('Only the first 2,000 numbers are shown');
+    expect(M.footerText({ serverScan: { patterns: 0 } })).toBe('');
+    expect(body({ platform: true, loading: true, items: [], serverScan: { patterns: 2 } })).not.toContain('range of numbers');
+  });
+  it('the row being tested is highlighted', () => {
+    const html = renderToStaticMarkup(<table><tbody><NumberRow item={ITEMS[0]} platform selected onTest={() => {}} /></tbody></table>);
+    expect(html).toContain('aria-selected="true"');
+  });
   it('a tenant selected: the note names it', () => {
     expect(body({ platform: true, tenantName: 'ZZ Hospital' })).toContain('You see ZZ Hospital');
   });
@@ -144,6 +154,7 @@ describe('Test a number', () => {
   it.each([
     ['not_found', 'Not set up'], ['not_routed', 'Calls do not arrive'], ['shadowed', 'Answered by another rule'],
     ['unchecked', 'Phone system not checked'], ['out_of_date', 'Needs a new deployment'], ['server', 'Handled on the server'],
+    ['inactive', 'Switched off'], ['unlisted', 'Not in the list'],
   ])('verdict %s → %s', (verdict, label) => expect(M.verdictView({ verdict }).label).toBe(label));
   it('input check and error words', () => {
     expect(M.numberInputError('')).toBe('Enter a number to test.');
