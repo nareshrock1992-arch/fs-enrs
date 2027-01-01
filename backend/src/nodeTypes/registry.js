@@ -315,6 +315,8 @@ end`,
 -- from JSON, never Lua source. Called after a valid choice, before following the branch;
 -- does nothing for nodes without report_tags. Never changes routing or throws.
 local function report_choice(s, node, digits)
+  -- SEC-ENS-GATHER-PIN: digits collected into a PIN variable are never copied into report variables.
+  if SECRET_INPUT.vars[node.variable_name or "gather_result"] then return end
   local tags = node.report_tags
   if type(tags) ~= "table" or not digits then return end
   local t = tags[digits]
@@ -626,7 +628,7 @@ end`,
     luaHandler: `
 local function exec_condition(s, node)
   local op  = node.operator or "=="
-  local val = s:getVariable(node.variable or "") or ""
+  local val = SECRET_INPUT.read(s, node.variable or "")
   local exp = interp(s, node.expected_value) or ""
   local ok  = false
 
