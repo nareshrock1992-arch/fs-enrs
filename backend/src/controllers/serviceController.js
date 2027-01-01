@@ -147,26 +147,36 @@ const LINK_TABLES = { ivr_flow_id: 'ivr_flows', ens_configuration_id: 'ens_confi
 const same = (a, b) => (a == null ? null : String(a)) === (b == null ? null : String(b));
 const settingsOf = (row) => Object.fromEntries(TRACKED.map((k) => [k, row?.[k] ?? null]));
 
-/** Fields that differ, as { field: [old, new] }; destination links carry their names so the history reads well. */
+/**
+ * Fields that differ, as { field: [old, new] }; destination links carry their names so the history reads well. Names
+ * are read only from the number's own tenant: an old cross-tenant link shows its id, never another tenant's name.
+ * Sequential queries: one transaction client.
+ */
 async function changesOf(tq, before, after) {
   const out = {};
   for (const k of TRACKED) {
     if (same(before?.[k], after?.[k])) continue;
     out[k] = [before?.[k] ?? null, after?.[k] ?? null];
   }
+  const tenant = after?.tenant_id ?? before?.tenant_id ?? null;
   for (const k of Object.keys(LINK_TABLES)) {
     if (!out[k]) continue;
-    out[k] = await Promise.all(out[k].map(async (id) => {
-      if (id == null) return null;
-      const { rows: [r] } = await tq(`SELECT name FROM ${LINK_TABLES[k]} WHERE id = $1`, [id]);
-      return { id: String(id), name: r?.name ?? null };
-    }));
+    const sides = [];
+    for (const id of out[k]) {
+      if (id == null) { sides.push(null); continue; }
+      const { rows: [r] } = await tq(
+        `SELECT name FROM ${LINK_TABLES[k]} WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM $2`, [id, tenant]);
+      sides.push({ id: String(id), name: r?.name ?? null });
+    }
+    out[k] = sides;
   }
   return out;
 }
 
+// `type` is the number's type after the change, so the history can name the kind of destination even when only the
+// destination itself changed (IVR A → IVR B).
 const auditNumber = (tq, req, action, row, details = {}) =>
-  writeAudit(tq, req.user?.id, action, 'emergency_number', row.id, { number: row.number, ...details }, row.tenant_id);
+  writeAudit(tq, req.user?.id, action, 'emergency_number', row.id, { number: row.number, type: row.type, ...details }, row.tenant_id);
 
 export const createService = asyncHandler(async (req, res) => {
   const d = ServiceSchema.parse(req.body);

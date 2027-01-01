@@ -39,8 +39,19 @@ describe('history lines', () => {
   it('phrases for several fields at once; an empty label reads "none"; unknown actions stay neutral', () => {
     expect(changePhrases({ number: ['1', '2'], description: ['A', null], is_active: [true, false] }))
       .toEqual(['number 1 → 2', 'label “A” → none', 'switched off']);
+    // same kind, another destination (QA): the number's type names both sides
+    expect(changePhrases({ ivr_flow_id: [{ id: '1', name: 'Old' }, { id: '2', name: 'New' }] }, 'IVR'))
+      .toEqual(['calls go to: IVR “Old” → IVR “New”']);
+    expect(historyLines([e(8, 'number.changed', { type: 'IVR', changes: { ivr_flow_id: [{ id: '1', name: 'Old' }, { id: '2', name: 'New' }] } })])[0].text)
+      .toBe('calls go to: IVR “Old” → IVR “New”');
+    // entries without a type: the link names its own kind
     expect(changePhrases({ ivr_flow_id: [{ id: '1', name: 'Old' }, { id: '2', name: 'New' }] }))
-      .toEqual(['calls go to: changed']);                       // no type in the change: kind unknown, no guess
+      .toEqual(['calls go to: IVR “Old” → IVR “New”']);
+    // an ERS number answered by an IVR: the IVR is where calls go (as on the Numbers page)
+    expect(changePhrases({ ivr_flow_id: [{ id: '1', name: 'Menu' }, null], ers_configuration_id: [{ id: '3', name: 'Fire' }, { id: '3', name: 'Fire' }] }, 'ERS'))
+      .toEqual(['calls go to: IVR “Menu” → ERS response “Fire”']);
+    // another tenant's name is never recorded: the kind alone
+    expect(changePhrases({ ers_configuration_id: [{ id: '9', name: null }, null] }, 'ERS')).toEqual(['calls go to: ERS response → ERS response']);
     expect(historyLines([e(9, 'number.something_else')])[0].text).toBe('Changed');
   });
 });

@@ -7,23 +7,34 @@ const LINKS = ['ivr_flow_id', 'ens_configuration_id', 'ers_configuration_id'];
 
 const quoted = (v) => (v == null || v === '' ? 'none' : `“${v}”`);
 
-/** "IVR “Main menu”" for one side of a change; null when nothing is known. */
+const KIND_OF_LINK = { ivr_flow_id: 'IVR', ens_configuration_id: 'ENS broadcast', ers_configuration_id: 'ERS' };
+const named = (kind, link) => (link?.name ? `${kind} “${link.name}”` : kind);
+
+/**
+ * "IVR “Main menu”" for one side of a change; null when nothing is known. An IVR link wins (an ERS number answered by
+ * an IVR goes to the IVR, as on the Numbers page); otherwise the link the type uses; a link alone names its own kind.
+ */
 function destinationSide(changes, side, fallbackType) {
   const type = changes.type ? changes.type[side] : fallbackType;
+  const ivr = changes.ivr_flow_id?.[side];
+  if (ivr) return named('IVR', ivr);
   const field = LINK_OF_TYPE[type];
   const link = field && changes[field] ? changes[field][side] : null;
-  if (!type && !link) return null;
-  const kind = KIND_WORDS[type] || type || 'destination';
-  return link?.name ? `${kind} “${link.name}”` : kind;
+  if (type) return named(KIND_WORDS[type] || type, link);
+  const only = LINKS.find((k) => changes[k]?.[side]);
+  return only ? named(KIND_OF_LINK[only], changes[only][side]) : null;
 }
 
-/** What changed, as short phrases ("label “A” → “B”", "calls go to: IVR “X” → ENS broadcast “Y”"). */
-export function changePhrases(changes = {}) {
+/**
+ * What changed, as short phrases ("label “A” → “B”", "calls go to: IVR “X” → ENS broadcast “Y”"). `type` is the
+ * number's type after the change: when the type itself did not change, it names both sides (IVR “A” → IVR “B”).
+ */
+export function changePhrases(changes = {}, type = null) {
   const out = [];
   if (changes.number) out.push(`number ${changes.number[0]} → ${changes.number[1]}`);
   if (changes.type || LINKS.some((k) => changes[k])) {
-    const from = destinationSide(changes, 0, null);
-    const to = destinationSide(changes, 1, null);
+    const from = destinationSide(changes, 0, type);
+    const to = destinationSide(changes, 1, type);
     out.push(from && to ? `calls go to: ${from} → ${to}` : 'calls go to: changed');
   }
   if (changes.description) out.push(`label ${quoted(changes.description[0])} → ${quoted(changes.description[1])}`);
@@ -41,12 +52,12 @@ export function historyLines(entries = []) {
     let text;
     switch (e.action) {
       case 'number.added': {
-        const to = destinationSide(changes, 1, null);
+        const to = destinationSide(changes, 1, d.type ?? null);
         text = to ? `Added · calls go to ${to}` : 'Added';
         break;
       }
       case 'number.revived': text = 'Added again (it had been removed)'; break;
-      case 'number.changed': text = changePhrases(changes).join(' · ') || 'Changed'; break;
+      case 'number.changed': text = changePhrases(changes, d.type ?? null).join(' · ') || 'Changed'; break;
       case 'number.switched_on': text = 'Switched on'; break;
       case 'number.switched_off': text = 'Switched off'; break;
       case 'number.removed': text = 'Removed'; break;
