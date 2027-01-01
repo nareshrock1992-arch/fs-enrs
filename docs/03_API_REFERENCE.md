@@ -632,8 +632,11 @@ Toggles `is_active`.
 }
 ```
 
+Adding a number this tenant removed earlier brings that record back (same id) with the new settings: the base schema
+keeps `number` unique over all rows, removed ones included. Another tenant's removed number is still refused (409).
+
 ### `PUT /api/v1/services/:id` (also `PATCH`)
-Partial update; fields left out keep their value. Used by the Numbers page (add / edit / switch on-off).
+Partial update; fields left out keep their value (an empty label clears it). Used by the Numbers page (add / edit / switch on-off).
 - **Changing `type` clears the destination links the new type does not use** (`IVR` → `ivr_flow_id`, `ENS` →
   `ens_configuration_id`, `ERS` / `REJOIN` / `OPEN_ACCESS` → `ers_configuration_id`), even when the body repeats them.
   The deployment builds an IVR rule for any number that still has an `ivr_flow_id`, so a stale link would keep routing

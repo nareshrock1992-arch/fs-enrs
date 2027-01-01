@@ -191,4 +191,17 @@ describe('remove', () => {
     expect((await rowOf(id)).deleted_at).not.toBeNull();
     expect((await api('admin-a', 'delete', `/${id}`)).status).toBe(404);
   });
+
+  it('architect: Remove then Add the same number works (the removed record comes back); another tenant cannot take it', async () => {
+    const { rows: [{ id }] } = await query(`SELECT id FROM emergency_numbers WHERE number = $1`, [N.new1]);
+    expect((await api('admin-b', 'post', '', { number: N.new1, type: 'ERS', ers_configuration_id: ersB })).status).toBe(409);
+    const res = await api('admin-a', 'post', '', { number: N.new1, type: 'ENS', ens_configuration_id: ensA, description: 'ZZ back' });
+    expect(res.status).toBe(201);
+    expect(num(res.body)).toMatchObject({ id: Number(id), tenant_id: tenantA, type: 'ENS', ens_configuration_id: ensA, ivr_flow_id: null, deleted_at: null, description: 'ZZ back' });
+  });
+
+  it('architect: clearing the label really clears it', async () => {
+    const res = await api('admin-a', 'put', `/${idA2}`, { description: '' });
+    expect(num(res.body).description).toBeNull();
+  });
 });

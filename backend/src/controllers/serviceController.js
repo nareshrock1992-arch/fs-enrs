@@ -176,6 +176,28 @@ export const createService = asyncHandler(async (req, res) => {
     if (r.forbidden) return res.status(403).json({ error: 'IVR flow does not belong to the authorized tenant' });
   }
 
+  const values = [
+    d.number, d.type, d.organization_id ?? null, tenantId,
+    d.ens_configuration_id ?? null,
+    d.ers_configuration_id ?? null,
+    d.ivr_flow_id ?? null,
+    d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
+  ];
+  // The base schema keeps number UNIQUE over all rows, removed ones included. A number this tenant removed earlier is
+  // brought back with the new settings (same id), so Remove then Add works. Another tenant's removed number stays a 409.
+  const { rows: [revived] } = await query(
+    `UPDATE emergency_numbers SET
+       type = $2, organization_id = $3, ens_configuration_id = $5, ers_configuration_id = $6, ivr_flow_id = $7,
+       service_name = $8, description = $9, icon = $10, color = $11, sort_order = $12, is_active = $13,
+       deleted_at = NULL, updated_at = now()
+     WHERE id = (SELECT id FROM emergency_numbers WHERE number = $1 AND tenant_id = $4 AND deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC LIMIT 1)
+       AND NOT EXISTS (SELECT 1 FROM emergency_numbers WHERE number = $1 AND type = $2 AND deleted_at IS NULL)
+     RETURNING *`,
+    values
+  );
+  if (revived) return res.status(201).json(revived);
+
   const { rows: [row] } = await query(
     `INSERT INTO emergency_numbers (
        number, type, organization_id, tenant_id,
@@ -183,13 +205,7 @@ export const createService = asyncHandler(async (req, res) => {
        service_name, description, icon, color, sort_order, is_active
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
      RETURNING *`,
-    [
-      d.number, d.type, d.organization_id ?? null, tenantId,
-      d.ens_configuration_id ?? null,
-      d.ers_configuration_id ?? null,
-      d.ivr_flow_id ?? null,
-      d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
-    ]
+    values
   );
   res.status(201).json(row);
 });
@@ -249,7 +265,7 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
          ers_configuration_id  = $6,
          ivr_flow_id           = $7,
          service_name          = COALESCE($8,  service_name),
-         description           = COALESCE($9,  description),
+         description           = $9,
          icon                  = COALESCE($10, icon),
          color                 = COALESCE($11, color),
          sort_order            = COALESCE($12, sort_order),
@@ -261,7 +277,7 @@ export const updateServiceMeta = asyncHandler(async (req, res) => {
         req.params.id,
         d.number, d.type, d.organization_id,
         links.ens_configuration_id, links.ers_configuration_id, links.ivr_flow_id,
-        d.service_name, d.description, d.icon, d.color, d.sort_order, d.is_active,
+        d.service_name, d.description !== undefined ? d.description : current.description, d.icon, d.color, d.sort_order, d.is_active,
       ]
     );
     return { status: 200, body: row };
