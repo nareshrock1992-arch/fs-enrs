@@ -257,7 +257,9 @@ or non-XML gateway reply counts as not read.
 }
 ```
 
-Trunk `state`: `signed_in`, `by_address` (a PBX, SBC or carrier peer that does not register — not a problem),
+Trunk `state`: `signed_in`, `by_address` (a peer that does not register and answers FreeSWITCH's keep-alive check),
+`unchecked` (does not register and the keep-alive check is off: FreeSWITCH's "UP" proves nothing, so it is neither
+connected nor a problem; `trunks.unchecked` counts them, `trunks.up` does not),
 `connecting`, `not_signed_in`, `down`, `not_running` (applied but not loaded), `not_applied` (never applied; a running
 gateway of the same name is not reported), `off`, `off_running` (switched off but still running), `removing` (deleted,
 still held on the phone system until released; not counted in `total`), `unknown` (FreeSWITCH not reachable).

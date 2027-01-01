@@ -45,7 +45,12 @@ describe('trunks', () => {
   const row = (o = {}) => ({ name: 'gw', type: 'generic_sip', register: true, is_active: true, last_deployed_at: '2027-01-01T10:00:00Z', deploy_state: 'deployed', ...o });
   it('runtime states in admin words', () => {
     expect(trunkState(row(), { registration: 'REGED', status: 'UP' }).state).toBe('signed_in');
-    expect(trunkState(row({ register: false }), { registration: 'NOREG' })).toMatchObject({ state: 'by_address' });
+    // Lab 2027-01-01: FreeSWITCH says UP for a gateway it never pings; that is not "connected".
+    expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'UP', pingMs: null }))
+      .toMatchObject({ state: 'unchecked', text: 'No sign-in needed · not checked (the keep-alive check is off)' });
+    expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'UP', pingMs: 12 }))
+      .toMatchObject({ state: 'by_address', text: 'Answering keep-alive checks (no sign-in needed)' });
+    expect(trunkState(row({ register: false }), { registration: 'NOREG', status: 'DOWN', pingMs: 0 })).toMatchObject({ state: 'down', problem: true });
     expect(trunkState(row(), { registration: 'NOREG' }).problem).toBeUndefined();        // PBX/SBC peer: never a problem
     expect(trunkState(row(), { registration: 'FAIL_WAIT' })).toMatchObject({ state: 'not_signed_in', problem: true });
     expect(trunkState(row(), { registration: 'REGED', status: 'DOWN' })).toMatchObject({ state: 'down', problem: true });
@@ -120,6 +125,8 @@ describe('unmanaged rules and attention', () => {
     const u = unmanagedPart({ complete: true, inspectedAt: 't', summary: { byOwner: { enrs: 5, customer: 3, sample: 7, fscc: 1 } } });
     expect(u).toMatchObject({ available: true, total: 11, complete: true });
     expect(u.groups[0]).toEqual({ owner: 'sample', label: 'FreeSWITCH examples', count: 7 });
+    // Lab 2027-01-01: the enrs_ivr_<number> rules FS-ENRS generated are 'enrs-legacy' in ownership.js: they are managed.
+    expect(unmanagedPart({ summary: { byOwner: { 'enrs-legacy': 9, enrs: 0, sample: 86, customer: 11 } } }).total).toBe(97);
     expect(unmanagedPart(null, 'FreeSWITCH is not reachable')).toEqual({ available: false, reason: 'FreeSWITCH is not reachable' });
   });
   it('attention: bad before warn, links to the fixing page', () => {

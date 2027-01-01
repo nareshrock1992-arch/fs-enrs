@@ -20,7 +20,7 @@ export function whenText(iso, now = new Date()) {
   return d.toDateString() === now.toDateString() ? `today ${time}` : `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })} ${time}`;
 }
 
-const TRUNK_TONE = { signed_in: 'ok', by_address: 'ok', connecting: 'warn', not_applied: 'off', off: 'off', unknown: 'off',
+const TRUNK_TONE = { signed_in: 'ok', by_address: 'ok', unchecked: 'off', connecting: 'warn', not_applied: 'off', off: 'off', unknown: 'off',
   down: 'bad', not_signed_in: 'bad', not_running: 'bad' };
 export function trunkTone(t) {
   const base = TRUNK_TONE[t.state] || 'off';
@@ -66,8 +66,9 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   } else {
     out.push({
       id: 'trunks', label: 'Trunks and PBX connections', value: `${t.up} of ${t.total} connected`,
-      sub: t.problems ? `${t.problems} need${t.problems === 1 ? 's' : ''} attention` : 'All fine',
-      tone: t.items.some((i) => trunkTone(i) === 'bad') ? 'bad' : t.problems ? 'warn' : 'ok',
+      sub: t.problems ? `${t.problems} need${t.problems === 1 ? 's' : ''} attention`
+        : t.unchecked ? `${t.unchecked} not checked (keep-alive off)` : 'All fine',
+      tone: t.items.some((i) => trunkTone(i) === 'bad') ? 'bad' : t.problems ? 'warn' : t.unchecked && !t.up ? 'off' : 'ok',
     });
   }
   const last = lastChange(data);

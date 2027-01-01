@@ -154,10 +154,12 @@ describe('tenant admin', () => {
     expect(res.body.ivr.items.every((i) => i.by === undefined && i.tenant === undefined)).toBe(true);
   });
 
-  it('an external PBX peer that does not register is "connected by address", not a problem', async () => {
+  it('an external PBX peer that does not register, with the keep-alive off, is "not checked" (not connected, not a problem)', async () => {
     const res = await status('admin-a');
     const avaya = res.body.trunks.items.find((t) => t.name === GW.aAvaya);
-    expect(avaya).toMatchObject({ kind: 'Avaya connection', state: 'by_address' });
+    expect(avaya).toMatchObject({ kind: 'Avaya connection', state: 'unchecked' });
+    expect(res.body.trunks.up).toBe(res.body.trunks.items.filter((t) => t.state === 'signed_in' || t.state === 'by_address').length);
+    expect(res.body.trunks.unchecked).toBeGreaterThanOrEqual(1);
     // its problem is only the refused apply, said in those words
     expect(avaya).toMatchObject({ applied: 'failed', appliedText: 'The last apply was refused', problem: true });
     const a = res.body.trunks.items.find((t) => t.name === GW.a);
@@ -171,7 +173,7 @@ describe('tenant admin', () => {
     expect(by(GW.aOff)).toMatchObject({ state: 'off_running', problem: true });
     // a running gateway of the same name is not this trunk: its state is never shown
     expect(by(GW.aNew)).toMatchObject({ state: 'not_applied', applied: 'never', problem: false });
-    expect(res.body.trunks).toMatchObject({ total: 4, up: 2 });
+    expect(res.body.trunks).toMatchObject({ total: 4, up: 1, unchecked: 1 }); // the Avaya peer (keep-alive off) is not counted as connected
   });
 
   it('attention lists own items only, with links', async () => {

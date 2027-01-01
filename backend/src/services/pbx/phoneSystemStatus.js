@@ -12,7 +12,8 @@
 //             IVR file is applied. Never: addresses, proxies, realms, file paths, FreeSWITCH version, profile names,
 //             other tenants' rows, server rules, deploy messages.
 // External PBXs (Avaya, Cisco, SBCs) connect as trunks (sip_gateways.type); a trunk that does not register (NOREG, usual
-// for IP-authenticated PBX/SBC peers) is "connected by address", never a problem.
+// for IP-authenticated PBX/SBC peers) is never a problem. It counts as connected only when FreeSWITCH checks it with a
+// keep-alive (OPTIONS ping): with the ping off FreeSWITCH always says "UP", which proves nothing (lab 2027-01-01).
 
 /** Read commands this page may send to FreeSWITCH. Any other command throws before it is sent. */
 export const STATUS_COMMANDS = Object.freeze(['status', 'sofia xmlstatus', 'sofia xmlstatus gateway']);
@@ -97,7 +98,11 @@ export function trunkState(row, live) {
   if (live.status && live.status !== 'UP') return { state: 'down', text: 'Not answering', problem: true };
   const reg = String(live.registration || '');
   if (reg === 'REGED') return { state: 'signed_in', text: 'Signed in' };
-  if (reg === 'NOREG' || row.register === false) return { state: 'by_address', text: 'Connected by address (no sign-in needed)' };
+  if (reg === 'NOREG' || row.register === false) {
+    return live.pingMs == null
+      ? { state: 'unchecked', text: 'No sign-in needed · not checked (the keep-alive check is off)' }
+      : { state: 'by_address', text: 'Answering keep-alive checks (no sign-in needed)' };
+  }
   if (/FAIL|UNREGED|EXPIRED/.test(reg)) return { state: 'not_signed_in', text: 'Not signed in', problem: true };
   return { state: 'connecting', text: 'Signing in…' };
 }
@@ -151,6 +156,7 @@ export function trunksPart(rows, live, platform, allNames = null) {
     up: items.filter((i) => ['signed_in', 'by_address'].includes(i.state)).length,
     total: items.filter((i) => i.state !== 'removing').length,
     problems: items.filter((i) => i.problem).length,
+    unchecked: items.filter((i) => i.state === 'unchecked').length,
     items,
     lastApplied: last ? { name: last.name, at: last.last_deployed_at, ...trunkDeployText(last) } : null,
   };
@@ -219,14 +225,15 @@ export function ivrPart(flows, file, platform) {
 
 const OWNER_WORDS = {
   customer: 'Set up directly on the server', sample: 'FreeSWITCH examples', fscc: 'Contact center (FS-CC)',
-  'enrs-legacy': 'Older FS-ENRS rules',
 };
+// FS-ENRS's own rules: 'enrs' and 'enrs-legacy' (the enrs_ivr_<number> rules it really generated, per ownership.js).
+const PLATFORM_OWNERS = new Set(['enrs', 'enrs-legacy']);
 
 /** From the inspection summary: rule counts by owner, platform rules excluded. Informational, never a problem. */
 export function unmanagedPart(inspection, error) {
   if (!inspection) return { available: false, reason: error || 'The phone system could not be checked.' };
   const groups = Object.entries(inspection.summary?.byOwner || {})
-    .filter(([owner]) => owner !== 'enrs')
+    .filter(([owner]) => !PLATFORM_OWNERS.has(owner))
     .map(([owner, count]) => ({ owner, label: OWNER_WORDS[owner] || 'Other', count }))
     .sort((a, b) => b.count - a.count);
   return {

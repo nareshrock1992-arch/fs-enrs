@@ -145,6 +145,10 @@ describe('super admin view', () => {
 describe('model', () => {
   it('tones: external PBX by address is fine; failed apply is bad; unapplied change is a warning', () => {
     expect(M.trunkTone({ state: 'by_address', applied: 'applied', problem: false })).toBe('ok');
+    expect(M.trunkTone({ state: 'unchecked', applied: 'applied', problem: false })).toBe('off');
+    const tile = (trunks) => M.tiles({ ...TENANT, trunks }).find((x) => x.id === 'trunks');
+    expect(tile({ available: true, total: 1, up: 0, problems: 0, unchecked: 1, items: [{ state: 'unchecked' }] }))
+      .toMatchObject({ value: '0 of 1 connected', sub: '1 not checked (keep-alive off)', tone: 'off' });
     expect(M.trunkTone({ state: 'signed_in', applied: 'failed', problem: true })).toBe('bad');
     expect(M.trunkTone({ state: 'signed_in', applied: 'pending', problem: true })).toBe('warn');
     expect(M.trunkTone({ state: 'not_signed_in', applied: 'applied', problem: true })).toBe('bad');
