@@ -103,20 +103,18 @@ export function trunkState(row, live) {
 
 /** What the last apply of a trunk did, in admin words. */
 export function trunkDeployText(row) {
-  const changed = Boolean(row.changed_since_deploy && row.last_deployed_at);
+  // Known limit: an edit saved after the last apply is not detected here. Saving does not record it (deploy_state
+  // 'saved' is not written yet, and updated_at also moves for default-trunk switches). The gateway module owns that.
   switch (row.deploy_state) {
     case 'deployed':
     case 'legacy':
-      if (changed) return { state: 'pending', text: 'Changed since it was last applied', problem: true };
       return { state: 'applied', text: row.deploy_state === 'legacy' ? 'Applied (before change tracking)' : 'Applied' };
     case 'saved': return row.last_deployed_at
       ? { state: 'pending', text: 'Changed since it was last applied', problem: true }
       : { state: 'pending', text: 'Saved, not applied yet' };
     case 'failed': return { state: 'failed', text: 'The last apply failed', problem: true };
     case 'refused': return { state: 'failed', text: 'The last apply was refused', problem: true };
-    default: return row.last_deployed_at
-      ? { state: changed ? 'pending' : 'applied', text: changed ? 'Changed since it was last applied' : 'Applied', ...(changed ? { problem: true } : {}) }
-      : { state: 'never', text: 'Never applied' };
+    default: return row.last_deployed_at ? { state: 'applied', text: 'Applied' } : { state: 'never', text: 'Never applied' };
   }
 }
 

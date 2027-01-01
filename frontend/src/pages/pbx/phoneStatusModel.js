@@ -48,9 +48,11 @@ export function tiles(data, { showCalling = true, platform = false } = {}) {
   const out = [];
   if (showCalling && data.calling) {
     const c = data.calling;
+    const stopped = Array.isArray(c.profiles) && c.profiles.some((p) => !p.running);
     out.push({
       id: 'calling', label: 'Calling',
-      value: c.state === 'down' ? 'Not reachable' : c.state === 'warn' ? 'Working, check profiles' : 'Working',
+      // warn is either a stopped SIP profile (Super Admin) or no answer to the status check in time
+      value: c.state === 'down' ? 'Not reachable' : c.state === 'warn' ? (stopped ? 'Working, check profiles' : 'Not answering in time') : 'Working',
       sub: platform && c.state !== 'down' ? [c.version && `FreeSWITCH ${c.version}`, c.uptimeSec != null && `up ${uptimeText(c.uptimeSec)}`].filter(Boolean).join(' · ') : '',
       tone: c.state === 'down' ? 'bad' : c.state === 'warn' ? 'warn' : 'ok',
     });

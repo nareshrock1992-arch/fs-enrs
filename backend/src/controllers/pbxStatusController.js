@@ -34,7 +34,6 @@ export async function within(promise, ms, fallback) {
 
 const TRUNKS_SQL = `
   SELECT g.name, g.type, g.register, g.is_active, g.last_deployed_at, g.deploy_state, g.deploy_message,
-         (g.updated_at > g.last_deployed_at) AS changed_since_deploy,   -- an apply sets both to the same now()
          (g.deleted_at IS NOT NULL) AS deleted,
          g.tenant_id, t.name AS tenant_name
     FROM sip_gateways g

@@ -61,9 +61,8 @@ describe('trunks', () => {
   it('deploy states', () => {
     expect(trunkDeployText(row()).state).toBe('applied');
     expect(trunkDeployText(row({ deploy_state: 'legacy' })).state).toBe('applied');
-    expect(trunkDeployText(row({ changed_since_deploy: true }))).toMatchObject({ state: 'pending', text: 'Changed since it was last applied', problem: true });
-    expect(trunkDeployText(row({ deploy_state: 'legacy', changed_since_deploy: true })).state).toBe('pending');
-    expect(trunkDeployText(row({ deploy_state: null, changed_since_deploy: false })).state).toBe('applied');
+    expect(trunkDeployText(row({ deploy_state: null })).state).toBe('applied');
+    expect(trunkDeployText(row({ deploy_state: null, last_deployed_at: null })).state).toBe('never');
     expect(trunkDeployText(row({ deploy_state: 'saved' }))).toMatchObject({ state: 'pending', problem: true });
     expect(trunkDeployText(row({ deploy_state: 'saved', last_deployed_at: null })).problem).toBeUndefined();
     expect(trunkDeployText(row({ deploy_state: 'failed' }))).toMatchObject({ state: 'failed', problem: true });

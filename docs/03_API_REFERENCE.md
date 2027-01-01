@@ -261,7 +261,8 @@ Trunk `state`: `signed_in`, `by_address` (a PBX, SBC or carrier peer that does n
 `connecting`, `not_signed_in`, `down`, `not_running` (applied but not loaded), `not_applied` (never applied; a running
 gateway of the same name is not reported), `off`, `off_running` (switched off but still running), `removing` (deleted,
 still held on the phone system until released; not counted in `total`), `unknown` (FreeSWITCH not reachable).
-`applied: "pending"` means the trunk was edited after its last apply (`updated_at > last_deployed_at`). IVR: callers
+Trunk `applied`: `applied`, `failed` (the last apply failed or was refused), `never`; `pending` only when the gateway
+module records a saved-but-not-applied edit (`deploy_state = 'saved'`, not written yet — known limit). IVR: callers
 always hear the latest published version (the internal lookup serves it); a deploy writes the number bindings, so
 `pending` means published but never deployed, and `failed` means the last deploy failed or only partly worked. Super Admin only: `calling.version`, `calling.uptimeSec`, `calling.profiles`
 (`[{ name, running }]`), `trunks.items[].tenant` / `.message`, `trunks.serverOnly` (gateways running on the server that
@@ -269,8 +270,8 @@ no tenant owns; left out when the platform's trunk names could not be read), `iv
 `ivr.sharedFile.message` / `.at`, and `unmanaged`
 (`{ available, total, complete, groups: [{ owner, label, count }] }` — dialplan rules not managed by FS-ENRS, counted
 by owner; informational). Tenant admins never receive addresses, realms, user names, FreeSWITCH version, profile
-names, file paths, deploy messages, other tenants' items or server rules. Known limit: a PBX trusted only by an ACL,
-with no gateway entry, is not listed as a trunk.
+names, file paths, deploy messages, other tenants' items or server rules. Known limits: a PBX trusted only by an ACL,
+with no gateway entry, is not listed as a trunk; a trunk edited but not applied yet still reads "Applied" (see above).
 
 ---
 

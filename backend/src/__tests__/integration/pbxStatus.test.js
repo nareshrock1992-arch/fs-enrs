@@ -89,8 +89,8 @@ beforeAll(async () => {
        ($1,$7,'generic_sip','10.1.1.4',true,false,now(),'deployed',NULL),
        ($1,$8,'generic_sip','10.1.1.5',true,true,NULL,'never',NULL)`,
     [tenantA, tenantB, GW.a, GW.aAvaya, GW.b, GW.aOld, GW.aOff, GW.aNew]);
-  // The Avaya peer was edited after its last apply (the real signal: an edit sets only updated_at).
-  await query(`UPDATE sip_gateways SET last_deployed_at = now() - interval '1 hour' WHERE name = $1`, [GW.aAvaya]);
+  // The Avaya peer's last apply was refused (a deploy outcome the status reports).
+  await query(`UPDATE sip_gateways SET deploy_state = 'refused' WHERE name = $1`, [GW.aAvaya]);
   // Removed in the UI, still held on the phone system until released.
   await query(`UPDATE sip_gateways SET deleted_at = now() WHERE name = $1`, [GW.aOld]);
   await query(`INSERT INTO fs_managed_files (module, kind, file_path, state, message) VALUES ('ivr','dialplan',$1,'failed','reloadxml refused: /etc/freeswitch/dialplan/enrs_ivr.xml line 3')`,
@@ -158,8 +158,8 @@ describe('tenant admin', () => {
     const res = await status('admin-a');
     const avaya = res.body.trunks.items.find((t) => t.name === GW.aAvaya);
     expect(avaya).toMatchObject({ kind: 'Avaya connection', state: 'by_address' });
-    // its problem is only the edit made after the last apply, said in those words
-    expect(avaya).toMatchObject({ applied: 'pending', appliedText: 'Changed since it was last applied' });
+    // its problem is only the refused apply, said in those words
+    expect(avaya).toMatchObject({ applied: 'failed', appliedText: 'The last apply was refused', problem: true });
     const a = res.body.trunks.items.find((t) => t.name === GW.a);
     expect(a).toMatchObject({ kind: 'SIP trunk', state: 'signed_in', applied: 'applied', problem: false });
   });
@@ -177,7 +177,7 @@ describe('tenant admin', () => {
   it('attention lists own items only, with links', async () => {
     const res = await status('admin-a');
     const text = res.body.attention.map((a) => a.text).join(' | ');
-    expect(text).toMatch(/Avaya connection “zz_pbxa_\d+”: changed since it was last applied/);
+    expect(text).toMatch(/Avaya connection “zz_pbxa_\d+”: the last apply was refused/);
     expect(text).toMatch(/1 IVR is published but not deployed yet/);
     expect(text).toMatch(/removed, but still running/i);
     expect(text).not.toMatch(GW.b);
@@ -225,6 +225,8 @@ describe('super admin', () => {
     expect(res.body.scope).toBe('tenant');
     expect(names(res)).toEqual([GW.b]);
     expect(res.body.ivr.items.map((i) => i.name)).toEqual(['ZZ ST B secret IVR']);
+    // tenant selected: other tenants' platform trunks are still never listed as "outside the platform"
+    expect(res.body.trunks.serverOnly.map((s) => s.name)).toEqual([GW.stray]);
     expect((await status('sa', '?tenant_id=abc')).status).toBe(400);
   });
 });
