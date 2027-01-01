@@ -1134,7 +1134,7 @@ async function handleEvent(evt) {
     const uuid   = evt.getHeader('Unique-ID');
     const digit  = evt.getHeader('DTMF-Digit');
     const dur    = evt.getHeader('DTMF-Duration');
-    emit('channel.dtmf', { uuid, digit, duration: dur });
+    // SEC-ENS-GATHER-PIN: keypad digits (ENS PINs) are never sent to browsers. No page used 'channel.dtmf'.
     eslEvents.emit('DTMF', { uuid, digit, duration: dur });
     return;
   }

@@ -35,7 +35,7 @@ import { generateIvrExecutorLua } from '../../utils/luaGenerator.js';
  */
 function makeSession({ vars = {}, digits = [], readyAfter = Infinity } = {}) {
   const calls = [];
-  const state = { vars: { ...vars }, hungUp: false };
+  const state = { vars: { ...vars }, hungUp: false, pgdArgs: [] };
   const digitQ = [...digits];
   const record = (name, ...args) => { calls.push([name, ...args]); return calls.length; };
   const stillReady = () => !state.hungUp && calls.length < readyAfter;
@@ -49,7 +49,7 @@ function makeSession({ vars = {}, digits = [], readyAfter = Infinity } = {}) {
     execute(app, data) { record('execute', app, data == null ? '' : String(data)); return true; },
     flushDigits() { record('flushDigits'); return true; },
     getDigits() { const d = digitQ.length ? digitQ.shift() : ''; record('getDigits', d); return d; },
-    playAndGetDigits() { const d = digitQ.length ? digitQ.shift() : ''; record('playAndGetDigits', d); return d; },
+    playAndGetDigits(...args) { const d = digitQ.length ? digitQ.shift() : ''; state.pgdArgs.push(args.map(String)); record('playAndGetDigits', d); return d; },
     hangup(cause) { state.hungUp = true; record('hangup', cause == null ? '' : String(cause)); },
   };
   return { session, calls, state };
@@ -212,7 +212,7 @@ export function runExecutor({
     throw new Error('executor Lua runtime error under Fengari: ' + err);
   }
 
-  return { calls, vars: state.vars, logs, httpLog, tmpRemoved, tmpLeft: [...tmpFiles.keys()].filter((k) => !tmpRemoved.includes(k)) };
+  return { calls, vars: state.vars, pgdArgs: state.pgdArgs, logs, httpLog, tmpRemoved, tmpLeft: [...tmpFiles.keys()].filter((k) => !tmpRemoved.includes(k)) };
 }
 
 /** Convenience: the apps a node executed, e.g. [['execute','transfer','100 XML default']]. */

@@ -17,6 +17,7 @@ const NEED = { success: false, authorized: false, pin_required: true, reason: 'p
 const posts = (r, p) => r.httpLog.filter((h) => h.url.includes(p));
 const bodies = (r, p) => posts(r, p).map((h) => JSON.parse(h.body || '{}'));
 const setVars = (r) => r.calls.filter((c) => c[0] === 'setVariable');
+const transfers = (r) => r.calls.filter((c) => c[0] === 'execute' && c[1] === 'transfer').map((c) => c[2]);
 const speaks = (r) => JSON.stringify(r.calls.filter((c) => c[0] !== 'getDigits' && c[0] !== 'playAndGetDigits'));
 
 const GATHER_MODES = {
@@ -34,7 +35,7 @@ function pinFlow(gatherExtra = {}, extraNodes = {}) {
         timeout_seconds: 5, prompt_source_type: 'none', branches: { _default: 'c', timeout: 'c' }, ...gatherExtra },
       c: { type: 'condition', variable: 'caller_pin', operator: 'ens_pin_valid', expected_value: '', true_node: 'e', false_node: 'bad' },
       e: { type: 'ens', ens_config_var: 'ens_configuration_id', next: 'h' },
-      bad: { type: 'hangup' },
+      bad: { type: 'transfer', destination: '9999' },
       h: { type: 'hangup' },
       ...extraNodes,
     },
@@ -50,6 +51,8 @@ const vars = { destination_number: '500', caller_id_number: '1001' };
 // The PIN must never reach a channel variable, a log line or a command line.
 function pinNeverExposed(r, pin) {
   expect(Object.values(r.vars)).not.toContain(pin);
+  for (const c of r.calls) if (c[0] !== 'getDigits' && c[0] !== 'playAndGetDigits') expect(JSON.stringify(c)).not.toContain(pin);
+  for (const a of r.pgdArgs || []) expect(a[6] ?? '').toBe('');   // playAndGetDigits var_name: never a channel variable
   for (const c of setVars(r)) expect(String(c[2])).not.toContain(pin);
   for (const [, msg] of r.logs) expect(msg).not.toContain(pin);
   for (const h of r.httpLog) expect(h.cmd).not.toContain(pin);
@@ -72,6 +75,7 @@ describe.each(Object.entries(GATHER_MODES))('Gather PIN for ENS PIN valid — %s
     const r = runExecutor({ graph: pinFlow(mode), vars, digits: [WRONG_PIN], http: http() });
     expect(bodies(r, '/ens/verify-pin').map((b) => b.pin)).toEqual([WRONG_PIN]);
     expect(posts(r, '/ens/campaign/start-by-config')).toHaveLength(0);
+    expect(transfers(r)).toEqual(['9999 XML default']);
     expect(r.vars.ens_configuration_id).toBeUndefined();
     pinNeverExposed(r, WRONG_PIN);
   });
@@ -79,6 +83,8 @@ describe.each(Object.entries(GATHER_MODES))('Gather PIN for ENS PIN valid — %s
   it('locked caller: refused branch, no campaign, nothing stored on the channel', () => {
     const r = runExecutor({ graph: pinFlow(mode), vars, digits: [PIN], http: http(() => LOCKED) });
     expect(posts(r, '/ens/campaign/start-by-config')).toHaveLength(0);
+    expect(posts(r, '/ens/verify-pin')).toHaveLength(1);
+    expect(transfers(r)).toEqual(['9999 XML default']);
     pinNeverExposed(r, PIN);
   });
 });
@@ -111,6 +117,39 @@ describe('Gather PIN variable — other paths that could copy it', () => {
     const r = runExecutor({ graph: flow, vars, digits: [], http: http() });
     expect(bodies(r, '/ens/verify-pin').map((b) => b.pin)).toEqual([PIN]);
     expect('caller_pin' in r.vars).toBe(false);
+    pinNeverExposed(r, PIN);
+  });
+});
+
+describe('Gather PIN — audio prompt, letter case, shared variable', () => {
+  it.each(Object.entries(GATHER_MODES))('audio prompt (%s): playAndGetDigits gets no variable name, PIN stays in memory', (_n, mode) => {
+    const extra = mode.retry_mode ? { prompt_source_type: 'audio', prompt_audio_url: '/media/pin.wav' } : { prompt_source_type: 'audio', prompt_audio_url: '/media/pin.wav' };
+    const r = runExecutor({ graph: pinFlow({ ...mode, ...extra }), vars, digits: [PIN], http: http() });
+    expect(r.pgdArgs.length).toBeGreaterThan(0);
+    expect(bodies(r, '/ens/campaign/start-by-config')).toHaveLength(1);
+    pinNeverExposed(r, PIN);
+  });
+
+  it('Menu writes Caller_PIN, the check reads caller_pin: still kept out of the channel (names compared without case)', () => {
+    const flow = pinFlow({ variable_name: 'Caller_PIN' });
+    const r = runExecutor({ graph: flow, vars, digits: [PIN], http: http() });
+    expect(bodies(r, '/ens/verify-pin').map((b) => b.pin)).toEqual([PIN]);
+    expect(bodies(r, '/ens/campaign/start-by-config')).toHaveLength(1);
+    pinNeverExposed(r, PIN);
+  });
+
+  it('a later menu that reuses the PIN variable name is treated as secret too (no report label, no ${} value)', () => {
+    const flow = pinFlow({ variable_name: 'gather_result', branches: { _default: 'm2', timeout: 'm2' } }, {
+      m2: { type: 'gather', min_digits: 1, max_digits: 1, prompt_source_type: 'none', branches: { 1: 'say', _default: 'say' } },
+      say: { type: 'say', text: 'Choice ${gather_result}', next: 'c' },
+    });
+    flow.nodes.c = { ...flow.nodes.c, variable: 'gather_result' };
+    flow.nodes = withReportTags({ ...flow.nodes, m2: { ...flow.nodes.m2, report_category: 'Lang', report_labels: { 1: 'One' } } }, 'Main IVR');
+    const r = runExecutor({ graph: flow, vars, digits: [PIN, '1'], http: http() });
+    expect(setVars(r).filter((c) => c[1].startsWith('cx_'))).toEqual([]);
+    expect(speaks(r)).not.toContain('Choice 1');
+    expect(bodies(r, '/ens/verify-pin').map((b) => b.pin)).toEqual(['1']);   // the condition reads the latest value
+    pinNeverExposed(r, PIN);
   });
 });
 

@@ -343,6 +343,11 @@ export async function validateGraph(graph, tenantId, { alreadyPublished = false 
     }
   }
 
+  // SEC-ENS-GATHER-PIN: a variable an "ENS PIN valid" condition checks and a Menu / Set Variable step writes is
+  // kept in the IVR program's memory only (luaGenerator SECRET_INPUT), so ${name} of it expands to nothing.
+  // Warn (never block) where the flow relies on that value elsewhere, or shares the variable with another step.
+  for (const w of pinVariableWarnings(nodes)) warnings.push(w);
+
   if (errors.length > 0) return { valid: false, errors, warnings };
 
   // ── Pass 2e: DB foreign key existence checks ──────────────────────────────
@@ -482,4 +487,30 @@ export async function validateGraph(graph, tenantId, { alreadyPublished = false 
       unreachable: Object.keys(nodes).length - reachable.size,
     },
   };
+}
+
+/** Same rule as the generated executor (luaGenerator.js SECRET_INPUT), names compared without case. */
+export function pinVariableWarnings(nodes) {
+  const out = [];
+  const lc = (v) => String(v || '').toLowerCase();
+  const writers = new Map();   // lower-case name -> node ids that write it
+  const addWriter = (name, nid) => { const k = lc(name); if (!k) return; if (!writers.has(k)) writers.set(k, []); writers.get(k).push(nid); };
+  for (const [nid, n] of Object.entries(nodes || {})) {
+    if (n?.type === 'gather') addWriter(n.variable_name || 'gather_result', nid);
+    if (n?.type === 'set_variable' && typeof n.variable === 'string') addWriter(n.variable, nid);
+  }
+  const pinVars = new Set();
+  for (const n of Object.values(nodes || {})) {
+    if (n?.type === 'condition' && n.operator === 'ens_pin_valid' && typeof n.variable === 'string' && writers.has(lc(n.variable))) pinVars.add(lc(n.variable));
+  }
+  for (const v of pinVars) {
+    const w = writers.get(v);
+    if (w.length > 1) out.push(`Variable "${v}" holds an ENS PIN and is also written by ${w.length - 1} other step(s) (${w.join(', ')}): those steps' digits are treated as a PIN too (not spoken, not sent, no report label). Give the PIN step its own variable name.`);
+    const ref = new RegExp('\\$\\{' + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\}', 'i');
+    for (const [nid, n] of Object.entries(nodes || {})) {
+      const text = JSON.stringify(n ?? {});
+      if (ref.test(text)) out.push(`Node "${nid}": \${${v}} holds an ENS PIN and is kept secret — it is spoken or sent as nothing. Remove the reference.`);
+    }
+  }
+  return out;
 }
