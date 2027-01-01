@@ -464,7 +464,8 @@ export function explainNumber({ number, registry = null, inspection = null, insp
   const first = (route.hops.at(-1)?.caveats || []).find((c) => mayTakeCallFirst(c, number)) || null;
   if (first) {
     determinate = false;
-    const does = describeActions(first.actions);
+    // Tenant admins never learn what a server rule does (only an FS-ENRS hand-off is described to them).
+    const does = platform || platformHandoff(first) ? describeActions(first.actions) : [];
     step(`${platform ? `The rule ${quote(first.name)}` : 'A rule on the phone system'} may take the call first, depending on ` +
       `${platform ? 'a setting of the server or the call that cannot be checked here' : 'the server or the call'}` +
       `${does.length ? `: it ${join(does)}` : ''}.${t ? ' Only when it does not apply:' : ''}`);

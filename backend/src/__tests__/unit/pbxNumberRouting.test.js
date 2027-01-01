@@ -456,6 +456,7 @@ describe('lab check: a rule that cannot be evaluated may take the call first', (
     const t = explainNumber({ number: '1222', registry: reg(), inspection, platform: false });
     expect(text(t)).toMatch(/A rule on the phone system may take the call first/);
     expect(text(t)).not.toMatch(/“enum”/);
+    expect(text(t)).not.toMatch(/ENUM/);
   });
 
   it('rules without a number condition, continuing rules and rules whose number does not match are not reported', async () => {
