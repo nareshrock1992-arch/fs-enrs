@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
 import { guardedQuery } from '../services/mediaDependencyService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { withoutPin } from '../services/pinGuard.js';
 import { confList, confKick, confMute, confUnmute, confPlay } from '../services/eslService.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 import { isEslToken } from '../middleware/conferenceAccess.js';
@@ -20,6 +21,10 @@ async function validateGatewayTenant(gatewayId, tenantId) {
   if (gw.tenant_id !== tenantId) throw Object.assign(new Error('Gateway does not belong to this tenant'), { status: 403 });
 }
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
+// W0 PR-A: a stored PIN is 4–12 digits. Blank / null = keep the current PIN. The ERS PIN is never asked of someone
+// reporting an emergency (owner 2026-12-31: ERS invocation is open to anyone).
+const pinField = z.preprocess(v => (v === '' ? null : v),
+  z.string().regex(/^\d{4,12}$/, 'PIN must be 4 to 12 digits').nullable().optional());
 const boolDef = (def) => z.boolean().default(def);
 const intDef  = (def, min = 0, max = 9999) => z.number().int().min(min).max(max).default(def);
 
@@ -85,7 +90,7 @@ const ErsConfigSchema = z.object({
   ring_timeout_seconds:         z.number().int().min(10).max(7200).optional().nullable(),
 
   // Auth / access
-  pin:                          emptyToNull,
+  pin:                          pinField,
   allow_rejoin:                 boolDef(true),
   cli_authentication:           boolDef(false),
 
@@ -207,7 +212,7 @@ export const listConfigurations = asyncHandler(async (req, res) => {
      WHERE deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2) AND ($1::int IS NULL OR organization_id = $1)`,
     [orgId, effectiveTenantId(req)]
   );
-  res.json({ configurations: rows, total: cnt[0].total, page, limit });
+  res.json({ configurations: rows.map(withoutPin), total: cnt[0].total, page, limit });
 });
 
 // ── Get ──────────────────────────────────────────────────────────────────────
@@ -234,7 +239,7 @@ export const getConfiguration = asyncHandler(async (req, res) => {
     ),
   ]);
 
-  res.json({ ...rows[0], ...tierData, active_incidents: activeResult.rows });
+  res.json({ ...withoutPin(rows[0]), ...tierData, active_incidents: activeResult.rows });
 });
 
 // ── Create ───────────────────────────────────────────────────────────────────
@@ -322,7 +327,7 @@ export const createConfiguration = asyncHandler(async (req, res) => {
   ]);
 
   const tierData = await loadTierData(cfg.id);
-  res.status(201).json({ ...cfg, ...tierData });
+  res.status(201).json({ ...withoutPin(cfg), ...tierData });
 });
 
 // ── Update ───────────────────────────────────────────────────────────────────
@@ -423,7 +428,7 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
   await Promise.all(updates);
 
   const tierData = await loadTierData(req.params.id);
-  res.json({ ...rows[0], ...tierData });
+  res.json({ ...withoutPin(rows[0]), ...tierData });
 });
 
 // ── Delete ───────────────────────────────────────────────────────────────────

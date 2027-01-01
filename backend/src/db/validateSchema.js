@@ -35,6 +35,9 @@ const REQUIRED = {
   ],
   // Migration 057 (0e tenant audit): every audit writer names this column, so new code must not run without it.
   audit_logs: ['id', 'action', 'entity_type', 'details', 'created_at', 'tenant_id'],
+  // Migration 062 (W0 PR-A): wrong-PIN counting and lockout; the PIN guard must not run without it.
+  pin_attempts: ['id', 'service_type', 'configuration_id', 'tenant_id', 'caller_key', 'outcome', 'locked_until',
+    'created_at', 'cleared_at'],
   // Migrations 054 (0-G1 gateway safety), 055 (global gateway names) and 059 (0-G2 encrypted trunk
   // passwords): new code must not run without them.
   sip_gateways: [

@@ -116,6 +116,10 @@ describe('Deploy of an already-published version (alreadyPublished)', () => {
 });
 
 describe('ENS start-by-config tenant check (IVR-12)', () => {
+  // W0 PR-A: after the tenant check the handler reads the configuration's PIN (default here: no row → no PIN
+  // check, as for a service without a PIN). The PIN rules themselves: integration/pinGuard.test.js.
+  beforeEach(() => { query.mockResolvedValue({ rows: [] }); });
+  afterEach(() => { query.mockReset(); });
   const call = async (body) => {
     const res = { status: vi.fn(() => res), json: vi.fn(() => res) };
     await startCampaignByConfig({ body }, res, (e) => { throw e; });
@@ -150,6 +154,14 @@ describe('ENS start-by-config tenant check (IVR-12)', () => {
     query.mockResolvedValueOnce({ rows: [] });
     await call({ configuration_id: 42, ivr_number: '1222' });
     expect(createCampaignByConfigId).toHaveBeenCalledTimes(1);
+  });
+  it('W0 PR-A: a configuration with a PIN is not started without it', async () => {
+    query.mockResolvedValueOnce({ rows: [{ config_tenant: 3, number_tenants: [3] }] });
+    query.mockResolvedValueOnce({ rows: [{ id: 42, tenant_id: 3, pin: '1234' }] });
+    const res = await call({ configuration_id: 42, ivr_number: '1222' });
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.json.mock.calls[0][0].reason).toBe('pin_required');
+    expect(createCampaignByConfigId).not.toHaveBeenCalled();
   });
   it('an old executor without ivr_number still works, unless required', async () => {
     await call({ configuration_id: 42 });

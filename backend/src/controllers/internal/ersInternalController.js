@@ -8,7 +8,7 @@ import { getConferenceMemberCount } from '../../services/eslService.js';
 import { startRingAll, lookupCallerIdentity } from '../../services/ersRingService.js';
 import { resolveConferenceRoom, getConferenceProfile } from '../../services/conferenceManager.js';
 import { config } from '../../config/index.js';
-import { uniqueByDialTarget } from '../../services/contactIdentity.js';
+import { uniqueByDialTarget, legacyMobileMatch } from '../../services/contactIdentity.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
 
@@ -1072,10 +1072,8 @@ export const ersPlaybackAuthorize = asyncHandler(async (req, res) => {
     return res.json({ authorized: false, reason: 'not_configured' });
   }
 
-  const callerLast9 = caller.replace(/\D/g, '').slice(-9);
-  const allowed = (line.authorized_callers || []).some(n =>
-    String(n).replace(/\D/g, '').slice(-9) === callerLast9
-  );
+  // W0 PR-A (P-10): full-number match by the platform rule, no longer the last 9 digits only.
+  const allowed = (line.authorized_callers || []).some(n => legacyMobileMatch(String(n), caller));
   if (!allowed) {
     await logAttempt('rejected', 'caller not in authorized list');
     return res.json({ authorized: false, reason: 'not_authorized' });

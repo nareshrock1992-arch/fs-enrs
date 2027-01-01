@@ -39,6 +39,7 @@ const REVIEWED = {
                                                            // + 0c: hard-link backup of the checked file (.<name>.<ms>.<hex>[.legacy].bak; 'wx' 0600 copy where links fail), unlink of that backup when nothing was written, restore (temp → rename; unlink of a new file that had no predecessor), pruning of own old .bak backups
   'src/services/mediaDependencyService.js': 3,             // media quarantine moves
   'src/services/piperClient.js': 1,                        // TTS audio
+  'src/utils/luaGenerator.js': 1,                          // W0 PR-A (2026-12-28): generated Lua (not the backend) writes a request body carrying a PIN to its own os.tmpname() file (mkstemp 0600), sent with curl --data-binary @file and removed at once
 };
 
 // Reviewed ESL commands that run code on the FreeSWITCH host. Count = lines.

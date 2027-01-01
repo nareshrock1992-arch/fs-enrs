@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { requireAuth } from '../../middleware/auth.js';
-import { adminOnly, adminOrOp } from '../../middleware/rbac.js';
+import { superAdminOnly, adminOnly, adminOrOp } from '../../middleware/rbac.js';
 import * as ctrl from '../../controllers/ensController.js';
 
 const router = Router();
@@ -15,6 +15,7 @@ router.get('/configurations/:id',     adminOrOp, ctrl.getConfiguration);
 router.post('/configurations',        adminOnly,  ctrl.createConfiguration);
 router.put('/configurations/:id',     adminOnly,  ctrl.updateConfiguration);
 router.patch('/configurations/:id/toggle', adminOnly, ctrl.toggleActive);
+router.post('/configurations/:id/pin-lockouts/clear', superAdminOnly, ctrl.clearPinLockouts);   // W0 PR-A
 router.delete('/configurations/:id',  adminOnly,  ctrl.deleteConfiguration);
 
 // Notifications

@@ -1,4 +1,5 @@
 import { notify } from '../../components/ui/Toast.jsx';
+import PinField, { pinError } from '../../components/ui/PinField.jsx';
 import { useEffect, useState, useMemo } from 'react';
 import { useAuthStore } from '../../store/authStore.js';
 import PageHeader from '../../components/ui/PageHeader.jsx';
@@ -191,7 +192,9 @@ export default function ErsConfigList() {
     [contacts, form.organization_id]
   );
 
+
   async function handleSave() {
+    if (pinError(form.pin)) { setError(pinError(form.pin)); return; }
     setSaving(true); setError('');
     try {
       const payload = {
@@ -283,7 +286,8 @@ export default function ErsConfigList() {
         ring_timeout_seconds:         full.ring_timeout_seconds ?? '',
         sip_gateway_id:               full.sip_gateway_id ?? '',
         gateway_override:             full.gateway_override ?? '',
-        pin:                          full.pin ?? '',
+        pin:                          '',   // the API never returns the PIN (W0 PR-A); blank = keep it
+        pin_set:                      Boolean(full.pin_set),
         allow_rejoin:                 full.allow_rejoin ?? true,
         cli_authentication:           full.cli_authentication ?? false,
         primary_retry_count:          full.primary_retry_count ?? 3,
@@ -708,13 +712,9 @@ export default function ErsConfigList() {
             <section>
               <p className="text-xs font-bold text-text-secondary uppercase tracking-wider mb-3">Auth & Access</p>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="label">PIN (optional)</label>
-                  <input className="input" type="password" value={form.pin}
-                         onChange={e => f('pin', e.target.value)}
-                         placeholder="Leave blank to disable PIN auth"
-                         maxLength={20} autoComplete="new-password" />
-                </div>
+                <PinField label="PIN (optional)" value={form.pin} onChange={(v) => f('pin', v)}
+                          pinSet={form.pin_set}
+                          hint="4–12 digits. Not asked when someone reports an emergency: anyone can start an ERS emergency." />
                 <div className="flex flex-col gap-3 pt-1">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input type="checkbox" checked={form.allow_rejoin}
@@ -722,10 +722,11 @@ export default function ErsConfigList() {
                     <span className="text-sm text-text-primary">Allow Rejoin</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={form.cli_authentication}
+                    <input type="checkbox" checked={form.cli_authentication} aria-describedby="ers-cli-auth-hint"
                            onChange={e => f('cli_authentication', e.target.checked)} />
                     <span className="text-sm text-text-primary">CLI Authentication</span>
                   </label>
+                  <p id="ers-cli-auth-hint" className="text-[11px] text-text-muted -mt-2">Not applied when someone reports an emergency: anyone can start an ERS emergency.</p>
                 </div>
               </div>
             </section>

@@ -74,7 +74,7 @@ function makeSession({ vars = {}, digits = [], readyAfter = Infinity } = {}) {
  *               "No such file"), e.g. to load fs-cc's cc_hours.lua and hours files.
  *   internalKey FreeSWITCH's FS_INTERNAL_KEY environment value, read by the executor with os.getenv
  *               (0c, C-D2: the key is never written into the generated file); null = not set
- * @returns { calls, vars, logs, httpLog }
+ * @returns { calls, vars, logs, httpLog, tmpRemoved, tmpLeft }   (tmpLeft: temporary files never removed)
  */
 export function runExecutor({
   graph, vars = {}, http = {}, digits = [], now = 1_000_000,
@@ -84,6 +84,10 @@ export function runExecutor({
   const logs = [];
   const httpLog = [];
   let clock = now;
+  // Temporary files written by the executor (os.tmpname + io.open "w"); removed ones stay listed in tmpRemoved.
+  const tmpFiles = new Map();
+  const tmpRemoved = [];
+  let tmpSeq = 0;
 
   // Always answer the mocked /ivr/lookup with the provided graph unless the test
   // overrode it in `http`.
@@ -107,7 +111,9 @@ export function runExecutor({
     const urlMatches = [...cmd.matchAll(/['"](https?:\/\/[^'"]+)['"]/g)];
     const url = urlMatches.length ? urlMatches[urlMatches.length - 1][1] : '';
     const bodyMatch = cmd.match(/-d '([^']*)'/);
-    const body = bodyMatch ? bodyMatch[1] : null;
+    // W0 PR-A: a body carrying a PIN is sent from a private temporary file (--data-binary '@<path>').
+    const fileMatch = cmd.match(/--data-binary '@([^']+)'/);
+    const body = bodyMatch ? bodyMatch[1] : fileMatch ? (tmpFiles.get(fileMatch[1]) ?? null) : null;
     const isPiper = /\/synthesize/.test(url);
     httpLog.push({ url, body, cmd });
     if (/\bGET\b/.test(cmd) === false && /\/ivr\//.test(url) && advanceOnPoll) clock += advanceOnPoll;
@@ -143,6 +149,9 @@ export function runExecutor({
       return { read() { return out; }, close() { return true; } };
     },
     clock() { return clock; },
+    tmpname() { tmpSeq += 1; return `/tmp/lua_harness_${tmpSeq}`; },
+    writeTmp(p, text) { tmpFiles.set(String(p), String(text)); return true; },
+    removeTmp(p) { const k = String(p); if (tmpFiles.has(k)) tmpRemoved.push(k); return true; },
     readFile(p) {
       const k = String(p);
       return files && Object.prototype.hasOwnProperty.call(files, k) ? String(files[k]) : false;
@@ -154,13 +163,27 @@ export function runExecutor({
     io.popen   = function(c) return H:popen(c) end
     os.time    = function() return H:clock() end
     os.execute = function() return 0 end
-    os.remove  = function() return true end
+    os.remove  = function(p) return H:removeTmp(p) end
+    os.tmpname = function() return H:tmpname() end
+    -- Writes only to harness temporary files (W0 PR-A secret bodies); reads keep their usual behaviour.
+    local real_open = io.open
+    io.open = function(p, mode)
+      if mode and mode:find("w", 1, true) and tostring(p):find("^/tmp/lua_harness_") then
+        local buf = {}
+        return { write = function(self, t) buf[#buf + 1] = tostring(t); return self end,
+                 close = function(self) H:writeTmp(p, table.concat(buf)); return true end }
+      end
+      if real_open then return real_open(p, mode) end
+      return nil, tostring(p) .. ": No such file or directory"
+    end
     -- Pure Lua (a JS null would arrive as a truthy userdata): only FS_INTERNAL_KEY is set.
     os.getenv  = function(k) if k == "FS_INTERNAL_KEY" then return ${internalKey == null ? 'nil' : JSON.stringify(String(internalKey))} end return nil end
   `;
   const fileBootstrap = files ? `
     local H = __harness
+    local tmp_open = io.open
     io.open = function(p, mode)
+      if mode and mode:find("w", 1, true) then return tmp_open(p, mode) end
       local src = H:readFile(p)
       if not src then return nil, tostring(p) .. ": No such file or directory" end
       return { read = function(self, n) return src end, close = function(self) return true end }
@@ -189,7 +212,7 @@ export function runExecutor({
     throw new Error('executor Lua runtime error under Fengari: ' + err);
   }
 
-  return { calls, vars: state.vars, logs, httpLog };
+  return { calls, vars: state.vars, logs, httpLog, tmpRemoved, tmpLeft: [...tmpFiles.keys()].filter((k) => !tmpRemoved.includes(k)) };
 }
 
 /** Convenience: the apps a node executed, e.g. [['execute','transfer','100 XML default']]. */

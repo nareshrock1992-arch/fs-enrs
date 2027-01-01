@@ -8,7 +8,10 @@
 -- Flow:
 --   1. GET /internal/ens/lookup?number=<dest> — fetch ENS config
 --   2. If cfg.pin_required → collect DTMF → POST /internal/ens/verify-pin
---      (max 3 attempts; hangup CALL_REJECTED on failure)
+--      (max 3 attempts in this call; hangup CALL_REJECTED on failure). The backend
+--      counts wrong PINs across calls and locks a caller out (W0 PR-A,
+--      services/pinGuard.js); a request carrying the PIN is sent from a private
+--      temporary file, never on the curl command line.
 --   3. Play prompt → record blast message to ENRS_REC_DIR/<filename>.wav
 --      (validates file ≥ 5000 bytes; hangup if too short)
 --   4. POST /internal/ens/campaign/start — backend manages outbound delivery
@@ -85,6 +88,33 @@ local function http_post(path, payload)
   return ok and d or nil
 end
 
+-- W0 PR-A: POST whose body carries the PIN. The body goes through a private temporary
+-- file (os.tmpname creates it mode 0600; removed at once) with curl --data-binary, so
+-- the PIN is never in a process argument list. No -f: a refusal (401/423/503) still
+-- returns its JSON reason. 40 s: the backend may pause while a service is under attack.
+local function post_secret(path, payload)
+  if not json then return nil end
+  local okt, tmp = pcall(os.tmpname)   -- raises when the file cannot be made
+  local f = okt and tmp and io.open(tmp, "w")
+  if not f then
+    log("ERR", "cannot create a temporary file for " .. path)
+    return nil
+  end
+  f:write(json.encode(payload))
+  f:close()
+  local cmd = string.format(
+    "curl -s -m 40 -X POST -H 'Content-Type: application/json' -H 'X-Internal-Key: %s' --data-binary '@%s' '%s%s' 2>/dev/null",
+    API_KEY, tmp, API_BASE, path
+  )
+  local h = io.popen(cmd)
+  local raw = h and h:read("*a") or ""
+  if h then h:close() end
+  os.remove(tmp)
+  if raw == "" then return nil end
+  local ok, d = pcall(json.decode, raw)
+  return ok and d or nil
+end
+
 local _tts_dir = nil
 local _tts_seq = 0
 
@@ -130,9 +160,12 @@ local function speak(text)
   -- No flite fallback; mod_flite is disabled.
 end
 
+-- W0 PR-A (T-1): the former `read` call returned read_result (the read STATUS, e.g.
+-- "success"), never the digits, and its empty sound-file argument shifted the other
+-- arguments — so no PIN could ever be accepted. getDigits returns the digits themselves
+-- (same call as the IVR executor's gather); the digits never go into a channel variable.
 local function collect_digits(timeout_ms, max_len)
-  session:execute("read", string.format("%d %d %s noname %d #", 1, max_len or 10, "", timeout_ms or 7000))
-  return session:getVariable("read_result") or ""
+  return session:getDigits(max_len or 20, "#", timeout_ms or 8000, 3000) or ""
 end
 
 -- ── Main ──────────────────────────────────────────────────────────────────────
@@ -170,6 +203,7 @@ if cfg.pin_required then
   local verified = false
   local attempts = 0
   local max_attempts = 3
+  session:flushDigits()   -- keys pressed before the prompt are not part of the PIN
 
   repeat
     if attempts == 0 then
@@ -178,7 +212,7 @@ if cfg.pin_required then
       speak("Incorrect PIN. Please try again.")
     end
 
-    local entered = collect_digits(8000, 8)
+    local entered = collect_digits(8000, 20)
 
     if entered == "" then
       speak("No PIN entered. Goodbye.")
@@ -186,18 +220,33 @@ if cfg.pin_required then
       return
     end
 
-    local verify = http_post("/ens/verify-pin", {
+    local verify = post_secret("/ens/verify-pin", {
       trigger_number = dest,
       pin            = entered,
+      caller_number  = caller,
     })
 
     if verify and verify.authorized then
       log("INFO", "PIN authorized: " .. dest)
       verified = true
       verified_pin = entered
-    else
+    elseif verify and verify.reason == "invalid_pin" then
       attempts = attempts + 1
       log("WARN", "PIN attempt " .. attempts .. " failed for " .. dest)
+    else
+      -- Locked out, busy, or no answer from the backend: end the call (an error is
+      -- never counted as a wrong PIN).
+      local reason = verify and verify.reason or "unavailable"
+      log("WARN", "PIN check refused for " .. dest .. ": " .. reason)
+      if reason == "locked" then
+        speak("Access to this service is temporarily locked. Goodbye.")
+      elseif reason == "busy" then
+        speak("The service is busy. Please call again in a moment. Goodbye.")
+      else
+        speak("The service is temporarily unavailable. Please try again later.")
+      end
+      session:hangup("CALL_REJECTED")
+      return
     end
   until verified or attempts >= max_attempts
 
@@ -247,12 +296,19 @@ log("INFO", "Recording saved: " .. rec_path .. " bytes=" .. rec_size)
 speak("Thank you. Starting your emergency notification now. Please stay on the line for confirmation.")
 session:sleep(400)
 
-local campaign = http_post("/ens/campaign/start", {
+local start_body = {
   trigger_number = dest,
   recording_file = rec_path,
   caller_number  = caller,
   pin            = verified_pin,   -- nil (omitted) when the service has no PIN
-})
+}
+-- With a PIN: sent from a temporary file (W0 PR-A). Without: the original request.
+local campaign
+if verified_pin then
+  campaign = post_secret("/ens/campaign/start", start_body)
+else
+  campaign = http_post("/ens/campaign/start", start_body)
+end
 
 if not campaign or not campaign.success then
   local err_msg = campaign and campaign.error or "no response from server"

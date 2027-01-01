@@ -168,6 +168,13 @@ Response 200:
 }
 ```
 
+### ENS operator PIN (W0 PR-A) — ERS starts never ask for one
+`/ens/verify-pin` (by `trigger_number`, or `configuration_id` + `ivr_number`), `/ens/campaign/start` and
+`/ens/campaign/start-by-config` check the ENS operator PIN (401 `pin_required` / `invalid_pin`, 423 `locked`, 503 `busy`).
+Send a body that carries a PIN from a private temporary file (`curl --data-binary @file`), never on the command line.
+ERS invocation is open to anyone (owner 2026-12-31): `/ers/incidents`, `/ers/ring-all` and `/ers/overflow/enqueue` ask
+no PIN and check no caller number, whatever the service is configured with.
+
 ### Create incident
 ```
 POST /api/v1/internal/ers/incidents
