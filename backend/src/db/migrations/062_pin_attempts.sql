@@ -15,7 +15,8 @@
 --   Read and written only by services/pinGuard.js.
 --
 -- Rollback (older code never reads this table):
---   BEGIN; DROP TABLE IF EXISTS pin_attempts; COMMIT;
+--   BEGIN; DROP TABLE IF EXISTS pin_attempts;
+--          DELETE FROM schema_migrations WHERE version = '062_pin_attempts.sql'; COMMIT;
 
 BEGIN;
 
