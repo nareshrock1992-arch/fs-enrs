@@ -287,7 +287,7 @@ Fired when a DTMF digit is pressed.
 - `DTMF-Digit` → `digit`
 - `DTMF-Duration` → `duration`
 
-**Socket event emitted:** `channel.dtmf { uuid, digit, duration }`
+**Socket event:** none. Keypad digits (ENS PINs) are never sent to browsers (SEC-ENS-GATHER-PIN; `channel.dtmf` was removed, no page used it).
 
 **Internal event emitted:** `eslEvents.emit('DTMF', { uuid, digit, duration })`
 

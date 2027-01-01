@@ -52,7 +52,9 @@ const vars = { destination_number: '500', caller_id_number: '1001' };
 function pinNeverExposed(r, pin) {
   expect(Object.values(r.vars)).not.toContain(pin);
   for (const c of r.calls) if (c[0] !== 'getDigits' && c[0] !== 'playAndGetDigits') expect(JSON.stringify(c)).not.toContain(pin);
-  for (const a of r.pgdArgs || []) expect(a[6] ?? '').toBe('');   // playAndGetDigits var_name: never a channel variable
+  // playAndGetDigits(min, max, tries, timeout, terminators, file, invalid_file, regex, var_name, digit_timeout):
+  // var_name (index 8) must stay empty, or FreeSWITCH itself would store the digits in a channel variable.
+  for (const a of r.pgdArgs || []) { expect(a.length).toBeGreaterThanOrEqual(9); expect(a[8]).toBe(''); }
   for (const c of setVars(r)) expect(String(c[2])).not.toContain(pin);
   for (const [, msg] of r.logs) expect(msg).not.toContain(pin);
   for (const h of r.httpLog) expect(h.cmd).not.toContain(pin);

@@ -22,6 +22,10 @@ describe('pinVariableWarnings', () => {
     expect(w).toHaveLength(1);
     expect(w[0]).toMatch(/^Node "s": \$\{caller_pin\} holds an ENS PIN/);
   });
+  it('a Play step using the PIN variable as its file: one warning', () => {
+    const w = pinVariableWarnings({ ...base, p: { type: 'play', audio_source_type: 'variable', audio_variable: 'CALLER_pin', next: 'h' } });
+    expect(w).toEqual([expect.stringMatching(/^Node "p": plays the file named in "caller_pin"/)]);
+  });
   it('a second step writing the PIN variable: one warning listing the writers', () => {
     const w = pinVariableWarnings({ ...base, m: { type: 'gather', variable_name: 'caller_pin', branches: {} } });
     expect(w).toHaveLength(1);

@@ -509,6 +509,9 @@ export function pinVariableWarnings(nodes) {
     const ref = new RegExp('\\$\\{' + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\}', 'i');
     for (const [nid, n] of Object.entries(nodes || {})) {
       const text = JSON.stringify(n ?? {});
+      if (n?.type === 'play' && n.audio_source_type === 'variable' && lc(n.audio_variable || 'recorded_file_path') === v) {
+        out.push(`Node "${nid}": plays the file named in "${v}", which holds an ENS PIN and is kept secret — nothing is played. Use another variable.`);
+      }
       if (ref.test(text)) out.push(`Node "${nid}": \${${v}} holds an ENS PIN and is kept secret — it is spoken or sent as nothing. Remove the reference.`);
     }
   }
