@@ -317,6 +317,9 @@ export const deleteFlow = asyncHandler(async (req, res) => {
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
   await withTransaction(async tq => {
+    // Lock the flow first (same order as bindNumber: flow, then numbers), so a parallel bind waits and then sees the
+    // flow deleted, and the two can never deadlock.
+    await tq(`SELECT id FROM ivr_flows WHERE id = $1 FOR UPDATE`, [flow.id]);
     // Each number that loses this IVR gets a history entry, in the same transaction.
     const { rows: unbound } = await tq(
       `UPDATE emergency_numbers SET ivr_flow_id = NULL WHERE ivr_flow_id = $1
