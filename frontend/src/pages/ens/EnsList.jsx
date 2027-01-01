@@ -1,4 +1,5 @@
 import { notify } from '../../components/ui/Toast.jsx';
+import PinField, { pinError } from '../../components/ui/PinField.jsx';
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { useAuthStore } from '../../store/authStore.js';
 import { Plus, Pencil, Trash2, ToggleLeft, ToggleRight, Users, User, ChevronDown, Search, Play, Check, X } from 'lucide-react';
@@ -324,6 +325,7 @@ export default function EnsList() {
   async function handleSave() {
     const windowError = callWindowError(form);
     if (windowError) { setError(windowError); return; }
+    if (pinError(form.pin)) { setError(pinError(form.pin)); return; }
     setSaving(true); setError('');
     try {
       const payload = {
@@ -382,7 +384,8 @@ export default function EnsList() {
         description:               full.description              ?? '',
         blast_clid:                full.blast_clid               ?? '',
         reply_clid:                full.reply_clid               ?? '',
-        pin:                       full.pin                      ?? '',
+        pin:                       '',            // the API never returns the PIN (W0 PR-A); blank = keep it
+        pin_set:                   Boolean(full.pin_set),
         max_concurrent_calls:      full.max_concurrent_calls     ?? 30,
         calls_per_second:          full.calls_per_second         ?? 10,
         batch_size:                full.batch_size               ?? 30,
@@ -570,12 +573,9 @@ export default function EnsList() {
                 </div>
               </div>
               <div className="max-w-xs">
-                <label className="label">Auth PIN (optional)</label>
-                <input className="input" type="password" value={form.pin}
-                       onChange={e => f('pin', e.target.value)}
-                       placeholder="Leave blank to disable"
-                       maxLength={20} autoComplete="new-password" />
-                <p className="text-[11px] text-text-muted mt-1">Caller must enter this PIN before recording a blast</p>
+                <PinField label="Auth PIN (optional)" value={form.pin} onChange={(v) => f('pin', v)}
+                          pinSet={form.pin_set} configId={modal?.id} clearLockouts={api.ens.clearPinLockouts}
+                          hint="4–12 digits. Caller must enter this PIN before recording a blast. 5 wrong PINs lock that caller out for 15 minutes." />
               </div>
             </Section>
 

@@ -663,13 +663,19 @@ local function exec_condition(s, node)
     -- configured -> always authorized" internally). /ens/lookup never
     -- reads a pin query param at all; the raw PIN is never echoed back
     -- by lookup, matching the documented contract in CLAUDE.md.
+    -- W0 PR-A: the backend counts wrong PINs across calls (lockout); the body
+    -- with the PIN never goes on the curl command line. A verified PIN is kept
+    -- in Lua memory (SVC.pins) for the ens node that starts this service.
     local dest = exp ~= "" and exp or s:getVariable("destination_number") or ""
-    local verify = post("/ens/verify-pin", { trigger_number = dest, pin = val })
+    local verify = SVC.post_secret("/ens/verify-pin", {
+      trigger_number = dest, pin = val, caller_number = s:getVariable("caller_id_number") or "",
+    })
     if verify and verify.authorized then
       local lookup = get("/ens/lookup?number=" .. url_encode(dest) .. "&ivr_number=" .. url_encode(CALL_NUMBER))
       if lookup and lookup.success and lookup.data then
         s:setVariable("ens_configuration_id", tostring(lookup.data.configuration_id))
         s:setVariable("ens_blast_clid",       lookup.data.blast_clid or "")
+        if val ~= "" then SVC.pins[tostring(lookup.data.configuration_id)] = val end
       end
       ok = true
     end
@@ -856,12 +862,16 @@ local function exec_ens(s, node)
 
   -- ivr_number lets the backend refuse a configuration of another tenant: the ID can
   -- come from a session variable, which the publish-time tenant check never sees.
-  local d = post("/ens/campaign/start-by-config", {
+  -- W0 PR-A: a service with a PIN answers pin_required; SVC.start then asks for
+  -- the PIN (unless an ens_pin_valid condition already verified it) and retries.
+  local d = SVC.start(s, "/ens/campaign/start-by-config", {
     configuration_id = cfg_id,
     recording_file   = recording_file,
     caller_number    = caller_number ~= "" and caller_number or nil,
     ivr_number       = CALL_NUMBER,
-  })
+  }, "/ens/verify-pin", {
+    configuration_id = cfg_id, ivr_number = CALL_NUMBER, caller_number = caller_number,
+  }, SVC.pins[tostring(cfg_id)])
 
   if d and d.success and d.campaign_id then
     s:setVariable("ens_notification_uuid", tostring(d.campaign_id))
@@ -871,6 +881,11 @@ local function exec_ens(s, node)
   else
     freeswitch.consoleLog("ERR",
       "[ivr_executor] ens node: blast failed — " .. tostring(d and d.error or "no response") .. "\\n")
+    if d and d.reason then
+      SVC.say_refusal(s, d.reason)
+      s:hangup("CALL_REJECTED")
+      return nil
+    end
   end
 
   return node.next
@@ -1896,10 +1911,13 @@ local function exec_ens_blast_record(s, node)
   local dest = s:getVariable("destination_number") or ""
 
   -- PIN gate — /ens/verify-pin is the single source of truth (handles the
-  -- "no PIN configured -> always authorized" case internally).
-  local authorized = false
+  -- "no PIN configured -> always authorized" case internally). The caller is
+  -- always asked, as before. W0 PR-A: the PIN is checked against the service
+  -- this node starts (its configuration when set, else the dialled number),
+  -- the backend counts wrong PINs across calls, and the PIN never goes on a
+  -- command line.
   local pin_src = node.pin_prompt_source_type or "tts"
-  for attempt = 1, 3 do
+  local function pin_prompt()
     if pin_src == "audio" then
       local pin_audio = resolve_audio(node.pin_prompt_audio_url)
       if pin_audio then
@@ -1912,16 +1930,14 @@ local function exec_ens_blast_record(s, node)
       if prompt == "" then prompt = "Please enter your authorization PIN followed by pound." end
       speak(s, prompt)
     end
-    local pin = s:getDigits(8, "#", 10000)
-    local verify = post("/ens/verify-pin", { trigger_number = dest, pin = pin or "" })
-    if verify and verify.authorized then
-      authorized = true
-      break
-    end
-    speak(s, "Invalid PIN.")
   end
-  if not authorized then
-    speak(s, "Maximum authorization attempts exceeded. Goodbye.")
+  local verify_base = node.ens_configuration_id
+    and { configuration_id = node.ens_configuration_id, ivr_number = CALL_NUMBER }
+    or  { trigger_number = dest }
+  verify_base.caller_number = s:getVariable("caller_id_number") or ""
+  local verified_pin, why = SVC.ask_pin(s, "/ens/verify-pin", verify_base, pin_prompt)
+  if not verified_pin then
+    SVC.say_refusal(s, why)
     s:hangup("CALL_REJECTED")
     return nil
   end

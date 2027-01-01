@@ -14,6 +14,15 @@ export function keysMatch(a, b) {
   }
 }
 
+// Emergency start paths (W0 PR-A, P-9): service lookups, PIN checks and the requests that start an ENS campaign
+// or an ERS incident. They get their own bucket, so other internal traffic from the same FreeSWITCH host (all Lua
+// calls share its IP) can never use up the budget an emergency call needs. Paths relative to /api/v1/internal.
+const EMERGENCY_PATHS = [
+  /^\/ens\/lookup$/, /^\/ens\/verify-pin$/, /^\/ens\/campaign\/start(-by-config)?$/,
+  /^\/ers\/lookup$/, /^\/ers\/incidents$/, /^\/ers\/ring-all$/, /^\/ers\/overflow\/enqueue$/,
+];
+export const isEmergencyPath = (p) => EMERGENCY_PATHS.some((re) => re.test(String(p || '').split('?')[0]));
+
 // Rate limiter specifically for internal routes (separate bucket from public API)
 export const internalRateLimit = rateLimit({
   windowMs: 60_000,
@@ -22,7 +31,30 @@ export const internalRateLimit = rateLimit({
   legacyHeaders: false,
   keyGenerator: (req) => req.ip,
   message: { error: 'Internal rate limit exceeded' },
-  skip: () => process.env.NODE_ENV === 'test',
+  skip: (req) => process.env.NODE_ENV === 'test' || isEmergencyPath(req.path),
+});
+
+// Counted per service (review round 3): every Lua call comes from the same FreeSWITCH address, so one budget per
+// address would let a flood of calls to ONE service (any tenant) use up the budget of every other emergency service.
+// The key is the address + the service the request names (configuration id, else the ENS trigger number or the
+// dialled number); FreeSWITCH
+// sets these values, not the caller.
+export function emergencyKey(req) {
+  const b = req.body || {}, q = req.query || {};
+  const svc = String(req.path || '').startsWith('/ens') ? 'ens' : 'ers';
+  const target = b.configuration_id ?? q.configuration_id ?? b.trigger_number ?? q.number ?? b.ivr_number ?? q.ivr_number
+    ?? b.number ?? '';
+  return `${req.ip}|${svc}|${String(target).slice(0, 40)}`;
+}
+
+export const emergencyRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: emergencyKey,
+  message: { error: 'Internal rate limit exceeded' },
+  skip: (req) => process.env.NODE_ENV === 'test' || !isEmergencyPath(req.path),
 });
 
 // X-Internal-Key middleware — rejects any request without correct shared secret

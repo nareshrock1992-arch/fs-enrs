@@ -25,7 +25,7 @@ export function Toaster() {
   const remove = useToasts((s) => s.remove);
   if (toasts.length === 0) return null;
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex w-96 max-w-[calc(100vw-2rem)] flex-col gap-2" role="status" aria-live="polite">
+    <div className="fixed bottom-4 right-4 z-[300] flex w-96 max-w-[calc(100vw-2rem)] flex-col gap-2" role="status" aria-live="polite">
       {toasts.map((t) => (
         <div key={t.id} role={t.type === 'error' ? 'alert' : undefined}
              className="card flex items-start gap-2 border border-surface-border text-sm">

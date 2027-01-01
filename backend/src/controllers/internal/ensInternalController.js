@@ -7,6 +7,7 @@ import { ensConfigTenant, ensNotificationTenant } from '../../services/eventTena
 import { createCampaign, createCampaignByConfigId } from '../../services/campaignEngine.js';
 import { logger } from '../../infrastructure/index.js';
 import { uniqueByDialTarget } from '../../services/contactIdentity.js';
+import { checkPin, pinPassed, refusal } from '../../services/pinGuard.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
 
@@ -93,19 +94,11 @@ async function resolveEnsContacts(configId) {
 
 // ── PIN Verification ──────────────────────────────────────────────────────────
 
-// POST /api/v1/internal/ens/verify-pin
-// Lua calls this after collecting DTMF digits, before recording the blast.
-// { trigger_number, pin }
-// → { authorized: true } or 401 { authorized: false, error }
-export const verifyPin = asyncHandler(async (req, res) => {
-  const { trigger_number, pin } = req.body;
-
-  if (!trigger_number) {
-    return res.status(400).json({ success: false, error: 'trigger_number required' });
-  }
-
+// The ENS service behind an active ENS number, or a configuration by id (W0 PR-A: the PIN is checked against the
+// service that is started, never another one).
+async function ensByNumber(triggerNumber) {
   const { rows: [cfg] } = await query(
-    `SELECT ec.pin
+    `SELECT ec.id, ec.tenant_id, ec.pin
      FROM emergency_numbers en
      JOIN ens_configurations ec
        ON ec.id = en.ens_configuration_id
@@ -116,20 +109,90 @@ export const verifyPin = asyncHandler(async (req, res) => {
        AND en.deleted_at IS NULL
        AND en.is_active = true
      LIMIT 1`,
-    [trigger_number]
+    [triggerNumber]
   );
+  return cfg || null;
+}
+
+async function ensById(configId) {
+  const { rows: [cfg] } = await query(
+    `SELECT id, tenant_id, pin FROM ens_configurations WHERE id = $1 AND deleted_at IS NULL AND is_active = true`,
+    [configId]
+  );
+  return cfg || null;
+}
+
+// IVR-12 tenant rule (see start-by-config below): a configuration id that came from the call flow must belong to
+// the tenant of the number the call was routed on. Returns an error response body, or null when allowed.
+async function ivrNumberRefusal(configId, rawIvrNumber) {
+  const ivrNumber = typeof rawIvrNumber === 'string' ? rawIvrNumber.trim() : '';
+  if (ivrNumber) {
+    const { rows: [scope] } = await query(
+      `SELECT ec.tenant_id AS config_tenant,
+              COALESCE((SELECT array_agg(DISTINCT en.tenant_id) FROM emergency_numbers en
+                         WHERE en.number = $2 AND en.deleted_at IS NULL AND en.is_active = true), '{}') AS number_tenants
+         FROM ens_configurations ec
+        WHERE ec.id = $1 AND ec.deleted_at IS NULL`,
+      [configId, ivrNumber]
+    );
+    const numberTenants = (scope?.number_tenants || []).filter((t) => t != null).map(Number);
+    if (scope && numberTenants.length && !numberTenants.includes(Number(scope.config_tenant))) {
+      logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config refused: configuration does not belong to the tenant of the dialled number');
+      return { status: 403, body: { success: false, error: 'configuration not available for this number' } };
+    }
+    if (scope && !numberTenants.length) {
+      if (process.env.ENS_REQUIRE_IVR_NUMBER === 'true') {
+        return { status: 403, body: { success: false, error: 'configuration not available for this number' } };
+      }
+      logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config: routed number is not an active registered number; tenant not checked');
+    }
+    // No configuration row: unchanged — the caller reports it as before.
+    return null;
+  }
+  if (process.env.ENS_REQUIRE_IVR_NUMBER === 'true') {
+    return { status: 400, body: { success: false, error: 'ivr_number required' } };
+  }
+  logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config without ivr_number (executor predates the tenant check; redeploy it)');
+  return null;
+}
+
+// POST /api/v1/internal/ens/verify-pin
+// Lua calls this after collecting DTMF digits, before recording the blast.
+// { trigger_number | configuration_id (+ ivr_number), pin, caller_number }
+// → { authorized: true } or 401/423/503 { authorized: false, reason: pin_required | invalid_pin | locked | busy }
+// Wrong PINs are counted across calls and locked out by services/pinGuard.js (W0 PR-A). An empty pin is a probe
+// ("does this service need a PIN?") and never counts.
+export const verifyPin = asyncHandler(async (req, res) => {
+  const { trigger_number, pin, caller_number } = req.body;
+  const configId = parseInt(req.body.configuration_id, 10);
+
+  if (!trigger_number && !(configId > 0)) {
+    return res.status(400).json({ success: false, error: 'trigger_number or configuration_id required' });
+  }
+
+  let cfg;
+  if (trigger_number) {
+    cfg = await ensByNumber(trigger_number);
+  } else {
+    const refused = await ivrNumberRefusal(configId, req.body.ivr_number);
+    if (refused) return res.status(refused.status).json(refused.body);
+    cfg = await ensById(configId);
+  }
 
   if (!cfg) {
     return res.status(404).json({ success: false, error: 'ENS service not found' });
   }
 
-  // No PIN configured on this service — always authorized
-  if (!cfg.pin) {
+  const check = await checkPin({
+    serviceType: 'ENS', configurationId: cfg.id, tenantId: cfg.tenant_id, storedPin: cfg.pin,
+    pin, callerNumber: caller_number, path: 'ens_verify_pin',
+  });
+  if (check.result === 'not_required') {
     return res.json({ success: true, authorized: true, pin_required: false });
   }
-
-  if (cfg.pin !== String(pin || '').trim()) {
-    return res.status(401).json({ success: false, authorized: false, pin_required: true, error: 'Invalid PIN' });
+  if (!pinPassed(check)) {
+    const r = refusal(check);
+    return res.status(r.status).json(r.body);
   }
 
   res.json({ success: true, authorized: true, pin_required: true });
@@ -150,22 +213,19 @@ export const startCampaign = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, error: 'recording_file or message_text required' });
   }
 
-  // PIN guard — defense-in-depth (Lua should call verify-pin first, but also
-  // checked here so the endpoint cannot be bypassed directly)
-  const { rows: [cfg] } = await query(
-    `SELECT ec.pin
-     FROM emergency_numbers en
-     JOIN ens_configurations ec
-       ON ec.id = en.ens_configuration_id
-      AND ec.deleted_at IS NULL AND ec.is_active = true
-     WHERE en.number = $1 AND en.type = 'ENS'
-       AND en.deleted_at IS NULL AND en.is_active = true
-     LIMIT 1`,
-    [trigger_number]
-  );
-
-  if (cfg?.pin && cfg.pin !== String(pin || '').trim()) {
-    return res.status(401).json({ success: false, error: 'PIN required or invalid' });
+  // PIN guard — defense-in-depth (Lua calls verify-pin first, but the start is
+  // checked here too so the endpoint cannot be bypassed directly). Same guard,
+  // so a wrong PIN here counts towards the lockout as well.
+  const cfg = await ensByNumber(trigger_number);
+  if (cfg) {
+    const check = await checkPin({
+      serviceType: 'ENS', configurationId: cfg.id, tenantId: cfg.tenant_id, storedPin: cfg.pin,
+      pin, callerNumber: caller_number, path: 'ens_campaign_start',
+    });
+    if (!pinPassed(check)) {
+      const r = refusal(check);
+      return res.status(r.status).json(r.body);
+    }
   }
 
   // Pass message_text through to the campaign engine, which will synthesize it
@@ -247,32 +307,20 @@ export const startCampaignByConfig = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, error: 'configuration_id required' });
   }
 
-  const ivrNumber = typeof req.body.ivr_number === 'string' ? req.body.ivr_number.trim() : '';
-  if (ivrNumber) {
-    const { rows: [scope] } = await query(
-      `SELECT ec.tenant_id AS config_tenant,
-              COALESCE((SELECT array_agg(DISTINCT en.tenant_id) FROM emergency_numbers en
-                         WHERE en.number = $2 AND en.deleted_at IS NULL AND en.is_active = true), '{}') AS number_tenants
-         FROM ens_configurations ec
-        WHERE ec.id = $1 AND ec.deleted_at IS NULL`,
-      [configId, ivrNumber]
-    );
-    const numberTenants = (scope?.number_tenants || []).filter((t) => t != null).map(Number);
-    if (scope && numberTenants.length && !numberTenants.includes(Number(scope.config_tenant))) {
-      logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config refused: configuration does not belong to the tenant of the dialled number');
-      return res.status(403).json({ success: false, error: 'configuration not available for this number' });
+  const refused = await ivrNumberRefusal(configId, req.body.ivr_number);
+  if (refused) return res.status(refused.status).json(refused.body);
+
+  // W0 PR-A: a configuration with a PIN is started only with its PIN (the IVR node asks for it).
+  const cfg = await ensById(configId);
+  if (cfg) {
+    const check = await checkPin({
+      serviceType: 'ENS', configurationId: cfg.id, tenantId: cfg.tenant_id, storedPin: cfg.pin,
+      pin: req.body.pin, callerNumber: req.body.caller_number, path: 'ens_start_by_config',
+    });
+    if (!pinPassed(check)) {
+      const r = refusal(check);
+      return res.status(r.status).json(r.body);
     }
-    if (scope && !numberTenants.length) {
-      if (process.env.ENS_REQUIRE_IVR_NUMBER === 'true') {
-        return res.status(403).json({ success: false, error: 'configuration not available for this number' });
-      }
-      logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config: routed number is not an active registered number; tenant not checked');
-    }
-    // No configuration row: unchanged — createCampaignByConfigId reports it as before.
-  } else if (process.env.ENS_REQUIRE_IVR_NUMBER === 'true') {
-    return res.status(400).json({ success: false, error: 'ivr_number required' });
-  } else {
-    logger.warn({ module: 'ens-internal', configuration_id: configId }, 'start-by-config without ivr_number (executor predates the tenant check; redeploy it)');
   }
 
   // Errors go to asyncHandler/errorHandler.

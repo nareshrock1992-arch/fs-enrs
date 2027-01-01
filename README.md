@@ -116,7 +116,7 @@ All authenticated endpoints require `Authorization: Bearer <access_token>`.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/ens/lookup?pin=` | ENS PIN lookup |
-| GET | `/api/v1/ers/lookup?pin=` | ERS PIN lookup |
+| GET | `/api/v1/internal/ers/lookup?number=` | ERS number lookup (no PIN: anyone can start an ERS emergency) |
 | POST | `/api/v1/ers/incidents` | Create incident |
 | POST | `/api/v1/ers/incidents/:id/complete` | Complete incident |
 | PATCH | `/api/v1/ens/notifications/:uuid/status` | Update delivery status |

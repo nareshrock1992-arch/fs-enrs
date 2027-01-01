@@ -69,12 +69,13 @@ describe('Phase 2 discovery — ens_pin_valid condition operator', () => {
   // PIN check must go through POST /ens/verify-pin, which is the single
   // source of truth for pin_required + correctness.
   it('verifies the PIN via POST /ens/verify-pin, not as a GET query param on /ens/lookup', () => {
-    expect(lua).toContain('post("/ens/verify-pin"');
+    // W0 PR-A: the body carries the PIN, so it goes through SVC.post_secret (temporary file, not argv).
+    expect(lua).toContain('SVC.post_secret("/ens/verify-pin"');
     expect(lua).not.toMatch(/\/ens\/lookup\?number=.*&pin=/);
   });
 
   it('sends trigger_number and pin in the verify-pin body', () => {
-    expect(lua).toMatch(/post\("\/ens\/verify-pin",\s*\{\s*trigger_number\s*=\s*dest,\s*pin\s*=\s*val/);
+    expect(lua).toMatch(/SVC\.post_secret\("\/ens\/verify-pin",\s*\{\s*trigger_number\s*=\s*dest,\s*pin\s*=\s*val/);
   });
 
   it('reads configuration data from lookup.data, not top-level (lookup wraps its payload in a data key)', () => {

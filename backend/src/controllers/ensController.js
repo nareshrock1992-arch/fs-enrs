@@ -2,10 +2,14 @@ import { z } from 'zod';
 import { query } from '../db/pool.js';
 import { guardedQuery } from '../services/mediaDependencyService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { withoutPin, clearLockouts } from '../services/pinGuard.js';
 import { syncScheduleUsage } from '../services/scheduleUsageSync.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
+// W0 PR-A: a service PIN is 4–12 digits (callers enter it on a phone keypad). Blank / null = keep the current PIN.
+const pinField = z.preprocess(v => (v === '' ? null : v),
+  z.string().regex(/^\d{4,12}$/, 'PIN must be 4 to 12 digits').nullable().optional());
 const intDef = (def, min = 0, max = 9999) => z.number().int().min(min).max(max).default(def);
 const numDef = (def) => z.number().min(0).default(def);
 
@@ -30,7 +34,7 @@ const EnsConfigBase = z.object({
   reply_clid:                emptyToNull,
 
   // Auth
-  pin:                       emptyToNull,
+  pin:                       pinField,
 
   // Campaign engine
   max_concurrent_calls:      intDef(30, 1),
@@ -211,7 +215,7 @@ export const listConfigurations = asyncHandler(async (req, res) => {
      WHERE deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2) AND ($1::int IS NULL OR organization_id = $1)`,
     [orgId, effectiveTenantId(req)]
   );
-  res.json({ configurations: rows, total: cnt[0].total, page, limit });
+  res.json({ configurations: rows.map(withoutPin), total: cnt[0].total, page, limit });
 });
 
 // ── Get ──────────────────────────────────────────────────────────────────────
@@ -227,7 +231,7 @@ export const getConfiguration = asyncHandler(async (req, res) => {
   if (!rows[0]) return res.status(404).json({ error: 'ENS configuration not found' });
 
   const mappings = await loadMappings(req.params.id);
-  res.json({ ...rows[0], ...mappings });
+  res.json({ ...withoutPin(rows[0]), ...mappings });
 });
 
 // ── Create ───────────────────────────────────────────────────────────────────
@@ -285,7 +289,7 @@ export const createConfiguration = asyncHandler(async (req, res) => {
 
   const mappings = await loadMappings(cfg.id);
   if (cfg.call_window === 'hours') syncScheduleUsage('ens_create');   // fail-soft, not awaited (M4c)
-  res.status(201).json({ ...cfg, ...mappings });
+  res.status(201).json({ ...withoutPin(cfg), ...mappings });
 });
 
 // ── Update ───────────────────────────────────────────────────────────────────
@@ -391,7 +395,7 @@ export const updateConfiguration = asyncHandler(async (req, res) => {
   const mappings = await loadMappings(req.params.id);
   // The window, schedule or name may have changed: resend the usage list (M4c).
   if (d.call_window !== undefined || rows[0].call_window === 'hours') syncScheduleUsage('ens_update');
-  res.json({ ...rows[0], ...mappings });
+  res.json({ ...withoutPin(rows[0]), ...mappings });
 });
 
 // ── Toggle / Delete ───────────────────────────────────────────────────────────
@@ -471,4 +475,19 @@ export const createNotification = asyncHandler(async (req, res) => {
   );
 
   res.status(201).json(rows[0]);
+});
+
+// ── PIN lockouts (W0 PR-A) ───────────────────────────────────────────────────
+
+// POST /api/v1/ens/configurations/:id/pin-lockouts/clear — Super Admin only (route). Clears every wrong-PIN count
+// and lockout of this service; audited. Tenant from the record (SUPER_ADMIN rule), scoped while a tenant is selected.
+export const clearPinLockouts = asyncHandler(async (req, res) => {
+  const { rows: [cfg] } = await query(
+    `SELECT id, tenant_id FROM ens_configurations
+      WHERE id = $1 AND deleted_at IS NULL AND ($2::int IS NULL OR tenant_id = $2)`,
+    [req.params.id, effectiveTenantId(req)]
+  );
+  if (!cfg) return res.status(404).json({ error: 'ENS configuration not found' });
+  const cleared = await clearLockouts({ serviceType: 'ENS', configurationId: cfg.id, tenantId: cfg.tenant_id, userId: req.user.id });
+  res.json({ ok: true, cleared });
 });

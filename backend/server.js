@@ -37,7 +37,7 @@ import { startEngine, stopEngine, onCallAnswer, onCallHangup } from './src/servi
 import { startSessionJobs, stopSessionJobs } from './src/services/sessionService.js';
 import v1Routes        from './src/routes/v1/index.js';
 import internalRoutes  from './src/routes/internal/index.js';
-import { internalAuth, internalRateLimit } from './src/middleware/internalAuth.js';
+import { internalAuth, internalRateLimit, emergencyRateLimit } from './src/middleware/internalAuth.js';
 import healthRouter    from './src/infrastructure/health/router.js';
 import { validateEnvironment } from './src/infrastructure/config/validator.js';
 import { errorHandler } from './src/middleware/asyncHandler.js';
@@ -84,6 +84,9 @@ app.use(cookieParser());
 app.use('/api', rateLimit({
   windowMs: 60_000,  // 1 minute
   max: 300,
+  // The internal (Lua) API has its own limiters (internalAuth.js). Without this skip every call's requests from the
+  // FreeSWITCH address also counted here, so a call flood could refuse emergency calls (W0 PR-A review round 3).
+  skip: (req) => String(req.originalUrl || '').startsWith('/api/v1/internal'),
   standardHeaders: true,
   legacyHeaders:   false,
   message: { error: 'Rate limit exceeded, slow down' },
@@ -108,7 +111,8 @@ app.use(healthRouter);
 // ── Internal API (Lua contract) — X-Internal-Key auth only ───
 // IMPORTANT: This must never be exposed to the public internet.
 // Add "location /api/v1/internal { deny all; }" in Nginx for WAN.
-app.use('/api/v1/internal', internalRateLimit, internalAuth, internalRoutes);
+// Key check before the per-service emergency limit: a request without the key never creates a limiter key.
+app.use('/api/v1/internal', internalRateLimit, internalAuth, emergencyRateLimit, internalRoutes);
 
 // ── API routes v1 ─────────────────────────────────────────────
 app.use('/api/v1', v1Routes);

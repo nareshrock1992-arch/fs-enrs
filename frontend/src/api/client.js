@@ -344,6 +344,7 @@ export const api = {
     update:     (id, d)  => request('PUT',    `/ens/configurations/${id}`, d),
     toggle:     (id)     => request('PATCH',  `/ens/configurations/${id}/toggle`),
     remove:     (id)     => request('DELETE', `/ens/configurations/${id}`),
+    clearPinLockouts: (id) => request('POST', `/ens/configurations/${id}/pin-lockouts/clear`),
     notifications: (q)   => request('GET',    `/ens/notifications?${qs(q || {})}`),
     trigger:    (d)      => request('POST',   '/ens/notifications', d),
   },

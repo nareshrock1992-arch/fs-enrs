@@ -49,8 +49,10 @@ const { generateIvrExecutorLua } = await import(
 );
 const lua = generateIvrExecutorLua({ apiBase: 'http://127.0.0.1:4100', apiKey: 'k', ttsEngine: 'flite|kal' });
 
-// Matches: post("/path", { field1 = ..., field2 = ..., }) — captures path + raw body block
-const postCallRe = /post\("(\/[^"]+)",\s*\{([\s\S]*?)\n\s*\}\)/g;
+// Matches: post("/path", { field1 = ..., field2 = ..., }) — captures path + raw body block.
+// W0 PR-A: also SVC.post_secret("/path", {…}) (a body carrying a PIN) and SVC.start(s, "/path", {…}, …)
+// (a service start that asks for the PIN when the backend answers pin_required).
+const postCallRe = /(?:\bpost|SVC\.post_secret|SVC\.start\(s,\s*)\(?"(\/[^"]+)",\s*\{([\s\S]*?)\n\s*\}[),]/g;
 // Matches: get("/path" ...) — path only (query string built via concatenation, not statically checkable here)
 const getCallRe  = /get\("(\/[^"?]+)/g;
 
@@ -156,12 +158,14 @@ for (const call of luaPostCalls) {
 // whose export name we know handles this path, grep its res.json(...) /
 // res.status(N).json(...) call for top-level keys.
 
+const PIN_REFUSAL_FIELDS = ['success', 'authorized', 'pin_required', 'reason', 'error'];
 const RESPONSE_CHECK = [
   {
     luaPath: '/ers/incidents',
     controllerFile: path.join(backendRoot, 'src', 'controllers', 'internal', 'ersInternalController.js'),
     exportName: 'ersCreateIncident',
     luaReadsPrefix: 'd.',
+    pinGuarded: true,
   },
   {
     luaPath: '/ens/notifications',
@@ -195,13 +199,16 @@ console.log('\nInternal API — response fields Lua reads vs what the controller
 for (const check of RESPONSE_CHECK) {
   const src = readFileSync(check.controllerFile, 'utf8');
   const responseFields = extractResponseFields(src, check.exportName);
+  // W0 PR-A: a start refused by the PIN guard answers with services/pinGuard.js refusal() or the ERS
+  // caller-number check — fields not visible in the handler's own res.json(...) calls.
+  if (responseFields && check.pinGuarded) responseFields.push(...PIN_REFUSAL_FIELDS);
   if (!responseFields) {
     console.log(`  · ${check.exportName} — could not statically extract its response shape, skipped`);
     continue;
   }
 
   // What does Lua read from `d` (the parsed response) after calling this path?
-  const callBlockRe = new RegExp(`post\\("${check.luaPath.replace('/', '\\/')}"[\\s\\S]*?\\n(?:[\\s\\S]*?)(?=local function|\\Z)`);
+  const callBlockRe = new RegExp(`(?:post\\(|SVC\\.start\\(s, )"${check.luaPath.replace('/', '\\/')}"[\\s\\S]*?\\n(?:[\\s\\S]*?)(?=local function|\\Z)`);
   const cm = callBlockRe.exec(lua);
   const searchWindow = cm ? cm[0] : lua;
   const readRe = /\bd\.([a-zA-Z_][a-zA-Z0-9_]*)/g;

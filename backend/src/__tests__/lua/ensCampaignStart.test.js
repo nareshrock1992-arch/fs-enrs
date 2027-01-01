@@ -53,9 +53,10 @@ describe('IVR ens node — campaign start (original behaviour)', () => {
     expect(has(r.logs, /ens node: blast failed — MEDIA_BUSY/)).toBe(true);
   });
 
-  it('uses the standard post() helper (default executor timeout), as in the baseline', () => {
+  it('starts through SVC.start (W0 PR-A): plain post() without a PIN, so a service without a PIN is unchanged', () => {
     const src = generateIvrExecutorLua({ apiBase: 'http://x', apiKey: 'k', piperUrl: '' });
-    expect(src).toContain('local d = post("/ens/campaign/start-by-config", {');
+    expect(src).toContain('local d = SVC.start(s, "/ens/campaign/start-by-config", {');
+    expect(src).toMatch(/function SVC\.post\(url_path, body_obj\)\s*\n\s*if body_obj and body_obj\.pin then return SVC\.post_secret\(url_path, body_obj\) end\s*\n\s*return post\(url_path, body_obj\)/);
     expect(src).not.toContain('http_request("POST", "/ens/campaign/start-by-config"');
   });
 });
@@ -91,23 +92,30 @@ const LUA_JSON = (() => {
  * Run ens_blast_trigger.lua for one call.
  *   start:    function(attempt, body) => [httpCode, responseObject|null]. The script
  *             uses `curl -sf`, so any non-2xx (or no response) yields an EMPTY body.
- *   pins:     digits the caller enters at each PIN prompt (session "read" → read_result)
+ *   pins:     digits the caller enters at each PIN prompt (session:getDigits — W0 PR-A T-1 fix)
  *   validPin  PIN that the mocked /ens/verify-pin accepts
+ *   verify    optional function(body) => response object, replacing the validPin rule
+ *   A request carrying the PIN is sent from a temporary file (--data-binary '@file'); the
+ *   mock reads the body from what the script wrote there.
  */
-function runBlast({ caller = '5551234', uuid = 'u-1', now = 1_700_000_000, start, cfg = { configuration_id: 7, name: 'Plant', pin_required: false }, pins = [], validPin = null }) {
+function runBlast({ caller = '5551234', uuid = 'u-1', now = 1_700_000_000, start, cfg = { configuration_id: 7, name: 'Plant', pin_required: false }, pins = [], validPin = null, verify = null }) {
   const logs = [], calls = [], starts = [], verifies = [], spoken = [];
+  const tmp = new Map(); const removed = []; let seq = 0;
+  const bodyOf = (cmd) => {
+    const d = cmd.match(/-d '([^']*)'/); if (d) return d[1];
+    const f = cmd.match(/--data-binary '@([^']+)'/); return f ? (tmp.get(f[1]) ?? null) : null;
+  };
   const vars = { destination_number: '500', caller_id_number: caller, uuid };
   const pinQ = [...pins];
   const session = {
     getVariable(k) { return k in vars ? vars[k] : null; },
     setVariable(k, v) { vars[k] = String(v); },
     ready() { return true; },
+    flushDigits() { calls.push(['flushDigits']); return true; },
     answer() { calls.push(['answer']); },
     sleep(ms) { calls.push(['sleep', ms]); },
-    execute(app, data) {
-      calls.push(['execute', app, String(data ?? '')]);
-      if (app === 'read') vars.read_result = pinQ.length ? pinQ.shift() : '';
-    },
+    execute(app, data) { calls.push(['execute', app, String(data ?? '')]); },
+    getDigits(max, term, timeout) { calls.push(['getDigits', max, term, timeout]); return pinQ.length ? pinQ.shift() : ''; },
     streamFile(f) { calls.push(['streamFile', f]); },
     hangup(c) { calls.push(['hangup', String(c ?? '')]); },
   };
@@ -120,15 +128,19 @@ function runBlast({ caller = '5551234', uuid = 'u-1', now = 1_700_000_000, start
     }
     if (url.includes('/ens/lookup')) return JSON.stringify({ success: true, data: cfg });
     if (url.includes('/ens/verify-pin')) {
-      const body = JSON.parse((cmd.match(/-d '([^']*)'/) || [])[1] || '{}');
-      verifies.push(body);
+      const body = JSON.parse(bodyOf(cmd) || '{}');
+      verifies.push({ body, cmd });
+      if (verify) { const v = verify(body); return v ? JSON.stringify(v) : ''; }
       const ok = validPin !== null && body.pin === validPin;
-      return ok ? JSON.stringify({ success: true, authorized: true, pin_required: true }) : '';   // curl -sf: 401 → empty
+      // No -f on this request: a refusal returns its JSON reason.
+      return JSON.stringify(ok ? { success: true, authorized: true, pin_required: true }
+        : { success: false, authorized: false, pin_required: true, reason: 'invalid_pin' });
     }
     if (url.includes('/ens/campaign/start')) {
-      const body = (cmd.match(/-d '([^']*)'/) || [])[1];
+      const body = bodyOf(cmd);
       starts.push({ body, cmd });
       const [code, resp] = start(starts.length, body);
+      if (/curl -s -m 40 /.test(cmd)) return resp ? JSON.stringify(resp) : '';                  // secret post: no -f
       return code >= 200 && code < 300 && resp ? JSON.stringify(resp) : '';                      // curl -sf semantics
     }
     return '';
@@ -145,15 +157,26 @@ function runBlast({ caller = '5551234', uuid = 'u-1', now = 1_700_000_000, start
   setGlobal('__h', {
     popen(c) { const out = popen(String(c)); return { read() { return out; }, close() { return true; } }; },
     open() { return { seek() { return 6000; }, close() { return true; } }; },   // recording "exists", 6000 bytes
+    tmpname() { seq += 1; return `/tmp/lua_test_${seq}`; },
+    writeTmp(p, t) { tmp.set(String(p), String(t)); return true; },
+    remove(p) { removed.push(String(p)); return true; },
     clock() { return now; },
   });
   const boot = `
     local H = __h
     io.popen = function(c) return H:popen(c) end
-    io.open  = function(p, m) return H:open(p) end
+    io.open  = function(p, m)
+      if m and m:find("w", 1, true) then
+        local buf = {}
+        return { write = function(self, t) buf[#buf + 1] = tostring(t); return self end,
+                 close = function(self) H:writeTmp(p, table.concat(buf)); return true end }
+      end
+      return H:open(p)
+    end
+    os.tmpname = function() return H:tmpname() end
     os.time  = function() return math.tointeger(H:clock()) end   -- integer, as on FreeSWITCH
     os.execute = function() return 0 end
-    os.remove  = function() return true end
+    os.remove  = function(p) return H:remove(p) end
     -- Pure Lua (a JS null would arrive as a truthy userdata): only PIPER_LUA_URL is set,
     -- so speak() issues observable Piper requests; everything else uses the script defaults.
     os.getenv  = function(k) if k == "PIPER_LUA_URL" then return "http://piper.test" end return nil end
@@ -164,7 +187,7 @@ function runBlast({ caller = '5551234', uuid = 'u-1', now = 1_700_000_000, start
       throw new Error(`${what} failed under Fengari: ${to_jsstring(lua.lua_tostring(L, -1))}`);
     }
   }
-  return { logs, calls, starts, verifies, spoken, recPath: () => JSON.parse(starts[0].body).recording_file };
+  return { logs, calls, starts, verifies, spoken, tmp, removed, recPath: () => JSON.parse(starts[0].body).recording_file };
 }
 const ORIGINAL_FAILURE_MSG = 'There was a problem starting your notification. Please contact your administrator or try again.';
 const ok = () => [201, { success: true, campaign_id: 'c-1', total_destinations: 3 }];
@@ -208,15 +231,47 @@ describe('ens_blast_trigger.lua — PIN-protected and unprotected campaign start
 
   it('PIN-protected: the PIN verified via /ens/verify-pin is sent with the campaign start', () => {
     const r = runBlast({ cfg: PIN_CFG, pins: ['4321'], validPin: '4321', start: ok });
-    expect(r.verifies).toEqual([{ trigger_number: '500', pin: '4321' }]);
+    expect(r.verifies.map((v) => v.body)).toEqual([{ trigger_number: '500', pin: '4321', caller_number: '5551234' }]);
     expect(r.starts).toHaveLength(1);
     expect(startBody(r).pin).toBe('4321');
     expect(has(r.logs, /Campaign started: id=c-1/)).toBe(true);
   });
 
+  it('W0 PR-A: the PIN never appears on a command line; each temporary file is removed', () => {
+    const r = runBlast({ cfg: PIN_CFG, pins: ['4321'], validPin: '4321', start: ok });
+    for (const c of [...r.verifies.map((v) => v.cmd), ...r.starts.map((x) => x.cmd)]) {
+      expect(c).not.toContain('4321');
+      expect(c).toMatch(/--data-binary '@\/tmp\/lua_test_\d+'/);
+    }
+    expect(r.removed.filter((p) => p.startsWith('/tmp/lua_test_')).sort()).toEqual([...r.tmp.keys()].sort());
+    expect(has(r.logs, /4321/)).toBe(false);
+  });
+
+  it('W0 PR-A (T-1): the digits come from getDigits (up to 20, # ends), not from the read status', () => {
+    const r = runBlast({ cfg: PIN_CFG, pins: ['4321'], validPin: '4321', start: ok });
+    expect(r.calls.some((c) => c[0] === 'execute' && c[1] === 'read')).toBe(false);
+    expect(r.calls).toContainEqual(['getDigits', 20, '#', 8000]);
+  });
+
+  it('W0 PR-A: locked out → told so, call ends at once, no further PIN attempt, no campaign start', () => {
+    const r = runBlast({ cfg: PIN_CFG, pins: ['4321', '4321'], start: ok,
+      verify: () => ({ success: false, authorized: false, reason: 'locked' }) });
+    expect(r.verifies).toHaveLength(1);
+    expect(r.starts).toHaveLength(0);
+    expect(r.spoken).toContain('Access to this service is temporarily locked. Goodbye.');
+    expect(r.calls).toContainEqual(['hangup', 'CALL_REJECTED']);
+  });
+
+  it('W0 PR-A: no answer from the backend → no retry with the next PIN (an error is never a wrong PIN)', () => {
+    const r = runBlast({ cfg: PIN_CFG, pins: ['4321', '4321'], start: ok, verify: () => null });
+    expect(r.verifies).toHaveLength(1);
+    expect(r.starts).toHaveLength(0);
+    expect(r.calls).toContainEqual(['hangup', 'CALL_REJECTED']);
+  });
+
   it('PIN-protected: a wrong PIN on an earlier attempt is not sent — only the PIN that was verified', () => {
     const r = runBlast({ cfg: PIN_CFG, pins: ['1111', '4321'], validPin: '4321', start: ok });
-    expect(r.verifies.map((v) => v.pin)).toEqual(['1111', '4321']);
+    expect(r.verifies.map((v) => v.body.pin)).toEqual(['1111', '4321']);
     expect(startBody(r).pin).toBe('4321');
   });
 
@@ -235,7 +290,7 @@ describe('ens_blast_trigger.lua — PIN-protected and unprotected campaign start
   it('unprotected: no PIN prompt, no verify-pin call, and no pin field in the start request', () => {
     const r = runBlast({ start: ok });
     expect(r.verifies).toHaveLength(0);
-    expect(r.calls.some((c) => c[0] === 'execute' && c[1] === 'read')).toBe(false);
+    expect(r.calls.some((c) => c[0] === 'getDigits')).toBe(false);
     expect('pin' in startBody(r)).toBe(false);
   });
 });

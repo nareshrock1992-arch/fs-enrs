@@ -19,7 +19,7 @@ The Emergency Response System (ERS) connects an emergency caller into a live con
 - Rejoin: callers who disconnect accidentally can reconnect to an active incident
 - Open access: observers can join without triggering a ring-all
 - Automatic and manual recording support
-- CLI authentication: optionally restrict to authorized caller numbers
+- Open invocation: anyone can call the ERS number and report an emergency — no PIN, registered number or responder-group membership needed (owner decision 2026-12-31)
 
 ---
 
@@ -80,7 +80,7 @@ Each `ers_configurations` row defines a complete emergency response service inst
 | `recording_mode` | TEXT | `AUTO` or `MANUAL` |
 | `recording_trigger` | TEXT | `CONFERENCE_CREATED`, `FIRST_PARTICIPANT`, `MODERATOR_JOIN` |
 | `allow_rejoin` | BOOLEAN | Allow disconnected callers to rejoin via `rejoin_number` |
-| `cli_authentication` | BOOLEAN | If true: only callers listed in `ers_cli_authorized` may trigger ERS |
+| `cli_authentication` | BOOLEAN | Stored only; not applied. Never restricts who can trigger ERS (owner decision 2026-12-31) |
 | `queue_enabled` | BOOLEAN | If true: callers beyond slot capacity are queued rather than rejected |
 | `tenant_id` | UUID FK | Tenant scoping — always set from `req.user.tenantId` |
 

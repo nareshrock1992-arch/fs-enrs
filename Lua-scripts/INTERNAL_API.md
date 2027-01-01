@@ -31,7 +31,7 @@ Response 200:
     "name": "Fire Alarm ENS",
     "blast_clid": "9995",       // shown on recipient phone
     "reply_clid": "9996",       // recipient dials back to replay
-    "pin": "1234",              // null = no PIN required
+    "pin_required": true,       // the PIN itself is never returned; Lua asks for it and checks it via /ens/verify-pin
     "retry_count": 2,
     "max_concurrent": 50,       // 0 = auto-detect from FS
     "recording_retention_hours": 24,
@@ -167,6 +167,13 @@ Response 200:
   }
 }
 ```
+
+### ENS operator PIN (W0 PR-A) — ERS starts never ask for one
+`/ens/verify-pin` (by `trigger_number`, or `configuration_id` + `ivr_number`), `/ens/campaign/start` and
+`/ens/campaign/start-by-config` check the ENS operator PIN (401 `pin_required` / `invalid_pin`, 423 `locked`, 503 `busy`).
+Send a body that carries a PIN from a private temporary file (`curl --data-binary @file`), never on the command line.
+ERS invocation is open to anyone (owner 2026-12-31): `/ers/incidents`, `/ers/ring-all` and `/ers/overflow/enqueue` ask
+no PIN and check no caller number, whatever the service is configured with.
 
 ### Create incident
 ```
