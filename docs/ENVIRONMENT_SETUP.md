@@ -147,8 +147,10 @@ fs_cli -x "console loglevel debug"
 tail -f /path/to/fs-enrs/backend/backend.log
 ```
 
-> **Test systems only.** At DEBUG (and INFO) FreeSWITCH writes every key pressed, including ENS PINs, to its log.
-> Use test PINs only, and set production back to NOTICE: `fs_cli -x "fsctl loglevel notice"` (always give the level —
+> **Test systems only.** `console loglevel` only filters what the console shows; it cannot show more than the core
+> level (`switch.conf.xml` loglevel, NOTICE in production). To trace on a test system raise the core level:
+> `fs_cli -x "fsctl loglevel debug"`. At DEBUG (and INFO) FreeSWITCH writes every key pressed, including ENS PINs, to
+> its log: use test PINs only, and set it back with `fs_cli -x "fsctl loglevel notice"` (always give the level —
 > `fsctl loglevel` alone switches logging off). See `docs/freeswitch/switch.conf.xml`.
 
 If the call doesn't route as expected even after a green deploy banner,

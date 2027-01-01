@@ -22,7 +22,7 @@ emergency number or real responders.
   and configurations. No copy of DEV or production data.
 - The backend and the generated executor from the release candidate. Run Deploy in the test environment so
   `ivr_executor.lua` is regenerated (the Lua fixes reach calls only after this).
-- Logging (test PINs only — DEBUG/INFO logs every key pressed; production stays at NOTICE): `fs_cli -x "console loglevel debug"`; an ESL listener recording every event with its timestamp
+- Logging (test PINs only — DEBUG/INFO logs every key pressed; production stays at NOTICE): `fs_cli -x "fsctl loglevel debug"` (core level; `console loglevel` alone cannot go above it), back with `fsctl loglevel notice` afterwards; `fs_cli -x "console loglevel debug"`; an ESL listener recording every event with its timestamp
   (`event plain ALL` on a second connection); backend logs at `LOG_LEVEL=debug`.
 - Engine globals to vary per test (in `vars.xml`, then `reloadxml`): `ENRS_FAILSAFE_ON_FLOW_ERROR`,
   `ENRS_FAILSAFE_EXT`, `ENRS_FAILSAFE_PROMPT`, `ENRS_IVR_BLOCK_INLINE_TRANSFER`.
