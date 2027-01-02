@@ -8,7 +8,8 @@ import { getConferenceMemberCount } from '../../services/eslService.js';
 import { startRingAll, lookupCallerIdentity } from '../../services/ersRingService.js';
 import { resolveConferenceRoom, getConferenceProfile } from '../../services/conferenceManager.js';
 import { config } from '../../config/index.js';
-import { logCrossTenantLink } from '../../services/tenantLink.js';
+import { logger } from '../../infrastructure/index.js';
+import { logCrossTenantLink, routedNumberRefuses } from '../../services/tenantLink.js';
 import { uniqueByDialTarget, legacyMobileMatch } from '../../services/contactIdentity.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
@@ -921,6 +922,12 @@ export const ersRingAll = asyncHandler(async (req, res) => {
     [d.configuration_id]
   );
   if (!cfg) return res.status(404).json({ success: false, error: 'ERS configuration not found' });
+  // F-7: the configuration must belong to the tenant of the number the call was routed on (when it is registered).
+  if (await routedNumberRefuses(cfg.tenant_id, d.emergency_number)) {
+    logger.warn({ module: 'ers-internal', configuration_id: cfg.id, service_tenant: cfg.tenant_id },
+      'ring-all refused: configuration does not belong to the tenant of the dialled number (F-7)');
+    return res.status(404).json({ success: false, error: 'ERS configuration not found' });
+  }
 
   // Pre-flight: verify at least one responder is configured before creating
   // an incident. Zero responders means the caller would join a silent empty
@@ -1134,6 +1141,15 @@ export const OverflowEnqueueSchema = z.object({
 
 export const ersOverflowEnqueue = asyncHandler(async (req, res) => {
   const d = OverflowEnqueueSchema.parse(req.body);
+
+  // F-7: same rule as ring-all. A configuration that does not exist is left to the insert below, as before.
+  const { rows: [cfgScope] } = await query(
+    `SELECT id, tenant_id FROM ers_configurations WHERE id = $1 AND deleted_at IS NULL`, [d.configuration_id]);
+  if (cfgScope && await routedNumberRefuses(cfgScope.tenant_id, d.destination_number)) {
+    logger.warn({ module: 'ers-internal', configuration_id: cfgScope.id, service_tenant: cfgScope.tenant_id },
+      'overflow enqueue refused: configuration does not belong to the tenant of the dialled number (F-7)');
+    return res.status(404).json({ success: false, error: 'ERS configuration not found' });
+  }
 
   const result = await withTransaction(async tq => {
     const incidentUuid = uuidv4();
