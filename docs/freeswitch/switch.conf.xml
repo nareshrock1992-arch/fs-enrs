@@ -62,7 +62,11 @@
     <!--Most channels to create per second -->
     <param name="sessions-per-second" value="30"/>
     <!-- Default Global Log Level - value is one of debug,info,notice,warning,err,crit,alert -->
-    <param name="loglevel" value="debug"/>
+    <!-- FS-ENRS: NOTICE is required in production. FreeSWITCH logs every key a caller presses at INFO
+         ("RECV DTMF") and the digits collected by getDigits at DEBUG, so below NOTICE an ENS operator's PIN
+         is written to freeswitch.log. Warnings and errors are still logged. Apply live with
+         fs_cli -x "fsctl loglevel notice" (never "fsctl loglevel" without a level: that disables logging). -->
+    <param name="loglevel" value="notice"/>
 
     <!-- UUID version to use, 4 or 7 -->
     <!-- <param name="uuid-version" value="7"/> -->
