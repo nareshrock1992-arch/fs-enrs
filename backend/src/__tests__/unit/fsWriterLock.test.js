@@ -31,7 +31,8 @@ const HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fi
 const isLinux = process.platform === 'linux';
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
 const hasFlock = spawnSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).status === 0;
-const busybox = spawnSync('sh', ['-c', 'command -v busybox'], { encoding: 'utf8' }).stdout.trim();
+// BusyBox path only when this BusyBox build has the flock applet (Ubuntu's busybox has none; Alpine's has it).
+const busybox = spawnSync('sh', ['-c', 'b=$(command -v busybox) && "$b" --list | grep -qx flock && echo "$b"'], { encoding: 'utf8' }).stdout.trim();
 const posix = (p) => p.replace(/\\/g, '/');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const XML = `<?xml version="1.0"?>\n<!--\n  ${ENRS_GATEWAY_MARKER} gw (generic_sip)\n-->\n<include><gateway name="gw"><param name="proxy" value="x"/></gateway></include>\n`;
