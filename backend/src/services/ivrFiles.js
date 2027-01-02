@@ -25,7 +25,7 @@
 import path from 'path';
 import crypto from 'crypto';
 import { parseMarker, withMarker } from '../../platform/configuration/ownership/ownership.js';
-import { refuse, writeManagedFile, restoreManagedFile, pruneBackups, inspectFile, withPrevious } from './managedFileWriter.js';
+import { refuse, writeManagedFile, restoreManagedFile, pruneBackups, inspectFile, withPrevious, ownXmlProblem } from './managedFileWriter.js';
 import { eslCommand } from './eslService.js';
 import { withTransaction } from '../db/pool.js';
 import { logger } from '../infrastructure/logger.js';
@@ -173,6 +173,14 @@ function ivrSpec(kind, base) {
     setGroup: executor,
     tempPattern: new RegExp(`^\\.${escRe(base)}\\.\\d+\\.[0-9a-f]{12}\\.tmp$`),
     judge: judgeFor(kind, executor ? isLegacyIvrExecutor : isLegacyIvrDialplan, base),
+    // PR-E §5.6: a dialplan FreeSWITCH could not read is never renamed into place (nothing written, no reload).
+    validate: executor ? null : (content) => {
+      const problem = ownXmlProblem(content);
+      if (!problem) return null;
+      logger.error({ module: 'ivrFiles', file: base, problem }, 'Generated IVR dialplan is not valid XML; nothing written');
+      return refuse('IVR_FILE_INVALID', `FS-ENRS generated an IVR dialplan that FreeSWITCH could not read, so nothing was written or deployed. ${WHO_ACTS} ` +
+        'Ask a platform administrator to report this (the server log has the details).');
+    },
     sameContent: (a, b) => a === b,
     groupLogMessage: 'Cannot give the IVR script to the FreeSWITCH group',
     notOurs: notOursError,
@@ -222,7 +230,7 @@ export async function writeIvrFile(kind, filePath, generated) {
   // never a link to the original (fix round 1). A restore in this deploy still puts back the original bytes.
   const copy = kind === IVR_KIND.executor ? (text, judged) => (judged?.legacy ? redactLegacyKey(text) : null) : undefined;
   const r = await writeManagedFile(filePath, content, spec, { backup: { name: backupName, copy } });
-  return withPrevious({ ...r, kind, spec, checksum: parseMarker(content).sha256 }, r.previous);
+  return withPrevious({ ...r, kind, spec, checksum: parseMarker(content).sha256 }, r.previous, r.generation);
 }
 
 /**

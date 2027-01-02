@@ -15,10 +15,11 @@ import { query, withTransaction } from '../db/pool.js';
 import { deployRefusal, SERVER_LOCK_SQL } from './fsServerService.js';
 import { writeGatewayFile, otherFileDefinesGateway } from './gatewayFileWriter.js';
 import { logger } from '../infrastructure/logger.js';
+import { withFsWriterScope, acquireInScope, releaseInScope, fenceMutation, LockLostError } from './fsWriterLock.js';
 import path from 'path';
 import {
   DEPLOY_PROFILE, RELOADXML_OK, gatewayStatus, liveMatches, gatewayNameAllowed, gatewayFilePath,
-  withGatewayLocks, removeLoadedGateway, settleAfterRemoval, rescanProfile, verifyLoaded, loadGateway,
+  withGatewayLocks, removeLoadedGateway, settleAfterRemoval, rescanProfile, verifyLoaded, loadGateway, deployLimits,
 } from './gatewayRuntime.js';
 
 // D-2 plan §3.2: the FreeSWITCH helpers, wait times and the lock rule live in gatewayRuntime.js (shared
@@ -83,7 +84,9 @@ export async function deployGateway(gatewayId) {
       throw conflict('GATEWAY_DEPLOY_RUNNING',
         `Gateway "${first.name}" was renamed while it waited to be deployed. Nothing was changed. Deploy it again.`);
     }
-    return deployLocked(gw);
+    // PR-E: the shared FreeSWITCH writer lock is taken in deployLocked under the server lock, right before the file is
+    // written, held through reloadxml → rescan → verify, and let go before the final database update.
+    return withFsWriterScope(() => deployLocked(gw));
   }, {
     nameBusy: () => conflict('GATEWAY_DEPLOY_RUNNING', `Another change to gateway "${first.name}" is running (a deploy, or its removal from FreeSWITCH). Nothing was changed. Wait a few seconds and try again.`),
     profileBusy: () => profileBusy(first.name),
@@ -229,6 +232,17 @@ async function deployLocked(gw) {
       }
     }
     if (!r) {
+      // PR-E: last of the locks (name, profile, server), right before the file is written. Busy or an unsafe folder is a
+      // refusal like the ones above: nothing written, FreeSWITCH not asked. The wait is the profile wait (the request
+      // must end within the proxy timeout); FS-CC holds the lock for seconds only.
+      try {
+        await acquireInScope('gateway deploy', { limits: { waitMs: deployLimits.profileWaitMs } });
+      } catch (err) {
+        if (!err.httpBody) throw err;
+        r = { code: err.httpBody.code, message: err.httpBody.error };
+      }
+    }
+    if (!r) {
       // Review fix M1 (migration 055): "a file may exist" is last_deployed_at IS NOT NULL — the holding set
       // that keeps the name reserved once the gateway is deleted. It is recorded and committed BEFORE the
       // file is written (own connection, not this transaction), so a crash or restart between the write
@@ -289,6 +303,7 @@ async function deployLocked(gw) {
     // tag …]"); only "+OK [Success]" means it read the new files. A rescan after a failed reload
     // would load the previous settings, and a change "sofia status" does not show (a password)
     // would look applied. So anything else stops here: the running gateway is left as it is.
+    fenceMutation();                                        // PR-E: only while holding the writer lock
     const rx = String((await eslCommand('reloadxml')) ?? '');
     if (!RELOADXML_OK.test(rx)) {
       // FreeSWITCH's own error line is for the operator (server log), not for the admin's screen.
@@ -303,6 +318,7 @@ async function deployLocked(gw) {
     let after = { loaded: false, raw: '' };
     try {
       if (refresh) {
+        fenceMutation();                                   // PR-E: a lost lock here means killgw was never sent
         removed = true;                                    // also if killgw times out after FreeSWITCH ran it
         // killgw → wait gone → settle (gatewayRuntime). A killgw that failed (timed out) may still have been
         // run by FreeSWITCH: the removal wait and the 3 s un-REGISTER wait come first then too (review R2-1).
@@ -336,7 +352,16 @@ async function deployLocked(gw) {
     }
   } catch (err) {
     reloaded = false;
-    if (removed) {
+    if (err instanceof LockLostError) {
+      // Review fix R6: the lock was lost (FS-CC took over, or the maximum hold ended): FS-ENRS stopped sending commands
+      // — the rescan in the finally above is refused too. Say that, not "FreeSWITCH did not answer".
+      logger.error({ module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name, reason: err.reason, removed },
+        'Gateway deploy: the FreeSWITCH writer lock was lost during the deploy; no more FreeSWITCH commands were sent');
+      reloadError = `FS-ENRS lost the FreeSWITCH writer lock during the deploy (another program is changing FreeSWITCH), so it stopped ` +
+        (removed
+          ? `after removing the gateway "${gw.name}" from FreeSWITCH and before loading it again, so calls through it can fail: deploy again now to load it.`
+          : `before FreeSWITCH loaded the new settings of gateway "${gw.name}". Deploy again in a minute.`);
+    } else if (removed) {
       logger.warn({ module: 'gatewayDeployment', gatewayId, tenantId: gw.tenant_id, gateway: gw.name, err: err.message },
         'Gateway deploy: FreeSWITCH stopped answering after the gateway was removed');
       reloadError = `FreeSWITCH did not answer during the deploy. The gateway "${gw.name}" may have been removed from FreeSWITCH, ` +
@@ -345,6 +370,7 @@ async function deployLocked(gw) {
       reloadError = err.message;
     }
   }
+  await releaseInScope();                                   // PR-E: FreeSWITCH is done; the database update needs no lock
 
   const status = reloaded && verified ? 'success' : 'failed';
   await query(

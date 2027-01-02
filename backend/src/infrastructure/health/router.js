@@ -61,7 +61,7 @@ router.get('/health/ready', async (_req, res) => {
 router.get('/health/full', async (req, res) => {
   if (!mayRead(req)) return res.status(403).json({ error: 'Forbidden' });
   try {
-    const status = await getHealthStatus();
+    const status = await getHealthStatus({ probeWriterLock: true });   // PR-E: the lock probe (cached 5 s) only here
     res.status(200).json(status);
   } catch (err) {
     log.error('Health check threw', { error: err.message });

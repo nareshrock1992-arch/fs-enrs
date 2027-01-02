@@ -20,6 +20,13 @@
  *   { module, folderWords, guide, mode, setGroup, tempPattern, judge(text), sameContent(a, b),
  *     notOurs(base), unreadable(base), groupNotApplied(), notReplaceable(base), backupFailed(base) }
  * judge(text) → { ok: true, legacy?: boolean } | { ok: false, error }.
+ * Optional spec.validate(content) → null | refusal: the new content is checked before anything is written (PR-E §5.6:
+ * a file FS-ENRS would break FreeSWITCH with is never renamed into place).
+ *
+ * PR-E (shared FreeSWITCH writer lock, fsWriterLock.js): every function here that changes a live file runs only inside
+ * a writer-lock session and calls fenceMutation() synchronously right before the rename / link / unlink, with no await
+ * in between. Outside a session they throw LockRequiredError, so a path that was not wired fails closed. Restores only
+ * touch paths FS-ENRS manages (isFsEnrsRestorablePath) and only results written in the same lock session.
  */
 
 import { promises as fs, constants as FS } from 'fs';
@@ -27,6 +34,8 @@ import path from 'path';
 import crypto from 'crypto';
 import { fsConfig } from '../config/fsConfig.js';
 import { logger } from '../infrastructure/logger.js';
+import { XMLValidator } from 'fast-xml-parser';
+import { fenceMutation, currentFsWriterGeneration, LockLostError } from './fsWriterLock.js';
 
 export const MAX_EXISTING_FILE_BYTES = 1024 * 1024;     // generated files are well below this
 export const STALE_TEMP_MS = 10 * 60 * 1000;            // older than this: left behind by a crash
@@ -37,6 +46,52 @@ const NONBLOCK = FS.O_NONBLOCK ?? 0;
 
 export function refuse(code, message) {
   return Object.assign(new Error(message), { status: 409, httpBody: { error: message, code } });
+}
+
+// ── Rollback boundary (PR-E design §6) ──────────────────────────────────────────────────────────────────
+// What an FS-ENRS restore may ever write back. A path of FS-CC (its queue file, its hours and overflow files and their
+// folders) is refused first, whatever the other rules say; then the path must be one of FS-ENRS's own kinds of file.
+// FS-CC's list (design §6): autoload_configs/callcenter.conf.xml only. The two lists are disjoint (unit test).
+const posixPath = (p) => path.posix.normalize(String(p ?? '').replace(/\\/g, '/'));
+const under = (dir, p) => Boolean(dir) && p.startsWith(`${posixPath(dir).replace(/\/+$/, '')}/`);
+export const FS_CC_PATH_RULES = Object.freeze([
+  { what: 'FS-CC queue file', test: (p) => /(^|\/)autoload_configs\/callcenter\.conf\.xml$/.test(p) },
+  { what: 'FS-CC hours file', test: (p) => /\.hrs$/i.test(p) },
+  { what: 'FS-CC overflow file', test: (p) => /\.ovf$/i.test(p) },
+  { what: 'FS-CC schedules / overflow folder', test: (p) => /(^|\/)(schedules|overflow)\//.test(p) },
+]);
+// Review fix (security): every rule is tied to the configured FreeSWITCH folders (fsConfig: FS_CONF_DIR,
+// FS_DIALPLAN_DIR, FS_SIP_PROFILE_DIR, FS_SCRIPT_DIR) — a path such as /tmp/x/dialplan/a.xml is never restorable.
+const CATALOG_FILE = /^(vars\.xml|autoload_configs\/(acl|conference|event_socket|sofia|switch)\.conf\.xml)$/;
+const relTo = (dir, p) => (under(dir, p) ? p.slice(posixPath(dir).replace(/\/+$/, '').length + 1) : null);
+const underAny = (p, ...dirs) => dirs.some((d) => under(d, p));
+export const FS_ENRS_RESTORE_RULES = Object.freeze([
+  // the nested dialplan target is below the dialplan folder, or (absolute include) elsewhere in the FreeSWITCH conf
+  { what: 'IVR dialplan (enrs_ivr.xml)', test: (p) => path.posix.basename(p) === 'enrs_ivr.xml' && underAny(p, fsConfig.dialplanDir, fsConfig.confDir) },
+  { what: 'IVR script (ivr_executor.lua)', test: (p) => p === path.posix.join(posixPath(fsConfig.scriptDir), 'ivr_executor.lua') },
+  { what: 'SIP gateway file', test: (p) => /\.xml$/.test(p) && underAny(p, fsConfig.sipProfileDir, path.posix.join(posixPath(fsConfig.confDir), 'sip_profiles')) },
+  { what: 'Config Center dialplan file', test: (p) => /\.xml$/.test(p) && underAny(p, fsConfig.dialplanDir, path.posix.join(posixPath(fsConfig.confDir), 'dialplan')) },
+  { what: 'Config Center catalog file (vars.xml, acl/conference/event_socket/sofia/switch.conf.xml)', test: (p) => CATALOG_FILE.test(relTo(fsConfig.confDir, p) ?? '') },
+]);
+
+/**
+ * PR-E §5.6: is this XML text well-formed with the expected root element? null when it is, else a short reason.
+ * Used before a file is renamed into place and again after FreeSWITCH refused a reload ("whose file is bad").
+ */
+export function ownXmlProblem(text, root = 'include') {
+  const t = String(text ?? '');
+  const v = XMLValidator.validate(t);
+  if (v !== true) return `not well-formed (line ${v?.err?.line ?? '?'}: ${String(v?.err?.msg ?? '').slice(0, 120)})`;
+  const first = /<([A-Za-z_][\w.:-]*)/.exec(t.replace(/<\?[\s\S]*?\?>/g, '').replace(/<!--[\s\S]*?-->/g, ''));
+  if (!first || first[1] !== root) return `root element is <${first?.[1] ?? 'none'}>, expected <${root}>`;
+  return null;
+}
+
+/** May an FS-ENRS restore write this path back? Never an FS-CC path; only FS-ENRS's own kinds of file. */
+export function isFsEnrsRestorablePath(filePath) {
+  const p = posixPath(filePath);
+  if (!p.startsWith('/') || FS_CC_PATH_RULES.some((r) => r.test(p))) return false;
+  return FS_ENRS_RESTORE_RULES.some((r) => r.test(p));
 }
 
 /**
@@ -197,22 +252,26 @@ async function writeTempAndRename(filePath, content, spec, existed) {
     let stepError = null;
     try {
       await fh.writeFile(content, 'utf8');
-      if (spec.setGroup && fsConfig.fsGid != null) {
+      const gid = spec.gid ?? fsConfig.fsGid;              // spec.gid: replaceFileContent keeps the existing group
+      if (spec.setGroup && gid != null) {
         const st = await fh.stat();
         try {
-          await fh.chown(st.uid, fsConfig.fsGid);           // this open file only: keep owner, set the FreeSWITCH group
+          await fh.chown(st.uid, gid);                      // this open file only: keep owner, set the FreeSWITCH group
         } catch (err) {
-          logger.warn({ module: spec.module, gid: fsConfig.fsGid, err: err.code || err.message }, spec.groupLogMessage);
-          throw spec.groupNotApplied();
+          logger.warn({ module: spec.module, gid, err: err.code || err.message }, spec.groupLogMessage);
+          const refusal = spec.groupNotApplied();
+          if (refusal) throw refusal;                       // null: a warning only (replaceFileContent without FS_GID)
         }
       }
       await fh.chmod(spec.mode);                           // explicit, independent of the process umask
+      await fh.sync();                                      // PR-E §4: on disk before the rename commits it
     } catch (err) {
       stepError = err;
     }
     try { await fh.close(); } catch (err) { stepError = stepError || err; }   // the first error wins (keeps a 409)
     if (stepError) throw stepError;
     try {
+      fenceMutation();                                      // PR-E: same tick as the rename, no await in between
       await fs.rename(tmp, filePath);
     } catch (err) {
       if (existed && (err.code === 'EPERM' || err.code === 'EACCES')) throw spec.notReplaceable(base);
@@ -222,6 +281,35 @@ async function writeTempAndRename(filePath, content, spec, existed) {
     if (created) await fs.unlink(tmp).catch(() => {});
     throw err;
   }
+}
+
+/**
+ * PR-E review fix: an in-place edit of an existing FreeSWITCH file (diagnostics "disable legacy extension") written the
+ * same safe way as the managed files — private temp in the same folder, FreeSWITCH group (FS_GID), the file's mode,
+ * fsync, fenced rename. Must run inside a writer-lock session.
+ */
+export async function replaceFileContent(filePath, content, { module = 'managedFileWriter' } = {}) {
+  fenceMutation();
+  // Review fix R4: only a regular file is replaced — never a link (lstat, not stat), folder or device. Its mode is
+  // kept; its group is FS_GID when set, else the file's own group (so FreeSWITCH keeps reading it).
+  let st;
+  try { st = await fs.lstat(filePath); } catch (err) {
+    throw refuse('FILE_NOT_REPLACEABLE', `FS-ENRS cannot read ${path.posix.basename(filePath)} (${err.code || 'error'}), so nothing was changed.`);
+  }
+  if (!st.isFile()) {
+    throw refuse('FILE_NOT_REGULAR', `${path.posix.basename(filePath)} is not a plain file (a link or something else), so FS-ENRS changed nothing.`);
+  }
+  const keepGroup = fsConfig.fsGid == null;
+  const spec = {
+    module, setGroup: true, mode: st.mode & 0o777, gid: keepGroup ? st.gid : undefined,
+    groupLogMessage: keepGroup
+      ? 'Could not keep the file\'s group on the new copy; FreeSWITCH may lose read access to it (set FS_GID)'
+      : 'Could not give the file the FreeSWITCH group (FS_GID); nothing was changed',
+    groupNotApplied: () => (keepGroup ? null
+      : refuse('FILE_GROUP_NOT_APPLIED', 'FS-ENRS could not give the file the FreeSWITCH group, so nothing was changed. Ask the server operator to check FS_GID.')),
+    notReplaceable: (base) => refuse('FILE_NOT_REPLACEABLE', `FS-ENRS may not replace ${base} in its folder, so nothing was changed.`),
+  };
+  return writeTempAndRename(filePath, content, spec, true);
 }
 
 /**
@@ -268,8 +356,11 @@ async function keepBackup(filePath, checked, text, backupPath, spec, copyText = 
  * link). A restore in the same run always uses the checked text in memory (result.previous), byte for byte.
  */
 export async function writeManagedFile(filePath, content, spec, opts = {}) {
+  fenceMutation();                                          // PR-E: only inside a writer-lock session
   const dir = path.posix.dirname(filePath);
   const base = path.posix.basename(filePath);
+  const invalid = spec.validate?.(content);
+  if (invalid) throw invalid;                               // nothing written: FreeSWITCH would reject this file
   const folder = await checkFolder(dir, spec.folderWords);
   if (!folder.ready) {
     throw refuse(folder.exists ? spec.folderNotReadyCode : spec.folderMissingCode, `${folder.problem} ${spec.guide}`.trim());
@@ -314,7 +405,7 @@ export async function writeManagedFile(filePath, content, spec, opts = {}) {
   };
   // The previous content as checked: what a restore in this run puts back. Not enumerable, so it never ends up
   // in a log, report or audit row (an earlier executor holds a key).
-  return withPrevious(result, existing ? seen.text : null);
+  return withPrevious(result, existing ? seen.text : null, currentFsWriterGeneration());
 }
 
 /**
@@ -324,26 +415,42 @@ export async function writeManagedFile(filePath, content, spec, opts = {}) {
  * new file is removed. The backup file itself is kept.
  * Returns { restored: true, how: 'backup' | 'removed' } or { restored: false, reason }.
  */
-/** Attaches the in-memory previous content to a writer result (not enumerable: never serialised). */
-export function withPrevious(result, previous) {
-  return Object.defineProperty(result, 'previous', { value: previous, enumerable: false });
+/**
+ * Attaches the in-memory previous content to a writer result (not enumerable: never serialised), and the writer-lock
+ * generation it was written in (PR-E: a restore puts back only what was written in the same lock session).
+ */
+export function withPrevious(result, previous, generation = result.generation) {
+  Object.defineProperty(result, 'previous', { value: previous, enumerable: false, configurable: true });
+  return Object.defineProperty(result, 'generation', { value: generation ?? null, enumerable: false, configurable: true });
 }
 
 export async function restoreManagedFile(result, spec) {
+  try { fenceMutation(); } catch (err) {
+    if (err instanceof LockLostError) return { restored: false, reason: 'lock_lost' };   // nothing more is changed
+    throw err;
+  }
   const { filePath, backup, written } = result;
+  // PR-E §6: only a path FS-ENRS manages, only a result of this lock session (never an older backup).
+  if (!isFsEnrsRestorablePath(filePath)) return { restored: false, reason: 'not_managed' };
+  if (result.generation == null || result.generation !== currentFsWriterGeneration()) return { restored: false, reason: 'other_session' };
   let now;
   try { now = await fs.lstat(filePath); } catch (err) { return { restored: false, reason: err.code === 'ENOENT' ? 'missing' : 'unreadable' }; }
   // Same inode is not enough: a file deleted and re-created by someone else often gets the freed inode back
   // (ext4, CI runners). Size + mtime must also still be ours, as for the backup move (sameEntry).
   if (!now.isFile() || !sameEntry(now, written)) return { restored: false, reason: 'changed' };
   if (result.previous == null && !backup) {
-    try { await fs.unlink(filePath); return { restored: true, how: 'removed' }; } catch (err) { return { restored: false, reason: err.code || 'error' }; }
+    try {
+      fenceMutation();
+      await fs.unlink(filePath);
+      return { restored: true, how: 'removed' };
+    } catch (err) { return { restored: false, reason: err.code || 'error' }; }
   }
   const seen = {};
   if (result.previous != null) seen.text = result.previous;
   else {
     const r = await readBounded(backup, seen);
     if (r !== 'read') return { restored: false, reason: `backup ${r}` };
+    if (!spec.judge(seen.text)?.ok) return { restored: false, reason: 'backup not_ours' };   // own marker only
   }
   try {
     await writeTempAndRename(filePath, seen.text, spec, true);
@@ -387,10 +494,12 @@ export async function pruneBackups(dir, pattern, keep) {
  * moved ('changed'). Returns { moved: true, backup, lstat } or { moved: false, reason: 'changed' | 'error', code }.
  */
 export async function moveFileAside(filePath, checked, backupPath) {
+  fenceMutation();                                          // PR-E: only inside a writer-lock session
   let now;
   try { now = await fs.lstat(filePath); } catch (err) { return { moved: false, reason: 'changed', code: err.code }; }
   if (!now.isFile() || !sameEntry(now, checked)) return { moved: false, reason: 'changed' };
   try {
+    fenceMutation();
     await fs.rename(filePath, backupPath);               // the entry itself; never follows a link
   } catch (err) {
     return { moved: false, reason: 'error', code: err.code };
@@ -406,13 +515,16 @@ export async function moveFileAside(filePath, checked, backupPath) {
  * found nothing. Returns true when the file is back.
  */
 export async function putBackNoReplace(backup, filePath) {
+  fenceMutation();                                          // PR-E: only inside a writer-lock session (throws)
   try {
+    fenceMutation();
     await fs.link(backup, filePath);
   } catch (err) {
+    if (err instanceof LockLostError) throw err;
     if (err.code === 'EEXIST') return false;
     if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'EMLINK'].includes(err.code)) return false;
     try { await fs.lstat(filePath); return false; } catch (e) { if (e.code !== 'ENOENT') return false; }
-    try { await fs.rename(backup, filePath); return true; } catch { return false; }
+    try { fenceMutation(); await fs.rename(backup, filePath); return true; } catch { return false; }
   }
   await fs.unlink(backup).catch(() => {});              // the file is back; the second name only goes
   return true;

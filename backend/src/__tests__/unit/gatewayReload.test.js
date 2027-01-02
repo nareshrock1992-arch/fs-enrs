@@ -83,10 +83,14 @@ vi.mock('../../services/gatewayFileWriter.js', () => ({
   }),
 }));
 vi.mock('../../services/eslService.js', () => ({ eslCommand: (cmd) => eslCommand(cmd) }));
+// PR-E: the shared FreeSWITCH writer lock waits on a real child process, which the fake timers here cannot drive;
+// a recording double with the same session rules stands in (the real lock: unit/fsWriterLock.test.js).
+vi.mock('../../services/fsWriterLock.js', () => import('../fixtures/fakeWriterLock.js'));
 
 const { deployGateway, parseGatewayStatus, liveMatches, gatewayNameAllowed, UNREGISTER_SETTLE_MS, GATEWAY_LOAD_WAIT_MS, deployLimits } = await import('../../services/gatewayDeployment.js');
 const { otherFileDefinesGateway } = await import('../../services/gatewayFileWriter.js');
 const { logger } = await import('../../infrastructure/logger.js');
+const { fakeLock, resetFakeLock, currentFsWriterGeneration } = await import('../fixtures/fakeWriterLock.js');
 
 const base = { id: 7, name: 'zz_gw', type: 'generic_sip', host: '10.0.0.1', port: 5060, username: 'u1',
   password: 'pw-not-logged', register: true, caller_id_in_from: false, is_active: true };
@@ -117,6 +121,7 @@ beforeEach(() => {
   updates.length = 0; writes.length = 0; events.length = 0;
   row = { ...base }; writeResult = { changed: true, existed: true };
   db = { lockFree: true, sameName: false, campaign: false, profilePolls: 0, profileBusyPolls: 0, previousHeld: false, previousCalls: 0 };
+  resetFakeLock();
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -297,6 +302,35 @@ describe('deployGateway reload (D-1)', () => {
     expect(res.reload_error).toBe('FreeSWITCH did not answer during the deploy. The gateway "zz_gw" may have been removed ' +
       'from FreeSWITCH, so calls through it can fail: deploy again now to load it.');      // plain words, no ESL text
     expect(cmds()).toContain('sofia profile external rescan');
+  });
+
+  it('review R6: the lock lost after killgw → the rescan is refused, and the message names the lock loss and says to deploy again', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };
+    eslCommand.mockImplementation(async (cmd) => {
+      const out = await sofia.command(cmd);
+      if (cmd.includes('killgw')) fakeLock.lost = 'fence_changed';          // FS-CC took over right after the killgw
+      return out;
+    });
+    const res = await runWithTimers(deployGateway(7));
+    expect(res).toMatchObject({ status: 'failed', reloaded: false });
+    expect(res.reload_error).toBe('FS-ENRS lost the FreeSWITCH writer lock during the deploy (another program is changing FreeSWITCH), so it stopped ' +
+      'after removing the gateway "zz_gw" from FreeSWITCH and before loading it again, so calls through it can fail: deploy again now to load it.');
+    expect(res.reload_error).not.toMatch(/did not answer/);
+    expect(cmds()).not.toContain('sofia profile external rescan');           // a displaced owner sends nothing more
+  });
+
+  it('review R6: the lock lost before the killgw → nothing removed, the message says so', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };
+    eslCommand.mockImplementation(async (cmd) => {
+      const out = await sofia.command(cmd);
+      if (cmd === 'reloadxml') fakeLock.lost = 'fence_changed';
+      return out;
+    });
+    const res = await runWithTimers(deployGateway(7));
+    expect(res.reload_error).toMatch(/lost the FreeSWITCH writer lock .* before FreeSWITCH loaded the new settings of gateway "zz_gw"\. Deploy again in a minute\./);
+    expect(cmds().some((c) => c.includes('killgw'))).toBe(false);
   });
 
   it('a status error after the rescan does not fail the deploy: it keeps looking (failure recovery)', async () => {
@@ -846,5 +880,64 @@ describe('0-G2: deploy with encrypted trunk passwords', () => {
     writeResult = { changed: false, existed: true };
     expect((await runWithTimers(deployGateway(7))).status).toBe('success');
     expect(killed()).toBe(false);
+  });
+});
+
+describe('PR-E: the gateway deploy writes and reloads inside the shared FreeSWITCH writer lock', () => {
+  it('the lock is taken before the write, every ESL reload / rescan runs inside it, and it is let go before the result is recorded', async () => {
+    const seen = [];
+    eslCommand.mockImplementation((cmd) => { if (!cmd.startsWith('sofia status')) { seen.push([cmd, currentFsWriterGeneration()]); fakeLock.events.push(`esl:${cmd}`); } return sofia.command(cmd); });
+    const { writeGatewayFile } = await import('../../services/gatewayFileWriter.js');
+    writeGatewayFile.mockImplementationOnce(async (filePath, xml) => {
+      fakeLock.events.push(`write:${currentFsWriterGeneration()}`);
+      writeFileSync(path.join(ext, path.basename(filePath)), xml);
+      return { filePath, changed: true, existed: false };
+    });
+    const res = await runWithTimers(deployGateway(7));
+    expect(res.status).toBe('success');
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(([, g]) => g === 1)).toBe(true);                       // reloadxml and rescan: inside the lock
+    const e = fakeLock.events;
+    expect(e[0]).toBe(`acquire:gateway deploy:${deployLimits.profileWaitMs}`);
+    expect(e[1]).toBe('write:1');
+    expect(e.indexOf('fence')).toBeLessThan(e.indexOf('esl:reloadxml'));    // assertHeld right before the reload
+    expect(e.filter((x) => x.startsWith('release'))).toEqual(['release:gateway deploy']);
+  });
+
+  it('review fix: killgw and "sofia profile … rescan" are fenced too; a lock lost after reloadxml sends neither', async () => {
+    await loadInto(sofia, base);
+    row = { ...base, host: '10.0.0.3' };                                   // an edit: reloadxml, killgw, rescan
+    eslCommand.mockImplementation((cmd) => { if (!cmd.startsWith('sofia status')) fakeLock.events.push(`esl:${cmd}`); return sofia.command(cmd); });
+    expect((await runWithTimers(deployGateway(7))).status).toBe('success');
+    const e = fakeLock.events;
+    for (const c of ['esl:reloadxml', 'esl:sofia profile external killgw zz_gw', 'esl:sofia profile external rescan']) {
+      expect(e.indexOf(c)).toBeGreaterThan(0);
+      expect(e[e.indexOf(c) - 1]).toBe('fence');                           // fenceMutation right before each command
+    }
+    resetFakeLock();
+    row = { ...base, host: '10.0.0.4' };
+    eslCommand.mockImplementation((cmd) => {
+      if (!cmd.startsWith('sofia status')) fakeLock.events.push(`esl:${cmd}`);
+      if (cmd === 'reloadxml') fakeLock.lost = 'fence_changed';            // FS-CC took over during the reload
+      return sofia.command(cmd);
+    });
+    await runWithTimers(deployGateway(7)).catch(() => {});
+    expect(fakeLock.events.filter((x) => x.startsWith('esl:'))).toEqual(['esl:reloadxml']);
+  });
+
+  it('FS-CC holds the lock: refused in plain words, nothing written, no reload', async () => {
+    fakeLock.busy = 'FreeSWITCH is being updated by FS-CC (queue export) since 10:00 UTC, so FS-ENRS changed nothing. Try again in a minute.';
+    await expect(runWithTimers(deployGateway(7))).rejects.toMatchObject({ status: 409,
+      httpBody: { code: 'FS_WRITER_LOCK_BUSY', error: expect.stringContaining('FS-CC (queue export)') } });
+    expect(writes).toEqual([]);
+    expect(cmds().filter((c) => !c.startsWith('sofia status'))).toEqual([]);
+  });
+
+  it('the lock is lost after the write (e.g. FS-CC took over): no reload is sent', async () => {
+    const { writeGatewayFile } = await import('../../services/gatewayFileWriter.js');
+    writeGatewayFile.mockImplementationOnce(async (filePath) => { fakeLock.lost = 'fence_changed'; return { filePath, changed: true, existed: false }; });
+    const out = await runWithTimers(deployGateway(7)).then((v) => ({ v }), (e) => ({ e }));
+    expect(JSON.stringify(out.v ?? out.e.httpBody ?? out.e.message)).toMatch(/lost the FreeSWITCH writer lock during the deploy|lost its hold on the FreeSWITCH writer lock|FS_WRITER_LOCK_LOST/);
+    expect(cmds().filter((c) => !c.startsWith('sofia status'))).toEqual([]);
   });
 });

@@ -1,8 +1,11 @@
 // R1 T5 — complete write protection for dialplan files (R1 review §10.3, paths W1–W6).
 // Every path is called DIRECTLY (function level; W1/W2 through DeploymentManager, the code behind the Config Center
 // API). Proves: refusal, audit row, file byte-identical. Temporary files only; no FreeSWITCH, no DB.
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'fs';
+import { describe, it as baseIt, expect, vi, beforeEach, afterEach } from 'vitest';
+import { lockedIt } from '../fixtures/writerLockSession.js';
+// PR-E: each test runs inside a FreeSWITCH writer-lock session, as the production callers do.
+const it = lockedIt(baseIt);
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, statSync, readdirSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 
@@ -12,6 +15,12 @@ const backups = vi.hoisted(() => ({ backup: vi.fn(async () => '/backups/x'), res
 vi.mock('../../../platform/configuration/audit/AuditLogger.js', () => ({ auditLogger: audit }));
 vi.mock('../../../platform/configuration/history/VersionManager.js', () => ({ versionManager: versions }));
 vi.mock('../../../platform/configuration/deploy/BackupManager.js', () => ({ backupManager: backups }));
+// PR-E: the diagnostics reload button's ESL call is recorded with the writer-lock generation it ran under.
+const esl = vi.hoisted(() => ({ sent: [], answer: '+OK [Success]' }));
+vi.mock('../../services/eslService.js', async (importOriginal) => ({ ...(await importOriginal()),
+  eslStatus: () => ({ connected: true }),
+  eslCommand: vi.fn(async (cmd) => { const l = await import('../../services/fsWriterLock.js'); esl.sent.push([cmd, l.currentFsWriterGeneration()]); return esl.answer; }),
+}));
 
 const { DeploymentManager } = await import('../../../platform/configuration/deploy/DeploymentManager.js');
 const { AtomicWriter } = await import('../../../platform/configuration/deploy/AtomicWriter.js');
@@ -226,5 +235,105 @@ describe('W5/W6 — pipelines that stay unchanged (source checks)', () => {
     // D-2: the path helper moved to gatewayRuntime.js (shared by deploy and the removal of a deleted gateway).
     const s = src('../../services/gatewayRuntime.js');
     expect(s).toMatch(/path\.posix\.join\(fsPathService\.getSipProfileDir\(\),\s*'external',\s*`\$\{name\}\.xml`\)/);
+  });
+});
+
+// PR-E: the Config Center deploy / rollback and the diagnostics reload button take the shared writer lock themselves
+// (these tests run WITHOUT a test session: baseIt).
+describe('PR-E: Config Center and the diagnostics reload take the shared FreeSWITCH writer lock', () => {
+  baseIt('DeploymentManager.deploy and .rollback run their whole pipeline inside a lock session, released afterwards', async () => {
+    const lock = await import('../../services/fsWriterLock.js');
+    const seen = [];
+    const provider = { id: 'vars', getFilePath: () => path.join(root, 'conf', 'vars.xml'),
+      parse: () => { seen.push(lock.currentFsWriterGeneration()); throw new Error('stop here'); }, deploymentStrategy: { id: 'x', steps: [] } };
+    writeFileSync(provider.getFilePath(), '<include/>');
+    await new DeploymentManager().deploy(provider, [], {}).catch(() => {});
+    versions.getVersion.mockImplementationOnce(async () => { seen.push(lock.currentFsWriterGeneration()); throw new Error('stop here'); });
+    await new DeploymentManager().rollback(provider, 5, {}).catch(() => {});
+    expect(seen).toHaveLength(2);
+    expect(seen.every((g) => Number.isInteger(g) && g > 0)).toBe(true);
+    expect(seen[1]).toBeGreaterThan(seen[0]);                      // two sessions, one per action
+    expect(lock.currentFsWriterGeneration()).toBeNull();
+    expect(() => lock.fenceMutation()).toThrow(lock.LockRequiredError);
+  });
+
+  baseIt('the diagnostics "reload XML" button sends reloadxml inside a lock session', async () => {
+    const { reloadXml } = await import('../../services/diagnosticsService.js');
+    esl.sent.length = 0;
+    await reloadXml();
+    expect(esl.sent).toHaveLength(1);
+    expect(esl.sent[0][0]).toBe('reloadxml');
+    expect(esl.sent[0][1]).toBeGreaterThan(0);
+  });
+
+  baseIt('review fix: the reload button uses the strict check — "+OK [error near line …]" is a failure', async () => {
+    const { reloadXml } = await import('../../services/diagnosticsService.js');
+    esl.answer = '+OK [error near line 12]: unclosed tag\n';
+    try {
+      await expect(reloadXml()).rejects.toMatchObject({ status: 502, message: expect.stringContaining('error near line 12') });
+      esl.answer = '-ERR no reply';
+      await expect(reloadXml()).rejects.toMatchObject({ status: 502 });
+      esl.answer = '+OK [Success]\n';
+      await expect(reloadXml()).resolves.toBe('+OK [Success]\n');
+    } finally { esl.answer = '+OK [Success]'; }
+  });
+
+  baseIt('review fix: "disable legacy extension" reads and writes in one lock section, via temp + fsync + rename (mode kept, no temp left)', async () => {
+    const lock = await import('../../services/fsWriterLock.js');
+    const dir = path.join(dialplan, 'default');
+    const file = path.join(dir, 'enrs_internal.xml');
+    writeFileSync(file, MANAGED, { mode: 0o640 });
+    const before = statSync(file);
+    const seen = [];
+    const fsm = await import('fs');
+    const orig = fsm.promises.readFile;
+    const spy = vi.spyOn(fsm.promises, 'readFile').mockImplementation(async (...a) => {
+      if (String(a[0]).endsWith('enrs_internal.xml')) seen.push(lock.currentFsWriterGeneration());
+      return orig.apply(fsm.promises, a);
+    });
+    try {
+      const r = await disableLegacyExtension(dir, 'enrs_internal.xml', 'enrs_internal_1', { userId: 5 });
+      expect(r).toMatchObject({ disabled: true });
+    } finally { spy.mockRestore(); }
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((g) => g > 0)).toBe(true);                           // the read ran inside the lock
+    const after = statSync(file);
+    expect(after.ino).not.toBe(before.ino);                                 // replaced by rename, not written in place
+    expect(after.mode & 0o777).toBe(0o640);
+    expect(readFileSync(file, 'utf8')).toContain('<!-- DISABLED by ENRS Diagnostics');
+    expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ status: 'success', userId: 5 }));
+  });
+
+  baseIt('FS-CC holds the lock: the Config Center deploy is refused before anything is read, and audited', async () => {
+    const lock = await import('../../services/fsWriterLock.js');
+    const lockDir = process.env.FS_WRITER_LOCK_DIR;
+    const { spawn } = await import('child_process');
+    const holder = spawn('sh', ['-c', 'exec 9>>"$1"; flock -x 9; exec sleep 30', 'holder', `${lockDir}/.fs-writer.lock`], { stdio: 'ignore' });   // one process: the kill frees the lock
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      writeFileSync(`${lockDir}/.fs-writer.owner.json`, JSON.stringify({ v: 1, product: 'fs-cc', purpose: 'queue export', acquired_at: new Date().toISOString() }));
+      const saved = { ...lock.lockLimits };
+      Object.assign(lock.lockLimits, { waitMs: 400, retryMinMs: 20, retryMaxMs: 40 });
+      const provider = { id: 'vars', getFilePath: () => path.join(root, 'conf', 'vars.xml'), parse: vi.fn(), deploymentStrategy: { id: 'x', steps: [] } };
+      audit.log.mockClear();
+      try {
+        const err = await new DeploymentManager().deploy(provider, [], { userId: 3 }).catch((e) => e);
+        expect(err).toMatchObject({ status: 409, code: 'FS_WRITER_LOCK_BUSY', message: expect.stringContaining('FS-CC (queue export)') });
+        expect(provider.parse).not.toHaveBeenCalled();
+        expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'deploy', status: 'failed', userId: 3 }));
+        esl.sent.length = 0;
+        const { reloadXml } = await import('../../services/diagnosticsService.js');
+        await expect(reloadXml()).rejects.toMatchObject({ code: 'FS_WRITER_LOCK_BUSY' });
+        expect(esl.sent).toEqual([]);
+        // disable-legacy-extension: refused before the file is read, audited as a failure, file unchanged
+        const dir = path.join(dialplan, 'default');
+        writeFileSync(path.join(dir, 'enrs_internal.xml'), MANAGED);
+        audit.log.mockClear();
+        await expect(disableLegacyExtension(dir, 'enrs_internal.xml', 'enrs_internal_1', { userId: 9 })).rejects.toMatchObject({ code: 'FS_WRITER_LOCK_BUSY' });
+        expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed', userId: 9, error: expect.stringContaining('FS-CC (queue export)') }));
+        expect(readFileSync(path.join(dir, 'enrs_internal.xml'), 'utf8')).toBe(MANAGED);
+      } finally { Object.assign(lock.lockLimits, saved); }
+    } finally { holder.kill('SIGKILL'); await new Promise((r) => holder.on('exit', r)); rmSync(`${lockDir}/.fs-writer.owner.json`, { force: true }); }
   });
 });

@@ -3,7 +3,10 @@
  * (foreign, unrecognised, drift), backups, mode and group, temp clean-up, restore, the FreeSWITCH key check.
  * Real files in a temp folder; FreeSWITCH (ESL) mocked; no database.
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it as baseIt, expect, beforeEach, afterEach, vi } from 'vitest';
+import { lockedIt } from '../fixtures/writerLockSession.js';
+// PR-E: each test runs inside a FreeSWITCH writer-lock session, as the production callers do.
+const it = lockedIt(baseIt);
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync, utimesSync, promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -36,7 +39,7 @@ const LUA = generateIvrExecutorLua({ apiBase: 'http://127.0.0.1:4100' });
 // What the earlier pipeline wrote: the same generator, with the key embedded (an obviously fake one here).
 const LEGACY_LUA = LUA.replace(ivr.ENV_KEY_LINE, 'local API_KEY      = "fake-legacy-key"');
 
-let root, dialplan, scripts, xmlPath, luaPath, savedGid;
+let root, dialplan, scripts, xmlPath, luaPath, savedGid, savedDirs;
 beforeEach(() => {
   root = posix(mkdtempSync(path.join(tmpdir(), 'ivrfiles-')));
   dialplan = `${root}/dialplan/default`; scripts = `${root}/scripts`;
@@ -44,18 +47,24 @@ beforeEach(() => {
   chmodSync(dialplan, 0o755); chmodSync(scripts, 0o755);
   xmlPath = `${dialplan}/enrs_ivr.xml`; luaPath = `${scripts}/ivr_executor.lua`;
   savedGid = fsConfig.fsGid;
+  // PR-E: a restore may only write below the configured FreeSWITCH folders; this test's folders are those.
+  savedDirs = { dialplanDir: fsConfig.dialplanDir, scriptDir: fsConfig.scriptDir };
+  Object.assign(fsConfig, { dialplanDir: `${root}/dialplan`, scriptDir: scripts });
   esl.answer = 'yes'; esl.throws = null; esl.calls = [];
 });
 afterEach(() => {
   vi.restoreAllMocks();
   fsConfig.fsGid = savedGid;
+  Object.assign(fsConfig, savedDirs);
   try { chmodSync(dialplan, 0o755); chmodSync(scripts, 0o755); } catch { /* removed by a test */ }
   rmSync(root, { recursive: true, force: true });
 });
 const names = (d) => readdirSync(d).sort();
 const backups = (d, base) => names(d).filter(n => n.startsWith(`.${base}.`) && n.endsWith('.bak'));
 
-const LAB_XML = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/ivr/lab-enrs_ivr-2026-12-25.xml'), 'utf8');
+// The lab file is LF (stored LF in git); a Windows checkout turns it into CRLF, which no server ever had. Read it as the
+// server holds it, so the test does not depend on the checkout. (CRLF recognition of a legacy file is tested below.)
+const LAB_XML = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/ivr/lab-enrs_ivr-2026-12-25.xml'), 'utf8').replace(/\r\n/g, '\n');
 // The lab executor (2026-12-25): the 5 header lines, one API_BASE and one API_KEY line (key not copied).
 const LAB_LUA_SHAPE = LEGACY_LUA.replace(/^local API_KEY {6}= ".*$/m, 'local API_KEY      = "<not copied>"');
 

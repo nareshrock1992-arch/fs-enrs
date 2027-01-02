@@ -27,6 +27,8 @@ import { config }                  from '../config/index.js';
 import { RELOADXML_OK }            from './gatewayRuntime.js';
 import { writeAudit, getActiveServer } from './fsServerService.js';
 import { logger }                  from '../infrastructure/logger.js';
+import { withFsWriterLock, fenceMutation, LockLostError } from './fsWriterLock.js';
+import { readBounded, ownXmlProblem, withPrevious } from './managedFileWriter.js';
 import {
   IVR_KIND, writeIvrFile, restoreIvrFile, pruneIvrBackups, executorReadsKeyFromEnv, internalKeyInFreeSwitch,
   keyMissingError, keyNotConfirmedError, withIvrDeployLock, recordIvrFileState, assertIvrFileReplaceable,
@@ -207,7 +209,8 @@ async function deployDialplanXml() {
   // file), marker, backup of the previous file. Called inside the deploy locks — never take them here.
   const skippedCrossTenant = await crossTenantIvrBindings();   // before the write: never fails after the file changed
   const result = await writeIvrFile(IVR_KIND.dialplan, xmlPath, xmlContent);
-  return { ...result, xmlPath, bindingCount: bindings.length, skippedCrossTenant };
+  // PR-E: a spread drops the hidden `previous` / `generation`; the restore needs the generation (same lock session only).
+  return withPrevious({ ...result, xmlPath, bindingCount: bindings.length, skippedCrossTenant }, result.previous, result.generation);
 }
 
 // F-3: numbers whose IVR belongs to another tenant get no dialplan entry. List them (ids only) so the deploy reports
@@ -238,6 +241,7 @@ async function crossTenantIvrBindings() {
 // whole configuration parsed; broken XML gives "+OK [error near line …]" (C4/C6).
 async function reloadStrict() {
   let res;
+  fenceMutation();                       // PR-E: only while holding the writer lock (throws outside the try)
   try {
     res = await eslCommand('reloadxml');
   } catch (err) {
@@ -247,10 +251,133 @@ async function reloadStrict() {
   return { state: 'broken', answer: String(res ?? '').trim().slice(0, 300) };
 }
 
+// PR-E §5.6 "whose file is bad": after FreeSWITCH refused a reload, are FS-ENRS's own just-written XML files still
+// well-formed? Returns the first problem, or null when they are (then another file on the server is the cause).
+async function ownXmlFilesProblem(written) {
+  for (const w of written) {
+    if (w.kind !== IVR_KIND.dialplan) continue;              // ivr_executor.lua is not part of the XML configuration
+    const seen = {};
+    const r = await readBounded(w.filePath, seen);
+    const problem = r === 'read' ? ownXmlProblem(seen.text) : `cannot be read back (${r})`;
+    if (problem) return `${path.posix.basename(w.filePath)}: ${problem}`;
+  }
+  return null;
+}
+// An object so tests can make FS-ENRS's own file the bad one (the restore branch).
+export const reloadCheck = { ownFilesProblem: ownXmlFilesProblem };
+
 const FILE_STATE = {
   success: 'deployed', written_not_loaded: 'written_not_loaded', refused: 'refused',
-  failed_restored: 'restored', failed: 'failed',
+  failed_restored: 'restored', failed: 'failed', recovery_required: 'failed',
 };
+
+// PR-E owner decision: restore outcomes that are not "put back". A lost lock stops the rollback at once.
+const LOCK_LOST_REASONS = new Set(['lock_lost', 'FS_WRITER_LOCK_LOST']);
+
+/**
+ * PR-E owner decision: after a failed write or a broken reload FS-ENRS ALWAYS puts its own previous IVR files back —
+ * also when its new files are valid — because FreeSWITCH keeps running the old dialplan but reads ivr_executor.lua from
+ * disk on every call (a new script next to the old dialplan would change live calls). Only FS-ENRS's own files of THIS
+ * lock session (allowlist + marker + generation, restoreIvrFile), newest write first, each rename fenced, then one fenced
+ * restore reload. The lock lost on the way (FS-CC took over, the child died, the maximum hold) → stop at once: no further
+ * restore, no restore reload, outcome recovery_required naming each file. FreeSWITCH's original answer is kept
+ * (res.reloadError) and the rollback is reported on its own (res.rollback), next to the deploy failure.
+ */
+async function rollBack(res, written, err, reload, run, warn) {
+  res.reloadError = err.reloadBroken ? (reload?.answer || 'no answer') : null;
+  // "Whose file is bad" — for the message only (it no longer decides whether to restore).
+  const ownProblem = err.reloadBroken ? await reloadCheck.ownFilesProblem(written) : null;
+  res.reloadFault = err.reloadBroken ? (ownProblem ? 'own_file' : 'other_file') : null;
+  if (err.reloadBroken) {
+    logger.error({ module: 'deploymentEngine', reload: res.reloadError, own_file_problem: ownProblem },
+      'IVR deploy: FreeSWITCH refused the reload; FS-ENRS puts its previous IVR files back');
+  }
+  const rollback = { restored: [], reload: null, complete: false, recovery_required: false };
+  res.rollback = rollback;
+  let lost = false;
+  let stopped = false;                                         // an unexpected error: nothing more is tried
+  await run('restore_previous_files', async () => {
+    for (const w of [...written].reverse()) {
+      const file = path.posix.basename(w.filePath);
+      if (lost || stopped) {
+        rollback.restored.push({ file, restored: false, reason: lost ? 'not_attempted_lock_lost' : 'not_attempted' });
+        continue;
+      }
+      let r;
+      try {
+        r = await restoreIvrFile(w);
+      } catch (e) {
+        // Review fix R1: an unexpected error is recorded (never swallowed into "complete") and ends the rollback.
+        if (e instanceof LockLostError) { lost = true; r = { restored: false, reason: 'lock_lost' }; }
+        else {
+          stopped = true;
+          r = { restored: false, reason: 'error', error: String(e.code || e.message).slice(0, 120) };
+          logger.error({ module: 'deploymentEngine', file, err: e.code || e.message }, 'IVR deploy: restoring a previous file failed');
+        }
+      }
+      rollback.restored.push({ file, ...r });
+      if (!r.restored && LOCK_LOST_REASONS.has(r.reason)) lost = true;
+    }
+    // Review fix R2: the restore reload only for a complete set. After a partial restore FreeSWITCH is not asked to
+    // load a set known to be inconsistent; it keeps its in-memory configuration until the operator has checked.
+    const allBack = written.length > 0 && rollback.restored.length === written.length && rollback.restored.every((r) => r.restored);
+    if (!lost && allBack && err.reloadBroken) {
+      try {
+        rollback.reload = (await reloadStrict()).state;        // fenced: never by a displaced owner
+      } catch (e) {
+        if (!(e instanceof LockLostError)) { rollback.reload = 'error'; throw e; }
+        lost = true;
+      }
+    }
+    if (lost || !allBack) throw new Error('Not every previous IVR file could be put back.');
+  }).catch((e) => {
+    if (e?.message !== 'Not every previous IVR file could be put back.') {
+      logger.error({ module: 'deploymentEngine', err: e?.code || e?.message }, 'IVR deploy: the rollback stopped on an error');
+    }
+  });
+  // Every written file has an entry (review fix R1): one that was never reached is "not_attempted".
+  for (const w of written) {
+    const file = path.posix.basename(w.filePath);
+    if (!rollback.restored.some((r) => r.file === file)) rollback.restored.push({ file, restored: false, reason: 'not_attempted' });
+  }
+  res.restored = rollback.restored;
+  res.restoreReload = rollback.reload;
+  const notBack = rollback.restored.filter((r) => !r.restored).map((r) => r.file);
+  const back = rollback.restored.filter((r) => r.restored).map((r) => r.file);
+  const fault = res.reloadFault === 'other_file'
+    ? ' FS-ENRS\'s own new IVR files were valid, so the fault is probably in a file FS-ENRS does not manage.' : '';
+  if (lost) {
+    rollback.recovery_required = true;
+    res.outcome = 'recovery_required';
+    res.code = 'IVR_RECOVERY_REQUIRED';
+    rollback.message = 'FS-ENRS lost the FreeSWITCH writer lock while putting its previous IVR files back, so it stopped ' +
+      `(another program is changing FreeSWITCH now). Put back: ${back.join(', ') || 'none'}. Not put back: ${notBack.join(', ')}. ` +
+      'Recovery required: ask the server operator to check these files on the FreeSWITCH server, then deploy again.';
+    logger.error({ module: 'deploymentEngine', restored: rollback.restored, reload: res.reloadError },
+      'IVR deploy: writer lock lost during the rollback; recovery required');
+  } else if (!notBack.length && rollback.reload !== 'error') {
+    rollback.complete = true;
+    res.outcome = 'failed_restored';
+    rollback.message = 'FS-ENRS put the previous IVR files back; IVR calls keep using them.';
+    if (rollback.reload && rollback.reload !== 'ok') {
+      warn('FreeSWITCH did not load the restored files either; it keeps running its previous configuration, so calls are not affected. Ask the server operator to check FreeSWITCH.');
+    }
+  } else {
+    // Review fix R2 (owner condition 3): a partial restore is never a plain failure — the file set is inconsistent.
+    rollback.recovery_required = true;
+    res.outcome = 'recovery_required';
+    res.code = 'IVR_RECOVERY_REQUIRED';
+    const why = rollback.restored.filter((r) => !r.restored).map((r) => `${r.file} (${r.reason})`).join(', ');
+    rollback.message = `FS-ENRS could not put the previous ${notBack.join(', ') || 'IVR files'} back. Put back: ${back.join(', ') || 'none'}. ` +
+      `Not put back: ${why || 'the restore reload failed'}. Recovery required: FS-ENRS did not reload FreeSWITCH, which keeps running ` +
+      'its previous configuration, but ivr_executor.lua is read on every call. ' +
+      `Ask the server operator to check ${notBack.join(', ') || 'the IVR files'} on the FreeSWITCH server now, then deploy again.`;
+    logger.error({ module: 'deploymentEngine', restored: rollback.restored, reload: res.reloadError },
+      'IVR deploy: the previous IVR files were put back only in part; recovery required');
+  }
+  // The deploy failure (with FreeSWITCH's own answer) and the rollback result, each said in full.
+  res.error = `${res.error}${fault} ${rollback.message}`;
+}
 
 /**
  * The locked part of every IVR deploy: (key check →) ivr_executor.lua → enrs_ivr.xml → reloadxml, with the
@@ -262,7 +389,8 @@ const FILE_STATE = {
  * ivr_flow_deployments (deployFlow) tracks the result of each DEPLOY, including the extension check after it.
  *
  * outcome: success | written_not_loaded (FreeSWITCH did not answer the reload: files are on disk, not loaded)
- *        | refused (nothing changed) | failed_restored (previous files back) | failed.
+ *        | refused (nothing changed) | failed_restored (previous files back) | failed
+ *        | recovery_required (the writer lock was lost during the rollback: the operator must check the files).
  */
 async function deployIvrFiles({ withExecutor, userId, scope, tenantId = null, run, warn }) {
   return withDeployLock(() => withIvrDeployLock(async (tq) => {
@@ -270,94 +398,78 @@ async function deployIvrFiles({ withExecutor, userId, scope, tenantId = null, ru
     const res = { outcome: 'success', files: {}, restored: [], error: null, code: null, bindingCount: 0, eslMessage: null };
     let reload = null;
     let targets = [];
-    try {
-      // Inside the try: a failed path lookup is recorded (audit) like any other failure, nothing written.
-      targets = [
-        ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
-        { kind: IVR_KIND.dialplan, filePath: await fsPathService.getIvrDialplanFile() },
-      ];
-      // The paths must be ones fs_managed_files accepts (migration 056 rules) — checked before anything is
-      // written, so recording the result afterwards cannot fail on them.
-      for (const t of targets) assertRecordablePath(t.filePath);
-      if (withExecutor) {
-        await run('check_internal_key', async () => {
-          const key = await internalKeyInFreeSwitch();
-          res.internalKey = key.state;
-          if (key.state === 'present') return;
-          if (key.state === 'missing') throw keyMissingError();
-          if (key.state === 'unreachable' && await executorReadsKeyFromEnv(fsPathService.getExecutorLuaFile())) {
-            warn('FreeSWITCH did not answer the connection-key check. The IVR script on the server already reads the key from FreeSWITCH, so the deploy goes on.');
+    // PR-E: the shared FreeSWITCH writer lock, taken last (after the process and database locks) and let go first;
+    // a refusal (FS-CC is writing, no flock, unsafe folder) throws before anything is written, like IVR_DEPLOY_BUSY.
+    await withFsWriterLock('IVR deploy', async () => {
+      try {
+        // Inside the try: a failed path lookup is recorded (audit) like any other failure, nothing written.
+        targets = [
+          ...(withExecutor ? [{ kind: IVR_KIND.executor, filePath: fsPathService.getExecutorLuaFile() }] : []),
+          { kind: IVR_KIND.dialplan, filePath: await fsPathService.getIvrDialplanFile() },
+        ];
+        // The paths must be ones fs_managed_files accepts (migration 056 rules) — checked before anything is
+        // written, so recording the result afterwards cannot fail on them.
+        for (const t of targets) assertRecordablePath(t.filePath);
+        if (withExecutor) {
+          await run('check_internal_key', async () => {
+            const key = await internalKeyInFreeSwitch();
+            res.internalKey = key.state;
+            if (key.state === 'present') return;
+            if (key.state === 'missing') throw keyMissingError();
+            if (key.state === 'unreachable' && await executorReadsKeyFromEnv(fsPathService.getExecutorLuaFile())) {
+              warn('FreeSWITCH did not answer the connection-key check. The IVR script on the server already reads the key from FreeSWITCH, so the deploy goes on.');
+              return;
+            }
+            throw keyNotConfirmedError(key.state);
+          });
+          // Both files are checked before either is written: a file FS-ENRS may not replace refuses the deploy
+          // with nothing changed (the writer checks each one again when it writes).
+          await run('check_ivr_files', async () => {
+            await assertIvrFileReplaceable(IVR_KIND.executor, fsPathService.getExecutorLuaFile());
+            await assertIvrFileReplaceable(IVR_KIND.dialplan, await fsPathService.getIvrDialplanFile());
+          });
+          const lua = await run('deploy_lua_executor', deployLuaExecutor);
+          written.push(lua);
+          res.files.lua = lua.filePath;
+          if (lua.legacy) warn('FS-ENRS took over the existing IVR script (written by an earlier FS-ENRS version) and kept a copy next to it.');
+        }
+        const xml = await run('deploy_dialplan_xml', deployDialplanXml);
+        written.push(xml);
+        res.files.xml = xml.filePath;
+        res.bindingCount = xml.bindingCount;
+        // Only a count, and only of the deploying tenant's OWN numbers (telling a tenant that another tenant's number
+        // points at its flow would reveal that tenant's data). Ids are in the server log. Super Admin ("all" scope, no
+        // tenant) sees every one.
+        const mine = (xml.skippedCrossTenant || []).filter((r) => tenantId == null
+          || Number(r.numberTenant) === Number(tenantId));
+        if (mine.length) {
+          warn(`${mine.length} number(s) were left out of the phone system file because the number and its IVR belong to different tenants.`);
+        }
+        if (xml.legacy) warn('FS-ENRS took over the existing IVR dialplan file (written by an earlier FS-ENRS version) and kept a copy next to it.');
+
+        await run('reloadxml', async () => {
+          reload = await reloadStrict();
+          if (reload.state === 'unreachable') {
+            // The raw answer goes to the log and the audit details only; the caller says it once in plain words.
+            res.eslMessage = reload.message;
+            logger.warn({ module: 'deploymentEngine', reload: reload.message }, 'IVR files written, not loaded: FreeSWITCH did not answer the reload');
             return;
           }
-          throw keyNotConfirmedError(key.state);
-        });
-        // Both files are checked before either is written: a file FS-ENRS may not replace refuses the deploy
-        // with nothing changed (the writer checks each one again when it writes).
-        await run('check_ivr_files', async () => {
-          await assertIvrFileReplaceable(IVR_KIND.executor, fsPathService.getExecutorLuaFile());
-          await assertIvrFileReplaceable(IVR_KIND.dialplan, await fsPathService.getIvrDialplanFile());
-        });
-        const lua = await run('deploy_lua_executor', deployLuaExecutor);
-        written.push(lua);
-        res.files.lua = lua.filePath;
-        if (lua.legacy) warn('FS-ENRS took over the existing IVR script (written by an earlier FS-ENRS version) and kept a copy next to it.');
-      }
-      const xml = await run('deploy_dialplan_xml', deployDialplanXml);
-      written.push(xml);
-      res.files.xml = xml.filePath;
-      res.bindingCount = xml.bindingCount;
-      // Only a count, and only of the deploying tenant's OWN numbers (telling a tenant that another tenant's number
-      // points at its flow would reveal that tenant's data). Ids are in the server log. Super Admin ("all" scope, no
-      // tenant) sees every one.
-      const mine = (xml.skippedCrossTenant || []).filter((r) => tenantId == null
-        || Number(r.numberTenant) === Number(tenantId));
-      if (mine.length) {
-        warn(`${mine.length} number(s) were left out of the phone system file because the number and its IVR belong to different tenants.`);
-      }
-      if (xml.legacy) warn('FS-ENRS took over the existing IVR dialplan file (written by an earlier FS-ENRS version) and kept a copy next to it.');
-
-      await run('reloadxml', async () => {
-        reload = await reloadStrict();
-        if (reload.state === 'unreachable') {
-          // The raw answer goes to the log and the audit details only; the caller says it once in plain words.
-          res.eslMessage = reload.message;
-          logger.warn({ module: 'deploymentEngine', reload: reload.message }, 'IVR files written, not loaded: FreeSWITCH did not answer the reload');
-          return;
-        }
-        if (reload.state === 'broken') {
-          throw Object.assign(new Error(`FreeSWITCH refused the new IVR dialplan (${reload.answer || 'no answer'}).`), { reloadBroken: true });
-        }
-      });
-      res.outcome = reload.state === 'ok' ? 'success' : 'written_not_loaded';
-    } catch (err) {
-      res.error = err.message;
-      res.code = err.httpBody?.code ?? (err.reloadBroken ? 'RELOAD_FAILED' : null);
-      if (written.length === 0) {
-        res.outcome = err.status === 409 ? 'refused' : 'failed';
-      } else {
-        // Restore of the last good files (not the automatic rollback D13 keeps off): newest write first.
-        let all = true;
-        await run('restore_previous_files', async () => {
-          for (const w of [...written].reverse()) {
-            const r = await restoreIvrFile(w);
-            res.restored.push({ file: path.posix.basename(w.filePath), ...r });
-            if (!r.restored) all = false;
+          if (reload.state === 'broken') {
+            throw Object.assign(new Error(`FreeSWITCH refused the new IVR dialplan (${reload.answer || 'no answer'}).`), { reloadBroken: true });
           }
-          if (err.reloadBroken) res.restoreReload = (await reloadStrict()).state;
-          if (res.restoreReload && res.restoreReload !== 'ok') {
-            warn(all
-              ? 'FreeSWITCH did not load the restored files either; it keeps running its previous configuration, so calls are not affected. Ask the server operator to check FreeSWITCH.'
-              : 'FreeSWITCH did not load the files either; it keeps running its previous configuration until its next reload. Ask the server operator to check FreeSWITCH.');
-          }
-          if (!all) throw new Error('Not every previous IVR file could be put back.');
-        }).catch(() => {});
-        res.outcome = all ? 'failed_restored' : 'failed';
-        const notBack = res.restored.filter(r => !r.restored).map(r => r.file).join(', ');
-        res.error += all
-          ? ' FS-ENRS put the previous IVR files back; IVR calls keep using them.'
-          : ` FS-ENRS could not put the previous ${notBack} back. Ask the server operator to check ${notBack} on the FreeSWITCH server now.`;
+        });
+        res.outcome = reload.state === 'ok' ? 'success' : 'written_not_loaded';
+      } catch (err) {
+        res.error = err.message;
+        res.code = err.httpBody?.code ?? (err.reloadBroken ? 'RELOAD_FAILED' : null);
+        if (written.length === 0) {
+          res.outcome = err.status === 409 ? 'refused' : 'failed';
+        } else {
+          await rollBack(res, written, err, reload, run, warn);
+        }
       }
-    }
+    });
 
     const kept = res.outcome === 'success' || res.outcome === 'written_not_loaded';
     // Each record in its own savepoint: a failure is logged and becomes a warning (see above).
@@ -396,6 +508,9 @@ async function deployIvrFiles({ withExecutor, userId, scope, tenantId = null, ru
       })),
       restored: res.restored,
       restore_reload: res.restoreReload ?? null,
+      reload_error: res.reloadError ?? null,               // FreeSWITCH's original answer, kept after a rollback
+      reload_fault: res.reloadFault ?? null,
+      rollback: res.rollback ?? null,
     }, tenantId));
     return res;
   }));
@@ -499,6 +614,9 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
     report.outcome = ivr.outcome;
     report.code = ivr.code;
     if (ivr.restored.length) report.restored = ivr.restored;
+    if (ivr.rollback) report.rollback = ivr.rollback;             // PR-E: the rollback result, on its own
+    if (ivr.reloadError) report.reload_error = ivr.reloadError;   // and FreeSWITCH's original answer
+    if (ivr.reloadFault) report.reload_fault = ivr.reloadFault;   // own_file | other_file (wording only)
     if (ivr.outcome !== 'success' && ivr.outcome !== 'written_not_loaded') throw new Error(ivr.error);
     const eslConnected = ivr.outcome === 'success';
 
@@ -645,6 +763,9 @@ export async function redeployAll({ userId = null } = {}) {
     ...(ivr.eslMessage && { esl_warning: ivr.eslMessage }),
     ...(ivr.error && { error: ivr.error, code: ivr.code }),
     ...(ivr.restored.length && { restored: ivr.restored }),
+    ...(ivr.rollback && { rollback: ivr.rollback }),
+    ...(ivr.reloadError && { reload_error: ivr.reloadError }),
+    ...(ivr.reloadFault && { reload_fault: ivr.reloadFault }),
     ...(warnings.length && { warnings }),
   };
 }

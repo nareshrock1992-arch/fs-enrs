@@ -3,7 +3,10 @@
  * permissions or other files (audit F3, owner decision F8 option (a), conditions 1–5).
  * Real files in a temp folder; no FreeSWITCH, no database.
  */
-import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { describe, it as baseIt, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { lockedIt } from '../fixtures/writerLockSession.js';
+// PR-E: each test runs inside a FreeSWITCH writer-lock session, as the production callers do.
+const it = lockedIt(baseIt);
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, chmodSync, symlinkSync, rmSync, existsSync, utimesSync, lutimesSync, promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';

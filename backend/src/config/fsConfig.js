@@ -58,11 +58,15 @@ function buildConfig() {
   // and FS_RECORDING_DIR (without S). FS_RECORDINGS_DIR takes priority.
   const recordingDir = env('FS_RECORDINGS_DIR', env('FS_RECORDING_DIR', env('ENRS_REC_DIR', '/var/lib/freeswitch/recordings')));
 
+  const confDir = env('FS_CONF_DIR', '/etc/freeswitch');
   return {
     baseDir:      base,
     // Optional host FreeSWITCH group id (identity, not a path). null when unset.
     fsGid:        parseFsGid(process.env.FS_GID),
-    confDir:      env('FS_CONF_DIR',      '/etc/freeswitch'),
+    confDir,
+    // PR-E: the folder of the FreeSWITCH writer lock shared with FS-CC (.fs-writer.lock/.fence/.owner.json).
+    // Both products must use the same folder; default: the FreeSWITCH conf folder both of them mount.
+    writerLockDir: env('FS_WRITER_LOCK_DIR', confDir),
     dialplanDir:  env('FS_DIALPLAN_DIR',  '/etc/freeswitch/dialplan'),
     directoryDir: env('FS_DIRECTORY_DIR', '/etc/freeswitch/directory'),
     sipProfileDir:env('FS_SIP_PROFILE_DIR', '/etc/freeswitch/sip_profiles'),
