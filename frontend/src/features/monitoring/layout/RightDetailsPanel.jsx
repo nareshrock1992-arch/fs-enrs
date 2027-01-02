@@ -170,7 +170,7 @@ export const RightDetailsPanel = memo(function RightDetailsPanel({
           <ControlBtn
             disabled={!conf}
             onClick={() => {
-              const dest = window.prompt('Invite extension or SIP URI:');
+              const dest = window.prompt('Invite extension or phone number:');
               if (dest?.trim()) act('invite', api.monitoring.invite, dest.trim());
             }}>
             <PhoneIncoming size={13} />

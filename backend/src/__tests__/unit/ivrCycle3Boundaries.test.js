@@ -68,22 +68,31 @@ describe('publish-time rules', () => {
     const node = { type: 'rest_api', url: 'https://api.example.com/', response_mappings: '[{"json_path":"x","variable_name":"execute_on_answer"}]', branches: { success: 'h' } };
     expect(await errorsOf(node)).toContain('protected channel variable');
   });
-  it('a new inline transfer is refused at publish; every other dialplan publishes as before', async () => {
-    expect(await errorsOf({ type: 'transfer', destination: '1000', dialplan: 'inline' })).toContain('a.dialplan: "inline" is not allowed');
-    expect(await errorsOf({ type: 'transfer', destination: '1000', dialplan: 'INLINE' })).toContain('a.dialplan');
-    for (const dialplan of ['XML', 'enum', 'xml', 'custom_dp']) {
-      expect((await validateGraph(one({ type: 'transfer', destination: '1000', dialplan }), 1)).valid).toBe(true);
-    }
-  });
-  it('a destination naming "inline" as its dialplan word is refused (bypass of the rule above)', async () => {
-    expect(await errorsOf({ type: 'transfer', destination: '1000 inline' })).toContain('a.destination: "inline" is not allowed');
-    expect(await errorsOf({ type: 'transfer', destination: ' bridge:x  INLINE default' })).toContain('a.destination');
-  });
-  it('characterization: destinations and contexts with spaces publish as before', async () => {
-    for (const destination of ['${agent_ext}', 'user/1001', 'sip:1000@pbx.example', '1000~x', '+9661234', '1001 XML public', '1001 ', '${a} ${b}']) {
+  // PR-C (B-4): a transfer step is one plain number; dialplan XML and the context are the system's.
+  it('a transfer to one plain number publishes (with or without the stored XML / default values)', async () => {
+    for (const destination of ['1000', '+9661234', '*97', '1#2']) {
       expect((await validateGraph(one({ type: 'transfer', destination }), 1)).valid).toBe(true);
     }
-    expect((await validateGraph(one({ type: 'transfer', destination: '1000', context: 'default inline' }), 1)).valid).toBe(true);
+    expect((await validateGraph(one({ type: 'transfer', destination: '1000', dialplan: 'XML', context: 'default' }), 1)).valid).toBe(true);
+  });
+  it('an empty or null stored dialplan / context counts as not set (the system default)', async () => {
+    expect((await validateGraph(one({ type: 'transfer', destination: '1000', dialplan: '', context: null }), 1)).valid).toBe(true);
+  });
+  it('any other dialplan is refused, inline included', async () => {
+    for (const dialplan of ['inline', 'INLINE', 'enum', 'xml', 'custom_dp']) {
+      expect(await errorsOf({ type: 'transfer', destination: '1000', dialplan })).toContain('a.dialplan');
+    }
+  });
+  it('any other context is refused', async () => {
+    for (const context of ['public', 'default inline', 'other_tenant']) {
+      expect(await errorsOf({ type: 'transfer', destination: '1000', context })).toContain('a.context');
+    }
+  });
+  it('a destination that is not one plain number is refused', async () => {
+    for (const destination of ['${agent_ext}', 'user/1001', 'sip:1000@pbx.example', '1000~x', '1001 XML public',
+      '1001 ', '${a} ${b}', '1000 inline', ' bridge:x  INLINE default', 'sales', '1'.repeat(33), '1+2', '++1']) {
+      expect(await errorsOf({ type: 'transfer', destination })).toContain('a.destination: Transfer to:');
+    }
   });
   it('characterization: webhook URLs publish as before (no scheme rule)', async () => {
     for (const url of ['https://hooks.example.com/x', 'hooks.example.com/x', '${hook_url}']) {
@@ -97,8 +106,6 @@ describe('publish-time rules', () => {
 describe('Deploy of an already-published version (alreadyPublished)', () => {
   const deployCheck = (graph) => validateGraph(graph, 1, { alreadyPublished: true });
   it.each([
-    ['inline transfer', { type: 'transfer', destination: 'set:x=1,hangup', dialplan: 'inline' }, 'a.dialplan'],
-    ['destination naming inline', { type: 'transfer', destination: '1000 inline' }, 'a.destination'],
     ['protected variable', { type: 'set_variable', variable: 'api_hangup_hook', value: 'x', next: 'h' }, 'a.variable'],
     ['API form in a template', { type: 'webhook', url: 'https://h.example/x', body_template: '{"t":"${expr 1+1}"}', next: 'h' }, 'a.body_template'],
   ])('%s: deploys as before, with a warning; publish still refuses it', async (_, node, field) => {
@@ -107,6 +114,22 @@ describe('Deploy of an already-published version (alreadyPublished)', () => {
     expect(r.warnings.join(' | ')).toContain(`node ${field}`);
     expect(r.warnings.join(' | ')).toContain('already published');
     expect((await validateGraph(one(node), 1)).valid).toBe(false);
+  });
+  // PR-C: the lab inventory (2027-01-02) found no such step, so Deploy refuses them too.
+  it.each([
+    ['inline transfer', { type: 'transfer', destination: 'set:x=1,hangup', dialplan: 'inline' }, 'a.dialplan'],
+    ['destination naming inline', { type: 'transfer', destination: '1000 inline' }, 'a.destination'],
+    ['variable destination', { type: 'transfer', destination: '${agent_ext}' }, 'a.destination'],
+    ['other context', { type: 'transfer', destination: '1000', context: 'public' }, 'a.context'],
+  ])('transfer step that is not one plain number (%s): the deploy is refused', async (_, node, field) => {
+    const r = await deployCheck(one(node));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(' | ')).toContain(`node ${field}`);
+  });
+  it('an already-published plain-number transfer still deploys, with no warning', async () => {
+    const r = await deployCheck(one({ type: 'transfer', destination: '1000', dialplan: 'XML', context: 'default' }));
+    expect(r.valid).toBe(true);
+    expect(r.warnings.filter((w) => w.startsWith('node a.'))).toEqual([]);
   });
   it('every check that applied before still refuses the deploy', async () => {
     expect((await deployCheck({ entry_node_id: 'a', nodes: { a: { type: 'play', audio_url: '/media/x.wav', next: 'gone' } } })).errors.join(' | ')).toContain('non-existent node "gone"');
@@ -292,6 +315,7 @@ describe('compatibility report (read-only script)', () => {
     const by = (node, kind) => findings.filter((f) => f.node === node && f.kind === kind).map((f) => f.message);
     expect(by('a', 'error').join()).toContain('protected channel variable');
     expect(by('b', 'error').join()).toContain('dialplan');
+    expect(by('b', 'error').join()).toContain('destination: Transfer to:');
     expect(by('c', 'error').join()).toContain('${api args}');
     expect(by('d', 'info')).toHaveLength(1);
     expect(by('e', 'info').join()).toContain('IVR_CRED_ACME_TENANT_IDS');

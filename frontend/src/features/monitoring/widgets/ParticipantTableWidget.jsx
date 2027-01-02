@@ -120,7 +120,7 @@ const ParticipantRow = memo(function ParticipantRow({ m, room, now, talkTracker,
   }
 
   function transfer() {
-    const dest = window.prompt(`Transfer ${display} to extension:`);
+    const dest = window.prompt(`Transfer ${display} to extension or phone number:`);
     if (dest?.trim()) act(api.monitoring.transfer, m.id, dest.trim());
   }
 

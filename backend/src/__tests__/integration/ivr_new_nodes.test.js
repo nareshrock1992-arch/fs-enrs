@@ -410,6 +410,40 @@ describe('B5: transfer node validation', () => {
   });
 });
 
+describe('PR-C: transfer steps are one plain number; the system picks dialplan and context', () => {
+  const graphWith = (t) => ({ entry_node_id: 't1', nodes: { t1: { type: 'transfer', ...t } } });
+  const validate = (t) => request(server).post(`/api/v1/ivr/flows/${flowUuid}/validate`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ graph: graphWith(t) });
+  const save = (t) => request(server).put(`/api/v1/ivr/flows/${flowUuid}`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ graph: graphWith(t) });
+
+  it('save refuses a context or dialplan other than the system\'s (free text is not stored)', async () => {
+    for (const t of [{ destination: '1001', context: 'public' }, { destination: '1001', dialplan: 'inline' }, { destination: '1001', dialplan: 'enum' }]) {
+      const res = await save(t);
+      expect(res.status, JSON.stringify(t)).toBe(400);
+    }
+  });
+  it('save keeps working for a plain number with or without the stored XML / default values', async () => {
+    expect((await save({ destination: '1001' })).status).toBe(200);
+    expect((await save({ destination: '1001', dialplan: 'XML', context: 'default' })).status).toBe(200);
+  });
+  it('validate refuses a destination that is a variable, several words or text', async () => {
+    for (const destination of ['${agent_ext}', '1001 XML public', 'user/1001', 'sales']) {
+      const res = await validate({ destination });
+      expect(res.status).toBe(200);
+      expect(res.body.errors.join(' | '), destination).toContain('Transfer to:');
+    }
+  });
+  it('validate accepts one plain number', async () => {
+    const res = await validate({ destination: '1001' });
+    expect(res.status).toBe(200);
+    expect((res.body.errors || []).filter((e) => e.includes('t1.'))).toEqual([]);
+  });
+  it('restores the draft used by the later tests', async () => {
+    expect((await request(server).put(`/api/v1/ivr/flows/${flowUuid}`).set('Authorization', `Bearer ${adminToken}`).send({ graph: ENS_IVR_GRAPH })).status).toBe(200);
+  });
+});
+
 describe('B5: ENS node — extended fields', () => {
   it('accepts ens node with ens_config_var (no hardcoded id)', async () => {
     const res = await request(server)

@@ -134,84 +134,63 @@ describe('caller-controlled values cannot form a command expansion (IVR-15)', ()
     expect(speak[1]).not.toMatch(/\$\{[^}]*[\s($]/);
     expect(speak[1]).toContain('${caller_id_number}');
   });
-  it('a transfer destination from a variable cannot carry ${api(args)}', () => {
+  it('a transfer destination from a variable is not run at all (PR-C)', () => {
     const { calls } = runExecutor({
       graph: flow('t', { t: { type: 'transfer', destination: '${agent_ext}' } }),
       vars: { destination_number: '1222', agent_ext: '${system(id)}' },
     });
-    const t = appsExecuted(calls).find(([app]) => app === 'transfer');
-    expect(t[1]).not.toContain('${');
+    expect(appsExecuted(calls).some(([app]) => app === 'transfer')).toBe(false);
   });
 });
 
-describe('transfer node (IVR-16)', () => {
+describe('transfer node: one plain number, server-chosen context (PR-C, B-4)', () => {
   const transfers = (calls) => appsExecuted(calls).filter(([app]) => app === 'transfer');
+  const run = (node, { lookup = {}, vars = {}, globalVars } = {}) => {
+    const g = flow('t', { t: { type: 'transfer', ...node } });
+    return runExecutor({ graph: { ...g, ...lookup }, vars: { destination_number: '1222', ...vars }, globalVars });
+  };
 
-  it('a space in a variable cannot inject a dialplan', () => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: '${agent_ext}' } }),
-      vars: { destination_number: '1222', agent_ext: '1000 inline' },
-    });
-    expect(transfers(calls)).toEqual([]);
-    expect(calls.some((c) => c[0] === 'hangup')).toBe(true);
+  it('a plain number goes to XML and the context the backend sent for the call', () => {
+    expect(transfers(run({ destination: '2050' }, { lookup: { transfer_context: 'default' } }).calls))
+      .toEqual([['transfer', '2050 XML default']]);
+    expect(transfers(run({ destination: '2050' }, { lookup: { transfer_context: 'tenant_7' } }).calls))
+      .toEqual([['transfer', '2050 XML tenant_7']]);
   });
-  it('characterization: an already-published inline transfer still runs by default (logged)', () => {
-    const { calls, logs } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: 'playback:x', dialplan: 'inline' } }),
-      vars: { destination_number: '1222' },
-    });
-    expect(transfers(calls)).toEqual([['transfer', 'playback:x inline default']]);
-    expect(logs.some((e) => e.join(' ').includes('inline dialplan used'))).toBe(true);
+  it('an older backend that sends no context: "default", as before', () => {
+    expect(transfers(run({ destination: '2050' }).calls)).toEqual([['transfer', '2050 XML default']]);
   });
-  it('ENRS_IVR_BLOCK_INLINE_TRANSFER=true blocks it', () => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: 'system:id', dialplan: 'inline' } }),
-      vars: { destination_number: '1222' }, globalVars: { ENRS_IVR_BLOCK_INLINE_TRANSFER: 'true' },
-    });
-    expect(transfers(calls)).toEqual([]);
+  it('a context the backend sends with a space or symbol is not used (falls back to default)', () => {
+    expect(transfers(run({ destination: '2050' }, { lookup: { transfer_context: 'a b' } }).calls))
+      .toEqual([['transfer', '2050 XML default']]);
   });
-  it('a variable cannot add words even when the template has its own', () => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: '${agent_ext} XML public' } }),
-      vars: { destination_number: '1222', agent_ext: 'bridge:x inline' },
-    });
-    expect(transfers(calls)).toEqual([]);
+  it('old published steps: a stored dialplan or context is ignored', () => {
+    expect(transfers(run({ destination: '1001', dialplan: 'enum', context: 'public' }).calls))
+      .toEqual([['transfer', '1001 XML default']]);
+    expect(transfers(run({ destination: '1001', dialplan: 'inline' }).calls))
+      .toEqual([['transfer', '1001 XML default']]);
+  });
+  it('keypad keys and a leading + are allowed', () => {
+    expect(transfers(run({ destination: '*97' }).calls)).toEqual([['transfer', '*97 XML default']]);
+    expect(transfers(run({ destination: '+966500000000' }).calls)).toEqual([['transfer', '+966500000000 XML default']]);
   });
   it.each([
-    ['words written by the flow author', '1001 XML public', {}, '1001 XML public XML default'],
-    ['a trailing space in the flow', '1001 ', {}, '1001  XML default'],
-    ['an empty variable', '${pfx}1001', { pfx: '' }, '1001 XML default'],
-    ['a variable with surrounding whitespace only', '${agent_ext}', { agent_ext: ' 2050\n' }, ' 2050\n XML default'],
-  ])('characterization: %s is passed through unchanged', (_, destination, extra, expected) => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination } }),
-      vars: { destination_number: '1222', ...extra },
-    });
-    expect(transfers(calls)).toEqual([['transfer', expected]]);
+    ['a variable', '${agent_ext}', { agent_ext: '2050' }],
+    ['a variable that adds a dialplan', '${agent_ext}', { agent_ext: '1000 inline' }],
+    ['author-written words (dialplan + context)', '1001 XML public', {}],
+    ['an inline application', 'playback:x', {}],
+    ['an inline dialplan word', 'playback:x inline', {}],
+    ['a trailing space', '1001 ', {}],
+    ['an empty destination', '', {}],
+    ['more than 32 characters', '1'.repeat(33), {}],
+    ['a + that is not at the start', '1+2', {}],
+  ])('refused at call time: %s (the call ends as on any step error)', (_, destination, vars) => {
+    const { calls, logs } = run({ destination }, { vars });
+    expect(transfers(calls)).toEqual([]);
+    expect(calls.some((c) => c[0] === 'hangup')).toBe(true);
+    expect(logs.some((e) => e.join(' ').includes('not one plain number'))).toBe(true);
   });
-  it('characterization: a context with a space (author-written) is passed through unchanged', () => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: '1001', context: 'my ctx' } }),
-      vars: { destination_number: '1222' },
-    });
-    expect(transfers(calls)).toEqual([['transfer', '1001 XML my ctx']]);
-  });
-  it('an inline dialplan named inside the destination follows the same inline policy', () => {
-    const run = (globalVars) => runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: 'playback:x inline' } }),
-      vars: { destination_number: '1222' }, globalVars,
-    });
-    const open = run({});
-    expect(transfers(open.calls)).toEqual([['transfer', 'playback:x inline XML default']]);
-    expect(open.logs.some((e) => e.join(' ').includes('inline dialplan used'))).toBe(true);
-    expect(transfers(run({ ENRS_IVR_BLOCK_INLINE_TRANSFER: 'true' }).calls)).toEqual([]);
-  });
-  it('characterization: ordinary transfers are unchanged', () => {
-    const { calls } = runExecutor({
-      graph: flow('t', { t: { type: 'transfer', destination: '${agent_ext}', dialplan: 'XML', context: 'default' } }),
-      vars: { destination_number: '1222', agent_ext: '2050' },
-    });
-    expect(transfers(calls)).toEqual([['transfer', '2050 XML default']]);
+  it('ENRS_IVR_BLOCK_INLINE_TRANSFER no longer matters: inline is never run', () => {
+    expect(transfers(run({ destination: 'system:id', dialplan: 'inline' }, { globalVars: { ENRS_IVR_BLOCK_INLINE_TRANSFER: 'false' } }).calls)).toEqual([]);
   });
 });
 

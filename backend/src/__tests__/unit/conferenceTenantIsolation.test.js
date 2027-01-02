@@ -26,6 +26,9 @@ vi.mock('../../db/pool.js', () => ({
       if (globalThis.__ownerLookupFails) throw new Error('db down');
       return { rows: INCIDENTS.filter(i => p[0].includes(i.conference_room)) };
     }
+    // PR-C: the dial resolver's default-gateway lookup; tenant 20 has one, tenant 10 not.
+    if (/is_default_outbound = true/.test(sql)) return { rows: p[0] === 20 ? [{ id: 2, name: 'gw_t20' }] : [] };
+    if (/FROM sip_gateways/.test(sql)) return { rows: [] };
     return { rows: [] };
   }),
   withTransaction: vi.fn(), pool: { connect: vi.fn() },
@@ -139,8 +142,13 @@ describe('nothing unsafe reaches an ESL command', () => {
     ['say', { text: INJECT }], ['say', { text: 'a'.repeat(1001) }], ['say', {}],
     ['invite', { dial_string: INJECT }], ['invite', { dial_string: 'user/1 extra' }],
     ['play', { audio_path: INJECT }], ['play', { audio_path: 'a b.wav' }],
-    ['members/5/transfer', { extension: INJECT }], ['members/5/transfer', { extension: '1', context: 'a b' }],
-    ['members/5/transfer', { extension: '1', dialplan: INJECT }],
+    ['members/5/transfer', { extension: INJECT }], ['members/5/transfer', {}],
+    // PR-C: one plain number only — no dial strings, URIs, variables, words or gateways.
+    ['invite', { dial_string: 'sofia/gateway/gw1/0501234567' }], ['invite', { dial_string: 'sip:1000@pbx.example' }],
+    ['invite', { dial_string: '{origination_caller_id_number=1}user/1001' }], ['invite', { dial_string: 'loopback/1001/public' }],
+    ['invite', { dial_string: '${agent}' }], ['invite', {}], ['invite', { dial_string: 1001 }],
+    ['members/5/transfer', { extension: '1001 XML public' }], ['members/5/transfer', { extension: 'user/1001' }],
+    ['members/5/transfer', { extension: '${x}' }], ['members/5/transfer', { extension: '1'.repeat(33) }],
     ['members/5/volume', { direction: 'in', level: '1\n\nx' }], ['members/5/volume', { direction: 'sideways', level: 1 }],
     ['members/5/energy', { level: 'x' }],
     ['record/stop', { path: INJECT }],
@@ -168,7 +176,7 @@ describe('nothing unsafe reaches an ESL command', () => {
   });
   it('normal values still pass (spaces in spoken text are fine)', async () => {
     expect((await request(app).post(`${R}/say`).set(as(A10)).send({ text: 'Evacuate building two now.' })).status).toBe(200);
-    expect((await request(app).post(`${R}/invite`).set(as(A10)).send({ dial_string: 'sofia/gateway/gw1/0501234567' })).status).toBe(200);
+    expect((await request(app).post(`${R}/invite`).set(as(A10)).send({ dial_string: '1001' })).status).toBe(200);
     expect((await request(app).post(`${R}/members/5/volume`).set(as(A10)).send({ direction: 'out', level: -2 })).status).toBe(200);
   });
 });
@@ -245,5 +253,57 @@ describe('ERS conference routes use the same rules', () => {
     expect((await request(ers).post('/ers/conference/ers_1_p/kick').set(as(A10)).send({ member_id: 'all' })).status).toBe(400);
     expect((await request(ers).post('/ers/conference/ers_1_p/mute').set(as(A10)).send({ member_id: '1 2', muted: true })).status).toBe(400);
     expect((await request(ers).post('/ers/conference/ers_1_p/play').set(as(A10)).send({ audio_path: 'a b' })).status).toBe(400);
+  });
+});
+
+describe('transfer and invite: the server decides routing (PR-C, B-4)', () => {
+  const R = '/monitoring/conferences/ers_1_p';
+  it('a member transfer goes to XML and the server\'s context; a context or dialplan sent by the browser is ignored', async () => {
+    const r = await request(app).post(`${R}/members/5/transfer`).set(as(A10))
+      .send({ extension: '2050', context: 'public', dialplan: 'inline' });
+    expect(r.status).toBe(200);
+    expect(esl.confTransfer).toHaveBeenCalledWith('ers_1_p', '5', '2050', 'default');
+  });
+  it('a member that is not in the room → 404', async () => {
+    esl.confTransfer.mockResolvedValueOnce(false);
+    expect((await request(app).post(`${R}/members/5/transfer`).set(as(A10)).send({ extension: '2050' })).status).toBe(404);
+  });
+  it('invite: the platform builds the dial string for the room\'s tenant (local extension without a gateway)', async () => {
+    expect((await request(app).post(`${R}/invite`).set(as(A10)).send({ dial_string: '1001' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_1_p', 'user/1001');
+  });
+  it('invite: "user/1001", the only form that worked before, still works (same result)', async () => {
+    expect((await request(app).post(`${R}/invite`).set(as(A10)).send({ dial_string: 'user/1001' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_1_p', 'user/1001');
+  });
+  it('invite: a tenant with a default gateway dials through its OWN gateway', async () => {
+    const A20 = tok({ id: 4, role: 'ADMIN', tenantId: 20 });
+    expect((await request(app).post('/monitoring/conferences/ers_2_p/invite').set(as(A20)).send({ dial_string: '0501234567' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_2_p', 'sofia/gateway/gw_t20/0501234567');
+  });
+  it('invite: a typed "user/1001" stays that local extension, also for a tenant with a gateway', async () => {
+    const A20 = tok({ id: 4, role: 'ADMIN', tenantId: 20 });
+    expect((await request(app).post('/monitoring/conferences/ers_2_p/invite').set(as(A20)).send({ dial_string: 'user/1001' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_2_p', 'user/1001');
+  });
+  it('a + only at the start; keypad codes pass', async () => {
+    for (const n of ['1+2', '++1', 'user/+1 2']) expect((await request(app).post(`${R}/invite`).set(as(A10)).send({ dial_string: n })).status, n).toBe(400);
+    expect((await request(app).post(`${R}/members/5/transfer`).set(as(A10)).send({ extension: '*97' })).status).toBe(200);
+    expect((await request(app).post(`${R}/members/5/transfer`).set(as(A10)).send({ extension: '+966500000000' })).status).toBe(200);
+  });
+  it('Super Admin acts for the room\'s owner, not for the tenant the screen is focused on', async () => {
+    expect((await request(app).post('/monitoring/conferences/ers_2_p/invite?tenant_id=10').set(as(SA)).send({ dial_string: '0501234567' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_2_p', 'sofia/gateway/gw_t20/0501234567');
+    expect((await request(app).post('/monitoring/conferences/ers_1_p/invite?tenant_id=20').set(as(SA)).send({ dial_string: '1001' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('ers_1_p', 'user/1001');
+  });
+  it('Super Admin on a room with no owner: local extension, no tenant gateway', async () => {
+    expect((await request(app).post('/monitoring/conferences/unowned_room/invite').set(as(SA)).send({ dial_string: '1001' })).status).toBe(200);
+    expect(esl.confInvite).toHaveBeenLastCalledWith('unowned_room', 'user/1001');
+  });
+  it('a tenant user cannot transfer or invite in another tenant\'s room even with a valid number', async () => {
+    expect((await request(app).post('/monitoring/conferences/ers_2_p/members/5/transfer').set(as(A10)).send({ extension: '2050' })).status).toBe(404);
+    expect((await request(app).post('/monitoring/conferences/ers_2_p/invite').set(as(A10)).send({ dial_string: '1001' })).status).toBe(404);
+    expect(eslCalled()).toBe(0);
   });
 });

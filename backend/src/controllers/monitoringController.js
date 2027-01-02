@@ -26,6 +26,8 @@ import {
 import { effectiveTenantId } from '../middleware/tenantScope.js';
 import { isEslText, isEslToken } from '../middleware/conferenceAccess.js';
 import { findConferenceOwners, canAccessConference } from '../services/conferenceOwnership.js';
+import { resolveDialString } from '../services/dialResolver.js';
+import { transferContextFor } from '../services/routingContext.js';
 
 // Schedule a post-command xml_list verification 300 ms after the HTTP response.
 // Runs conference xml_list, compares against the in-memory registry, and emits
@@ -341,10 +343,32 @@ export const sayText = asyncHandler(async (req, res) => {
   res.json({ ok: true });
 });
 
+// PR-C (S-2): invite and transfer take ONE plain number; the server builds what FreeSWITCH
+// gets. The dial string comes from the platform's dial resolver for the room's tenant (its
+// own default gateway, else the local extension), and the transfer context from
+// routingContext.js. Nothing the browser sends picks an endpoint, gateway, dialplan or context.
+const PLAIN_NUMBER_RE = /^\+?[0-9*#]{1,32}$/;
+
+// The tenant that owns the room. A tenant user already passed requireConferenceAccess for it;
+// a Super Admin acts for the room's owner (a room with no owner: no tenant).
+async function roomTenant(req) {
+  if (req.user?.role !== 'SUPER_ADMIN') return effectiveTenantId(req);
+  return (await findConferenceOwners([req.params.room])).get(req.params.room) ?? null;
+}
+
 export const inviteParticipant = asyncHandler(async (req, res) => {
-  const { dial_string } = req.body;
-  if (!isEslToken(dial_string)) return res.status(400).json({ error: 'dial_string required (no spaces)' });
-  await confInvite(req.params.room, dial_string);
+  // "user/1001" was the only form that worked before (a bare number reached no endpoint). It keeps
+  // its meaning: that local extension, never sent out through a gateway.
+  const raw = typeof req.body?.dial_string === 'string' ? req.body.dial_string.trim() : '';
+  const local = /^user\/(.*)$/.exec(raw);
+  const number = local ? local[1] : raw;
+  if (!PLAIN_NUMBER_RE.test(number)) {
+    return res.status(400).json({ error: 'Enter one extension or phone number (digits only)' });
+  }
+  const { dialString } = local
+    ? { dialString: `user/${number}` }
+    : await resolveDialString({ tenantId: await roomTenant(req), extension: number });
+  await confInvite(req.params.room, dialString);
   res.json({ ok: true });
 });
 
@@ -414,11 +438,13 @@ export const setFloor = asyncHandler(async (req, res) => {
 });
 
 export const transferMember = asyncHandler(async (req, res) => {
-  const { extension, dialplan = 'XML', context = 'default' } = req.body;
-  if (![extension, dialplan, context].every(isEslToken)) {
-    return res.status(400).json({ error: 'extension required (no spaces)' });
+  // Any dialplan / context in the body is ignored (PR-C): the server decides them.
+  const extension = typeof req.body?.extension === 'string' ? req.body.extension.trim() : '';
+  if (!PLAIN_NUMBER_RE.test(extension)) {
+    return res.status(400).json({ error: 'Enter one extension or phone number (digits only)' });
   }
-  await confTransfer(req.params.room, req.params.memberId, extension, dialplan, context);
+  const moved = await confTransfer(req.params.room, req.params.memberId, extension, transferContextFor(await roomTenant(req)));
+  if (!moved) return res.status(404).json({ error: 'Participant not found in this conference' });
   res.json({ ok: true });
 });
 

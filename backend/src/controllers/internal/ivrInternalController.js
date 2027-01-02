@@ -3,6 +3,7 @@ import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { upsertRecordingStart, closeRecording } from '../recordingController.js';
 import { getQueueEligibility } from '../../services/eslService.js';
 import { withReportTags } from '../../utils/ivrReportTags.js';
+import { transferContextFor } from '../../services/routingContext.js';
 
 /**
  * GET /api/v1/internal/ivr/lookup?number=<e164_number>
@@ -75,6 +76,8 @@ export const ivrLookup = asyncHandler(async (req, res) => {
     version_number: row.version_number,
     published_at:   row.published_at,
     entry_node_id:  graph.entry_node_id,
+    // PR-C: the context Transfer steps use, decided here for the number's tenant (never by the flow).
+    transfer_context: transferContextFor(row.tenant_id),
     // Menu nodes with a "Reporting" category get call-time report tags (no change otherwise).
     nodes:          withReportTags(graph.nodes, row.flow_name),
   });

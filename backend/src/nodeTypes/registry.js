@@ -1214,39 +1214,23 @@ end`,
     footnote: 'Transfer hands off call control. No next node — the transferred dialplan takes over.',
     summaryTemplate: '→ ${destination}',
     configSchema: [
-      { key: 'destination', label: 'Destination', fieldType: 'mono_text', required: true, placeholder: '1001', hint: 'Extension number, or ${var} for dynamic destination' },
-      // 'inline' was offered here; it runs arbitrary applications from the destination
-      // text, so it is refused at publish and at call time (IVR-16).
-      { key: 'dialplan', label: 'Dialplan', fieldType: 'select', options: [{ value: 'XML', label: 'XML (default)' }, { value: 'enum', label: 'enum' }] },
-      { key: 'context', label: 'Context', fieldType: 'mono_text', placeholder: 'default' },
+      // PR-C (B-4): one plain number. The dialplan (XML) and the routing context are decided
+      // by the system for the call's tenant; a flow can no longer choose them.
+      { key: 'destination', label: 'Transfer to', fieldType: 'mono_text', required: true, placeholder: '1001', hint: 'One extension or phone number (digits only)' },
     ],
     luaHandler: `
 local function exec_transfer(s, node)
-  local raw = node.destination or ""
-  local dest = interp(s, raw) or ""
-  local dialplan = node.dialplan or "XML"
-  local context = node.context or "default"
-  -- The transfer argument is "<dest> <dialplan> <context>", split on whitespace. Words the
-  -- flow author wrote (e.g. "1001 XML public") work as before; a substituted VALUE that adds
-  -- a word (e.g. a caller name "1000 inline") would inject a dialplan, so that is refused.
-  local function words(v) local n = 0; for _ in v:gmatch("%S+") do n = n + 1 end; return n end
-  if words(dest) > words((raw:gsub("\${[^}]+}", "x"))) then
-    freeswitch.consoleLog("ERR", "[ivr_executor] transfer: a variable value added a word to the destination — refused\\n")
+  -- PR-C (B-4): one plain number only. The dialplan is always XML and the context is the one
+  -- the backend resolved for this call's tenant (TRANSFER_CONTEXT, from the flow lookup).
+  -- A dialplan or context stored in the step is ignored; a destination that is a variable,
+  -- several words or text is refused, so the flow's error handling runs instead.
+  local dest = node.destination or ""
+  local digits = dest:match("^%+?([0-9*#]+)$")
+  if not digits or #digits > 32 then
+    freeswitch.consoleLog("ERR", "[ivr_executor] transfer: destination is not one plain number — refused\\n")
     error("transfer destination not allowed")
   end
-  -- The inline dialplan runs arbitrary applications. Publishing a NEW inline transfer is
-  -- refused; flows already published keep working unless the operator sets the global
-  -- variable ENRS_IVR_BLOCK_INLINE_TRANSFER=true (see scripts/ivr-compat-report.js).
-  -- A destination's own second word is the dialplan the engine uses, so it counts too.
-  local dest_dp = dest:match("^%s*%S+%s+(%S+)")
-  if dialplan:lower() == "inline" or (dest_dp and dest_dp:lower() == "inline") then
-    if (_api:execute("global_getvar", "ENRS_IVR_BLOCK_INLINE_TRANSFER") or "") == "true" then
-      freeswitch.consoleLog("ERR", "[ivr_executor] transfer: inline dialplan blocked by ENRS_IVR_BLOCK_INLINE_TRANSFER\\n")
-      error("transfer dialplan not allowed")
-    end
-    freeswitch.consoleLog("WARN", "[ivr_executor] transfer: inline dialplan used (deprecated; republish with XML)\\n")
-  end
-  s:execute("transfer", no_api_expand(dest) .. " " .. dialplan .. " " .. context)
+  s:execute("transfer", dest .. " XML " .. TRANSFER_CONTEXT)
   return nil
 end`,
     apiEndpoint: null,
