@@ -4,14 +4,16 @@ import { upsertRecordingStart, closeRecording } from '../recordingController.js'
 import { getQueueEligibility } from '../../services/eslService.js';
 import { withReportTags } from '../../utils/ivrReportTags.js';
 import { transferContextFor } from '../../services/routingContext.js';
+import { graphServiceProblems } from '../../services/tenantLink.js';
+import { logger } from '../../infrastructure/index.js';
 
 /**
  * GET /api/v1/internal/ivr/lookup?number=<e164_number>
  *
  * Called by FreeSWITCH Lua on every inbound call.
  * Returns the latest published version's frozen graph JSON.
- * Returns 404 if number has no bound published flow → Lua falls
- * back to direct ENS/ERS routing.
+ * Returns 404 if the number has no bound published flow, or (F-7) the flow names
+ * an ENS/ERS service that is not the number's tenant's → the executor's failsafe.
  */
 export const ivrLookup = asyncHandler(async (req, res) => {
   const rawNumber = req.query.number;
@@ -64,6 +66,17 @@ export const ivrLookup = asyncHandler(async (req, res) => {
 
   // Expose the frozen graph with routing metadata — Lua uses this directly
   const graph = typeof row.graph === 'string' ? JSON.parse(row.graph) : row.graph;
+
+  // F-7: every ENS / ERS service the flow names must belong to the number's tenant. One bad reference refuses the
+  // whole flow with the same answer as an unbound number (a blanked step could fall back to a session variable).
+  const problems = await graphServiceProblems(graph?.nodes, row.tenant_id);
+  if (problems.length) {
+    for (const p of problems.slice(0, 10)) {
+      logger.warn({ module: 'ivr-internal', flow_uuid: row.flow_uuid, version_number: row.version_number,
+        number_tenant: row.tenant_id, ...p }, 'IVR flow refused: it names a service that is not this tenant\'s (F-7)');
+    }
+    return res.status(404).json({ error: 'No published IVR flow bound to this number' });
+  }
 
   // Include tenant_id so Lua can pass it back on recording registration
   res.json({
