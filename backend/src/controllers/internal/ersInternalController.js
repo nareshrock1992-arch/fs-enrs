@@ -8,6 +8,7 @@ import { getConferenceMemberCount } from '../../services/eslService.js';
 import { startRingAll, lookupCallerIdentity } from '../../services/ersRingService.js';
 import { resolveConferenceRoom, getConferenceProfile } from '../../services/conferenceManager.js';
 import { config } from '../../config/index.js';
+import { logCrossTenantLink } from '../../services/tenantLink.js';
 import { uniqueByDialTarget, legacyMobileMatch } from '../../services/contactIdentity.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
@@ -199,6 +200,7 @@ export const ersLookup = asyncHandler(async (req, res) => {
      FROM emergency_numbers en
      JOIN ers_configurations ec
        ON ec.id = en.ers_configuration_id
+      AND ec.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
       AND ec.deleted_at IS NULL
       AND ec.is_active = true
      LEFT JOIN sip_gateways sg
@@ -214,6 +216,7 @@ export const ersLookup = asyncHandler(async (req, res) => {
   );
 
   if (!cfg) {
+    await logCrossTenantLink('ers', number, 'ers-internal');
     console.warn(`[ers] lookup MISS number=${number} — no active ERS configuration matched`);
     return res.status(404).json({ success: false, error: 'ERS number not found' });
   }
@@ -585,16 +588,20 @@ export const ersRejoinLookup = asyncHandler(async (req, res) => {
        AND (
          ec.rejoin_number = $1
          OR ec.id IN (
-           SELECT ers_configuration_id FROM emergency_numbers
-           WHERE number = $1 AND type = 'REJOIN'
-             AND deleted_at IS NULL AND is_active = true
+           SELECT en.ers_configuration_id FROM emergency_numbers en
+           WHERE en.number = $1 AND en.type = 'REJOIN'
+             AND en.tenant_id IS NOT DISTINCT FROM ec.tenant_id   -- F-3: only the number's own tenant's service
+             AND en.deleted_at IS NULL AND en.is_active = true
          )
        )
      LIMIT 1`,
     [rejoinNumber]
   );
 
-  if (!cfg) return res.json({ authorized: false, reason: 'no_config' });
+  if (!cfg) {
+    await logCrossTenantLink('ers', rejoinNumber, 'ers-internal');
+    return res.json({ authorized: false, reason: 'no_config' });
+  }
 
   // Use deterministic room name — if the room has live members, there is
   // an active conference. Do NOT rely on incident status column.
@@ -687,9 +694,10 @@ export const ersOpenJoin = asyncHandler(async (req, res) => {
        AND (
          ec.open_access_number = $1
          OR ec.id IN (
-           SELECT ers_configuration_id FROM emergency_numbers
-           WHERE number = $1 AND type = 'OPEN_ACCESS'
-             AND deleted_at IS NULL AND is_active = true
+           SELECT en.ers_configuration_id FROM emergency_numbers en
+           WHERE en.number = $1 AND en.type = 'OPEN_ACCESS'
+             AND en.tenant_id IS NOT DISTINCT FROM ec.tenant_id   -- F-3: only the number's own tenant's service
+             AND en.deleted_at IS NULL AND en.is_active = true
          )
        )
      LIMIT 1`,
@@ -697,6 +705,7 @@ export const ersOpenJoin = asyncHandler(async (req, res) => {
   );
 
   if (!cfg) {
+    await logCrossTenantLink('ers', number, 'ers-internal');
     return res.status(404).json({ conference_room: null, reason: 'no_active_incident' });
   }
 

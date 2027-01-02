@@ -11,6 +11,7 @@ import { query, withTransaction } from '../db/pool.js';
 import { writeAudit } from '../services/fsServerService.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { effectiveTenantId, requireTenantForWrite } from '../middleware/tenantScope.js';
+import { logCrossTenantLink } from '../services/tenantLink.js';
 
 const emptyToNull = z.preprocess(v => (v === '' ? null : v), z.string().nullable().optional());
 
@@ -51,9 +52,13 @@ export const listServices = asyncHandler(async (req, res) => {
        en.sort_order,
        en.is_active,
        en.organization_id,
-       en.ens_configuration_id,
-       en.ers_configuration_id,
-       en.ivr_flow_id,
+       -- F-3: a link id is shown only when the service belongs to the number's tenant (deleted services unchanged)
+       CASE WHEN (SELECT x.tenant_id FROM ens_configurations x WHERE x.id = en.ens_configuration_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ens_configuration_id END AS ens_configuration_id,
+       CASE WHEN (SELECT x.tenant_id FROM ers_configurations x WHERE x.id = en.ers_configuration_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ers_configuration_id END AS ers_configuration_id,
+       CASE WHEN (SELECT x.tenant_id FROM ivr_flows x WHERE x.id = en.ivr_flow_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ivr_flow_id END AS ivr_flow_id,
        o.name              AS organization_name,
        -- ENS
        ec.id               AS ens_config_id,
@@ -82,7 +87,9 @@ export const listServices = asyncHandler(async (req, res) => {
      FROM emergency_numbers en
      LEFT JOIN organizations o    ON o.id  = en.organization_id
      LEFT JOIN ens_configurations ec  ON ec.id  = en.ens_configuration_id AND ec.deleted_at IS NULL
+                                     AND ec.tenant_id  IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
      LEFT JOIN ers_configurations ers ON ers.id = en.ers_configuration_id AND ers.deleted_at IS NULL
+                                     AND ers.tenant_id IS NOT DISTINCT FROM en.tenant_id
      WHERE en.deleted_at IS NULL
        AND ($3::int IS NULL OR en.tenant_id = $3)
        AND ($1::int  IS NULL OR en.organization_id = $1)
@@ -99,7 +106,15 @@ export const listServices = asyncHandler(async (req, res) => {
 export const getService = asyncHandler(async (req, res) => {
   const tenantId = effectiveTenantId(req);
   const { rows: [row] } = await query(
-    `SELECT en.*, o.name AS organization_name,
+    // F-3: the three link columns after en.* replace en.*'s own (node-pg keeps the last column of a name)
+    `SELECT en.*,
+       CASE WHEN (SELECT x.tenant_id FROM ens_configurations x WHERE x.id = en.ens_configuration_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ens_configuration_id END AS ens_configuration_id,
+       CASE WHEN (SELECT x.tenant_id FROM ers_configurations x WHERE x.id = en.ers_configuration_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ers_configuration_id END AS ers_configuration_id,
+       CASE WHEN (SELECT x.tenant_id FROM ivr_flows x WHERE x.id = en.ivr_flow_id) IS NOT DISTINCT FROM en.tenant_id
+            THEN en.ivr_flow_id END AS ivr_flow_id,
+       o.name AS organization_name,
        ec.id AS ens_config_id, ec.name AS ens_config_name,
        ec.max_concurrent_calls, ec.calls_per_second,
        ec.max_attempts, ec.retry_interval_sec, ec.adaptive_throttling,
@@ -110,7 +125,9 @@ export const getService = asyncHandler(async (req, res) => {
      FROM emergency_numbers en
      LEFT JOIN organizations o    ON o.id  = en.organization_id
      LEFT JOIN ens_configurations ec  ON ec.id  = en.ens_configuration_id AND ec.deleted_at IS NULL
+                                     AND ec.tenant_id  IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
      LEFT JOIN ers_configurations ers ON ers.id = en.ers_configuration_id AND ers.deleted_at IS NULL
+                                     AND ers.tenant_id IS NOT DISTINCT FROM en.tenant_id
      WHERE en.id = $1 AND en.deleted_at IS NULL
        AND ($2::int IS NULL OR en.tenant_id = $2)`,
     [req.params.id, tenantId]
@@ -388,15 +405,22 @@ export const internalServiceLookup = asyncHandler(async (req, res) => {
 
   const { rows: [en] } = await query(
     `SELECT en.id, en.type AS service_type, en.service_name,
-            en.ens_configuration_id, en.ers_configuration_id, en.ivr_flow_id,
+            ec.id AS ens_configuration_id, ers.id AS ers_configuration_id, f.id AS ivr_flow_id,
             en.organization_id, en.is_active
      FROM emergency_numbers en
+     -- F-3: a service id is returned only when the service belongs to the number's tenant
+     LEFT JOIN ens_configurations ec  ON ec.id  = en.ens_configuration_id AND ec.tenant_id  IS NOT DISTINCT FROM en.tenant_id
+     LEFT JOIN ers_configurations ers ON ers.id = en.ers_configuration_id AND ers.tenant_id IS NOT DISTINCT FROM en.tenant_id
+     LEFT JOIN ivr_flows          f   ON f.id   = en.ivr_flow_id          AND f.tenant_id   IS NOT DISTINCT FROM en.tenant_id
      WHERE en.number = $1 AND en.deleted_at IS NULL AND en.is_active = true
      LIMIT 1`,
     [number]
   );
 
   if (!en) return res.status(404).json({ success: false, error: 'Service number not found' });
+  if (!en.ens_configuration_id && !en.ers_configuration_id && !en.ivr_flow_id) {
+    for (const kind of ['ivr', 'ens', 'ers']) await logCrossTenantLink(kind, number, 'service-lookup');
+  }
 
   // Return lightweight routing info — Lua then calls the type-specific endpoint
   // for the full config. This avoids a mega-query for every service type.

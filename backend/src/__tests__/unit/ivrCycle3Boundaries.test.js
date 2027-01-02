@@ -356,11 +356,13 @@ describe('ENS lookup refuses another tenant only when called with the routed num
     query.mockResolvedValueOnce({ rows: [{ number: '7301', tenant_id: 2 }, { number: '1222', tenant_id: 2 }] }).mockResolvedValueOnce({ rows: [] });
     let res = await call({ number: '7301', ivr_number: '1222' });
     expect(res.status).toHaveBeenCalledWith(404);   // not found in this fixture: the config query ran
-    expect(query).toHaveBeenCalledTimes(2);
+    // owners check, config query, then (not found only) the F-3 cross-tenant log check
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query.mock.calls[1][0]).toContain('ens_configurations');
     query.mockClear();
     query.mockResolvedValueOnce({ rows: [] });
     res = await call({ number: '7301' });
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
     expect(query.mock.calls[0][0]).toContain('ens_configurations');
   });
 });

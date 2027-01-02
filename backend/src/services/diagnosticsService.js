@@ -227,8 +227,10 @@ async function checkDialplanChain() {
 
 async function checkDialplanConflicts(targetDir) {
   const { rows: boundNumbers } = await query(
-    `SELECT DISTINCT number FROM emergency_numbers
-     WHERE deleted_at IS NULL AND is_active = true AND ivr_flow_id IS NOT NULL`
+    `SELECT DISTINCT en.number FROM emergency_numbers en
+     JOIN ivr_flows f ON f.id = en.ivr_flow_id
+                     AND f.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: numbers that get a dialplan entry
+     WHERE en.deleted_at IS NULL AND en.is_active = true`
   );
   if (boundNumbers.length === 0) {
     return { ...pass('Dialplan Conflict Scan', 'No IVR-bound numbers yet — nothing to check for shadowing.'), conflicts: [] };

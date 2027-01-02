@@ -361,6 +361,7 @@ export const listFlowStatus = asyncHandler(async (req, res) => {
          WHERE v2.ivr_flow_id = f.id
        )
      LEFT JOIN emergency_numbers en ON en.ivr_flow_id = f.id
+       AND en.tenant_id IS NOT DISTINCT FROM f.tenant_id   -- F-3: only the number's own tenant's service
        AND en.deleted_at IS NULL AND en.is_active = true
      WHERE f.deleted_at IS NULL
        AND ($1::int IS NULL OR f.tenant_id = $1)

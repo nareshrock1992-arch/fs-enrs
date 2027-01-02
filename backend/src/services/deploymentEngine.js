@@ -186,6 +186,7 @@ async function deployDialplanXml() {
             v.version_number
      FROM emergency_numbers en
      JOIN ivr_flows        f  ON f.id = en.ivr_flow_id
+                             AND f.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
      JOIN ivr_flow_versions v  ON v.ivr_flow_id = f.id
        AND v.version_number = (
          SELECT MAX(v2.version_number) FROM ivr_flow_versions v2
@@ -204,8 +205,33 @@ async function deployDialplanXml() {
 
   // Private temp file in the same folder → mode → rename (atomic on POSIX; readers never see a partial
   // file), marker, backup of the previous file. Called inside the deploy locks — never take them here.
+  const skippedCrossTenant = await crossTenantIvrBindings();   // before the write: never fails after the file changed
   const result = await writeIvrFile(IVR_KIND.dialplan, xmlPath, xmlContent);
-  return { ...result, xmlPath, bindingCount: bindings.length };
+  return { ...result, xmlPath, bindingCount: bindings.length, skippedCrossTenant };
+}
+
+// F-3: numbers whose IVR belongs to another tenant get no dialplan entry. List them (ids only) so the deploy reports
+// it and the log has a trace; the data itself is not changed here.
+async function crossTenantIvrBindings() {
+  let rows;
+  try {
+    ({ rows } = await query(
+    `SELECT en.id AS number_id, en.tenant_id AS number_tenant, f.id AS flow_id, f.tenant_id AS flow_tenant
+       FROM emergency_numbers en
+       JOIN ivr_flows f ON f.id = en.ivr_flow_id
+      WHERE en.deleted_at IS NULL AND en.is_active = true
+        AND f.tenant_id IS DISTINCT FROM en.tenant_id
+      ORDER BY en.id`
+    ));
+  } catch (err) {
+    // report-only (runs before the write): a failing check must not fail the deploy
+    logger.error({ module: 'deploymentEngine', err: err.code || err.message }, 'Cross-tenant IVR link check failed');
+    return [];
+  }
+  for (const r of rows) {
+    logger.warn({ module: 'deploymentEngine', ...r }, 'Number skipped: its IVR belongs to another tenant (F-3)');
+  }
+  return rows.map((r) => ({ numberTenant: r.number_tenant, flowTenant: r.flow_tenant }));
 }
 
 // reloadxml with the strict check the gateway deploy uses: FreeSWITCH answers "+OK [Success]" only when the
@@ -280,6 +306,14 @@ async function deployIvrFiles({ withExecutor, userId, scope, tenantId = null, ru
       written.push(xml);
       res.files.xml = xml.filePath;
       res.bindingCount = xml.bindingCount;
+      // Only a count, and only of the deploying tenant's OWN numbers (telling a tenant that another tenant's number
+      // points at its flow would reveal that tenant's data). Ids are in the server log. Super Admin ("all" scope, no
+      // tenant) sees every one.
+      const mine = (xml.skippedCrossTenant || []).filter((r) => tenantId == null
+        || Number(r.numberTenant) === Number(tenantId));
+      if (mine.length) {
+        warn(`${mine.length} number(s) were left out of the phone system file because the number and its IVR belong to different tenants.`);
+      }
       if (xml.legacy) warn('FS-ENRS took over the existing IVR dialplan file (written by an earlier FS-ENRS version) and kept a copy next to it.');
 
       await run('reloadxml', async () => {
@@ -478,8 +512,9 @@ export async function deployFlow(flowUuid, { deployedBy, tenantId }) {
       await runStep(report, 'verify_extension_loaded', async () => {
         const { rows: boundNumbers } = await query(
           `SELECT number FROM emergency_numbers
-           WHERE ivr_flow_id = $1 AND deleted_at IS NULL AND is_active = true`,
-          [flow.id]
+           WHERE ivr_flow_id = $1 AND deleted_at IS NULL AND is_active = true
+             AND tenant_id IS NOT DISTINCT FROM $2   -- F-3: only the number's own tenant's service`,
+          [flow.id, tenantId]
         );
 
         if (boundNumbers.length === 0) {
@@ -575,6 +610,7 @@ export async function redeployAll({ userId = null } = {}) {
          WHERE v2.ivr_flow_id = f.id
        )
      JOIN emergency_numbers en ON en.ivr_flow_id = f.id
+                              AND en.tenant_id IS NOT DISTINCT FROM f.tenant_id   -- F-3: only the number's own tenant's service
      WHERE en.deleted_at IS NULL AND en.is_active = true`
   );
 
@@ -653,7 +689,8 @@ export async function previewDeployment(flowUuid, tenantId) {
 
   const { rows: bindings } = await query(
     `SELECT en.number FROM emergency_numbers en
-     WHERE en.ivr_flow_id = (SELECT id FROM ivr_flows WHERE flow_uuid = $1)
+     JOIN ivr_flows f ON f.id = en.ivr_flow_id AND f.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
+     WHERE f.flow_uuid = $1
        AND en.deleted_at IS NULL AND en.is_active = true`,
     [flowUuid]
   );

@@ -75,8 +75,9 @@ async function fetchLatestVersion(flowId) {
 
 async function fetchBoundNumbers(flowId) {
   const { rows } = await query(
-    `SELECT id, number, type FROM emergency_numbers
-     WHERE ivr_flow_id = $1 AND deleted_at IS NULL`,
+    `SELECT en.id, en.number, en.type FROM emergency_numbers en
+     JOIN ivr_flows f ON f.id = en.ivr_flow_id AND f.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
+     WHERE en.ivr_flow_id = $1 AND en.deleted_at IS NULL`,
     [flowId]
   );
   return rows;
@@ -118,7 +119,8 @@ export const listFlows = asyncHandler(async (req, res) => {
               (SELECT published_at FROM ivr_flow_versions
                WHERE ivr_flow_id = f.id ORDER BY version_number DESC LIMIT 1) AS last_published_at,
               (SELECT COUNT(*)::INT FROM emergency_numbers
-               WHERE ivr_flow_id = f.id AND deleted_at IS NULL) AS bound_number_count
+               WHERE ivr_flow_id = f.id AND deleted_at IS NULL
+                 AND tenant_id IS NOT DISTINCT FROM f.tenant_id) AS bound_number_count
        FROM ivr_flows f
        LEFT JOIN organizations o ON o.id = f.organization_id
        WHERE ${where}
@@ -322,9 +324,10 @@ export const deleteFlow = asyncHandler(async (req, res) => {
     await tq(`SELECT id FROM ivr_flows WHERE id = $1 FOR UPDATE`, [flow.id]);
     // Each number that loses this IVR gets a history entry, in the same transaction.
     const { rows: unbound } = await tq(
-      `UPDATE emergency_numbers SET ivr_flow_id = NULL WHERE ivr_flow_id = $1
+      `UPDATE emergency_numbers SET ivr_flow_id = NULL
+        WHERE ivr_flow_id = $1 AND tenant_id IS NOT DISTINCT FROM $2   -- F-3: only the number's own tenant's service
        RETURNING id, number, type, tenant_id, deleted_at`,
-      [flow.id]
+      [flow.id, flow.tenant_id]
     );
     // History only for numbers that still exist (a removed number keeps its last entry, "Removed").
     for (const num of unbound.filter((n) => !n.deleted_at)) {
