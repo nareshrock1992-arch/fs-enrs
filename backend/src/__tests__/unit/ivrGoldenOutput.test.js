@@ -21,7 +21,9 @@ const MAIN = {
   // W0 PR-A (2026-12-28, owner-approved; ERS nodes back to main 2026-12-31 — ERS invocation open to anyone): the generator gained the Service PIN block (SVC helpers) and the PIN
   // steps in the ens / ers / ers_ring_all / ers_overflow_wait / ens_pin_valid / ens_blast_record nodes, on purpose.
   // Was ae6ac1738ffdaacf9490a7cb81f4b95e453c54c0236778bf04077663c6bdec70 (main 02f7b89).
-  lua: '247b3f6d2de7092943e9baeba316f7a586b71abff7e5ca9f623a420b574e6db2',   // with key "GOLDEN-KEY-not-a-secret"
+  // SEC-ENS-GATHER-PIN (2027-01-01): a variable an "ENS PIN valid" condition checks is kept in Lua memory (SECRET_INPUT), names compared without case.
+  // Was 247b3f6d2de7092943e9baeba316f7a586b71abff7e5ca9f623a420b574e6db2 (main 5c59c06, PR-A).
+  lua: 'ef0de331cb9dd5e419416a02da1275acdc0ab9fde75b86e21b97081fd27a0ff2',   // with key "GOLDEN-KEY-not-a-secret"
   flat: '39f587edb9d4f0624cabeacb8c0d126b28a1e05eefeee38209f8206ed3f84968',
   nested: 'cd3b84dbe4673abbc1a7f3d943e7c3dee6cc975ca30e3cf5005d0dae17d6186c',
   empty: '9bd7cf1a86320d547c43b93c8af425e91564c7081bb1369500d6063f8c6fde94',

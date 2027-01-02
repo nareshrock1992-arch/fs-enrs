@@ -489,6 +489,7 @@ function NumberSection({ node, nodes, byType, onChange, fieldErrors, controls })
       <Note>
         Later nodes use it as <code className="font-mono text-text-secondary">{'${' + eff.variable_name + '}'}</code>.
         This checks the length only — check the PIN itself in the next node.
+        If an "ENS PIN valid" check uses it, it is secret: only conditions can read it; prompts and requests get nothing.
       </Note>
     </InspectorBlock>
   );
