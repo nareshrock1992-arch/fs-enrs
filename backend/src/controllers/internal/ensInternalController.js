@@ -8,6 +8,7 @@ import { createCampaign, createCampaignByConfigId } from '../../services/campaig
 import { logger } from '../../infrastructure/index.js';
 import { uniqueByDialTarget } from '../../services/contactIdentity.js';
 import { checkPin, pinPassed, refusal } from '../../services/pinGuard.js';
+import { logCrossTenantLink } from '../../services/tenantLink.js';
 
 // ── Validators ────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,7 @@ async function ensByNumber(triggerNumber) {
      FROM emergency_numbers en
      JOIN ens_configurations ec
        ON ec.id = en.ens_configuration_id
+      AND ec.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
       AND ec.deleted_at IS NULL
       AND ec.is_active = true
      WHERE en.number = $1
@@ -111,6 +113,7 @@ async function ensByNumber(triggerNumber) {
      LIMIT 1`,
     [triggerNumber]
   );
+  if (!cfg) await logCrossTenantLink('ens', triggerNumber, 'ens-internal');
   return cfg || null;
 }
 
@@ -386,6 +389,7 @@ export const ensLookup = asyncHandler(async (req, res) => {
      FROM emergency_numbers en
      JOIN ens_configurations ec
        ON ec.id = en.ens_configuration_id
+      AND ec.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
       AND ec.deleted_at IS NULL
       AND ec.is_active = true
      WHERE en.number = $1
@@ -397,6 +401,7 @@ export const ensLookup = asyncHandler(async (req, res) => {
   );
 
   if (!rows[0]) {
+    await logCrossTenantLink('ens', number, 'ens-internal');
     return res.status(404).json({ success: false, error: 'ENS number not found' });
   }
 

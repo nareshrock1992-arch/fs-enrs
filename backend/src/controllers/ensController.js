@@ -196,6 +196,7 @@ export const listConfigurations = asyncHandler(async (req, res) => {
                           ORDER BY en.sort_order, en.number)
           FROM emergency_numbers en
           WHERE en.ens_configuration_id = e.id
+            AND en.tenant_id IS NOT DISTINCT FROM e.tenant_id   -- F-3: only the number's own tenant's service
             AND en.deleted_at IS NULL
             AND en.is_active = true
             AND en.type = 'ENS'),

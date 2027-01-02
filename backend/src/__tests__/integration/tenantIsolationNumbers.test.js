@@ -16,9 +16,9 @@
  * scope (All Tenants sees and manages all; ?tenant_id narrows reads AND writes; a malformed tenant_id is refused;
  * writes need a target tenant; no cross-tenant links even in All Tenants mode).
  *
- * Known product gaps are pinned with `it.fails` ("KNOWN GAP"): the body states the SECURE expectation, so the test
- * passes while the gap exists and fails — on purpose — the day the product is fixed, so the fix updates it.
- * Recorded findings (F-1…F-6): FS-ENGINEERING/reviews/fs-enrs/test__enrs-pbx-tenant-isolation.md.
+ * Recorded findings (F-1…F-6): FS-ENGINEERING/reviews/fs-enrs/test__enrs-pbx-tenant-isolation.md. F-3 (a number linked to
+ * another tenant's service in old data) is fixed: the F-3 block below is now normal security tests; call time and the
+ * generated dialplan are covered in f3TenantLink.test.js.
  *
  * Not possible today (it.todo, grows with REL-2): the same service number in two tenants (emergency_numbers.number is
  * unique across tenants until D-7 pt 8), extension 1001 in two tenants (extensions are REL-9), resolver contexts
@@ -374,10 +374,10 @@ describe('finding F-1: a link to another tenant\'s configuration answers 403, an
   });
 });
 
-// F-3: reads join a number to its IVR / ENS configuration by id only. A link that crosses tenants cannot be made through
-// today's APIs (403 above), but one already in the data (written before the checks existed, or by hand) would show up.
-// Seeded directly in the database; each KNOWN GAP test states the secure expectation and passes while the gap exists.
-describe('finding F-3: an old cross-tenant link in the data (KNOWN GAP, report only)', () => {
+// F-3 (fixed): a link that crosses tenants cannot be made through today's APIs (403 above), but one already in the data
+// (written before the checks existed, or by hand) is treated as "no service linked": it never shows, counts or changes
+// the other tenant's service. Seeded directly in the database. Tenant B's own number on the same services is the control.
+describe('F-3: an old cross-tenant link in the data is treated as "no service linked"', () => {
   const L = {};
   beforeAll(async () => {
     L.flow = await newFlow(T.B, 'ZZ Legacy target');
@@ -386,9 +386,11 @@ describe('finding F-3: an old cross-tenant link in the data (KNOWN GAP, report o
     L.ivrId = await addNumber(T.A, L.ivrNum, 'IVR', 'ivr_flow_id', L.flow.id);          // A's number → B's IVR
     L.ensId = await addNumber(T.A, L.ensNum, 'ENS', 'ens_configuration_id', T.B.ens);   // A's number → B's ENS
     L.ersId = await addNumber(T.A, freshNumber(), 'ERS', 'ers_configuration_id', T.B.ers);   // A's number → B's ERS
+    L.ownIvrNum = freshNumber();
+    L.ownIvrId = await addNumber(T.B, L.ownIvrNum, 'IVR', 'ivr_flow_id', L.flow.id);    // control: B's number → B's IVR
   });
 
-  // Guard: the endpoints the KNOWN GAP tests read all work for this data, so a gap test cannot "pass" on a broken endpoint.
+  // Guard: the endpoints read below all work for this data.
   it('guard: the endpoints under the known gaps answer 200 and include the seeded flow / configuration', async () => {
     for (const id of [L.ensId, L.ersId]) expect((await call(T.A.admin, 'get', `/services/${id}`)).status).toBe(200);
     const d = await call(T.B.admin, 'get', `/ivr/flows/${L.flow.uuid}`);
@@ -404,7 +406,7 @@ describe('finding F-3: an old cross-tenant link in the data (KNOWN GAP, report o
     expect((ens.body.configurations ?? ens.body.data).map((c) => Number(c.id))).toContain(T.B.ens);
   });
 
-  it('safe today: Numbers page and Test a number never name the other tenant\'s configuration', async () => {
+  it('Numbers page and Test a number never name the other tenant\'s configuration', async () => {
     const p = await call(T.A.admin, 'get', '/pbx/numbers');
     expect(JSON.stringify(p.body)).toContain(L.ivrNum);
     expect(JSON.stringify(p.body)).not.toContain('ZZ Legacy target');
@@ -413,45 +415,72 @@ describe('finding F-3: an old cross-tenant link in the data (KNOWN GAP, report o
     expect(JSON.stringify(e.body)).not.toContain('ZZ Legacy target');
   });
 
-  it.fails('KNOWN GAP: /services shows the other tenant\'s ENS configuration (name, gateway, limits) for the linked number', async () => {
+  it('/services does not join the other tenant\'s ENS configuration for the linked number', async () => {
     const r = await call(T.A.admin, 'get', `/services/${L.ensId}`);
     expect(r.status).toBe(200);
     const svc = r.body.service ?? r.body;
     expect(svc.ens_config_id ?? null).toBeNull();            // secure: no configuration of another tenant is joined
   });
 
-  it.fails('KNOWN GAP: /services shows the other tenant\'s ERS configuration (name, bridge numbers) for the linked number', async () => {
+  it('/services does not join the other tenant\'s ERS configuration for the linked number', async () => {
     const r = await call(T.A.admin, 'get', `/services/${L.ersId}`);
     expect(r.status).toBe(200);
     expect((r.body.service ?? r.body).ers_config_id ?? null).toBeNull();
   });
 
-  it('safe today: /services does not name an IVR at all (it returns the link id only)', async () => {
+  it('/services list: no link id or service of the other tenant on A\'s row; A\'s own ENS row keeps its link (control)', async () => {
+    const r = await call(T.A.admin, 'get', '/services');
+    expect(r.status).toBe(200);
+    const row = (id) => r.body.services.find((x) => Number(x.id) === id);
+    expect(row(L.ensId).ens_config_id ?? null).toBeNull();
+    expect(row(L.ensId).ens_configuration_id ?? null).toBeNull();
+    expect(row(L.ersId).ers_config_id ?? null).toBeNull();
+    expect(row(L.ersId).ers_configuration_id ?? null).toBeNull();
+    expect(row(L.ivrId).ivr_flow_id ?? null).toBeNull();
+    expect(Number(row(T.A.ids.ens).ens_config_id)).toBe(T.A.ens);
+    expect(Number(row(T.A.ids.ens).ens_configuration_id)).toBe(T.A.ens);
+    expect(Number(row(T.A.ids.ers).ers_config_id)).toBe(T.A.ers);
+  });
+
+  it('/services detail: same rule; A\'s own number keeps its link (control)', async () => {
+    const cross = await call(T.A.admin, 'get', `/services/${L.ensId}`);
+    expect((cross.body.service ?? cross.body).ens_configuration_id ?? null).toBeNull();
+    const own = await call(T.A.admin, 'get', `/services/${T.A.ids.ens}`);
+    expect(own.status).toBe(200);
+    expect(Number((own.body.service ?? own.body).ens_config_id)).toBe(T.A.ens);
+    expect(Number((own.body.service ?? own.body).ens_configuration_id)).toBe(T.A.ens);
+  });
+
+  it('/services does not name an IVR at all (it returns the link id only)', async () => {
     const r = await call(T.A.admin, 'get', `/services/${L.ivrId}`);
     expect(r.status).toBe(200);
     expect(JSON.stringify(r.body)).not.toContain('ZZ Legacy target');
   });
 
-  it.fails('KNOWN GAP: tenant B\'s IVR detail lists tenant A\'s number as bound', async () => {
+  it('tenant B\'s IVR detail lists only B\'s own number as bound, not tenant A\'s', async () => {
     const r = await call(T.B.admin, 'get', `/ivr/flows/${L.flow.uuid}`);
     expect(r.status).toBe(200);
     expect(ids(r.body.flow.bound_numbers)).not.toContain(L.ivrId);
+    expect(ids(r.body.flow.bound_numbers)).toContain(L.ownIvrId);
   });
 
-  it.fails('KNOWN GAP: tenant B\'s IVR list counts tenant A\'s number', async () => {
+  it('tenant B\'s IVR list counts only B\'s own number', async () => {
     const r = await call(T.B.admin, 'get', '/ivr/flows?limit=100');
-    expect(r.body.flows.find((f) => f.flow_uuid === L.flow.uuid).bound_number_count).toBe(0);
+    expect(r.body.flows.find((f) => f.flow_uuid === L.flow.uuid).bound_number_count).toBe(1);
   });
 
-  it.fails('KNOWN GAP: tenant B\'s deployment list shows tenant A\'s number', async () => {
+  it('tenant B\'s deployment list shows only B\'s own number', async () => {
     const r = await call(T.B.admin, 'get', '/deployment/flows');
-    expect(r.body.flows.find((f) => f.flow_uuid === L.flow.uuid).bound_numbers ?? []).not.toContain(L.ivrNum);
+    const bound = r.body.flows.find((f) => f.flow_uuid === L.flow.uuid).bound_numbers ?? [];
+    expect(bound).not.toContain(L.ivrNum);
+    expect(bound).toContain(L.ownIvrNum);
   });
 
-  it.fails('KNOWN GAP: tenant B\'s ENS list shows tenant A\'s number', async () => {
+  it('tenant B\'s ENS list does not show tenant A\'s number', async () => {
     const r = await call(T.B.admin, 'get', '/ens/configurations?limit=100');
     const cfgs = r.body.configurations ?? r.body.data;
     expect(JSON.stringify(cfgs.find((c) => Number(c.id) === T.B.ens).bound_numbers)).not.toContain(L.ensNum);
+    expect(JSON.stringify(cfgs.find((c) => Number(c.id) === T.B.ens).bound_numbers)).toContain(T.B.num.ens);   // control
   });
 
   it('tenant B deletes its IVR (runs after the read checks above)', async () => {
@@ -459,8 +488,9 @@ describe('finding F-3: an old cross-tenant link in the data (KNOWN GAP, report o
     expect(await flowDeleted(L.flow.id)).toBe(true);
   });
 
-  it.fails('KNOWN GAP: that delete unlinked tenant A\'s number (a write in the other tenant)', async () => {
+  it('that delete did not change tenant A\'s number (no write in the other tenant); B\'s own number was unlinked', async () => {
     expect(Number((await rowOf(L.ivrId)).ivr_flow_id)).toBe(L.flow.id);
+    expect((await rowOf(L.ownIvrId)).ivr_flow_id).toBeNull();
   });
 });
 

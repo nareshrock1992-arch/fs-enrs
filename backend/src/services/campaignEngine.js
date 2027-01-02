@@ -23,6 +23,7 @@ import { emitInternal } from './socketService.js';
 import { campaignTenant } from './eventTenant.js';
 import { config } from '../config/index.js';
 import { logger } from '../infrastructure/index.js';
+import { logCrossTenantLink } from './tenantLink.js';
 import { synthesize, PiperError } from './piperClient.js';
 import { fsConfig } from '../config/fsConfig.js';
 import { uniqueByDialTarget, maskIdentifier } from './contactIdentity.js';
@@ -901,6 +902,9 @@ export async function createCampaign({
   const { rows: [numRow] } = await query(
     `SELECT en.ens_configuration_id, en.organization_id
      FROM emergency_numbers en
+     JOIN ens_configurations ec
+       ON ec.id = en.ens_configuration_id
+      AND ec.tenant_id IS NOT DISTINCT FROM en.tenant_id   -- F-3: only the number's own tenant's service
      WHERE en.number = $1
        AND en.type = 'ENS'
        AND en.deleted_at IS NULL
@@ -909,6 +913,7 @@ export async function createCampaign({
     [triggerNumber]
   );
   if (!numRow?.ens_configuration_id) {
+    await logCrossTenantLink('ens', triggerNumber, 'campaign-engine');
     throw Object.assign(new Error(`No active ENS configuration for number ${triggerNumber}`), { status: 404 });
   }
 
