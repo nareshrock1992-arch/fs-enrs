@@ -20,6 +20,8 @@ function destinationSide(changes, side, fallbackType) {
   if (ivr) return named('IVR', ivr);
   const field = LINK_OF_TYPE[type];
   const link = field && changes[field] ? changes[field][side] : null;
+  // The number's own kind of link was taken away (an IVR number unbound from its IVR): say so.
+  if (type && field && changes[field] && !link) return ['REJOIN', 'OPEN_ACCESS'].includes(type) ? 'no ERS service' : `no ${KIND_WORDS[type] || type}`;
   if (type) return named(KIND_WORDS[type] || type, link);
   const only = LINKS.find((k) => changes[k]?.[side]);
   return only ? named(KIND_OF_LINK[only], changes[only][side]) : null;
@@ -62,7 +64,12 @@ export function historyLines(entries = []) {
         text = ['Added again (it had been removed)', ...what].join(' · ');
         break;
       }
-      case 'number.changed': text = changePhrases(changes, d.type ?? null).join(' · ') || 'Changed'; break;
+      case 'number.changed': {
+        const what = changePhrases(changes, d.type ?? null);
+        // Changed by deleting the IVR it was bound to (IVR builder), not on this page.
+        text = (d.reason === 'ivr_flow_deleted' ? ['IVR deleted', ...what] : what).join(' · ') || 'Changed';
+        break;
+      }
       case 'number.switched_on': text = 'Switched on'; break;
       case 'number.switched_off': text = 'Switched off'; break;
       case 'number.removed': text = 'Removed'; break;

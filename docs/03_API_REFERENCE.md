@@ -572,6 +572,10 @@ Toggles `is_active`.
 ### `PATCH /api/v1/ivr/flows/:uuid/unbind`
 `adminOnly` — Body: `{ emergency_number_id: N }`
 
+Bind, unbind and `DELETE /api/v1/ivr/flows/:uuid` (which unbinds every number of the flow) each write a
+`number.changed` history entry per number whose IVR link changed, in the same transaction (see "Number history (audit)").
+A flow delete adds `details.reason = "ivr_flow_deleted"`. A repeat bind to the same flow, or a refused request, writes none.
+
 ---
 
 # Deployment (`/api/v1/deployment`)
@@ -703,7 +707,7 @@ transaction (a refused change writes none; an edit that changes nothing writes n
 `number.switched_on`, `number.switched_off`, `number.removed`, `number.revived`. `details`: `number`; `changes`
 (`{ field: [old, new] }`, destination links as `{ id, name }`); `previous` (settings before a remove or a revive).
 Read them with `GET /api/v1/audit?entity_type=emergency_number&entity_id=<id>` (admins; a tenant admin sees only their tenant's).
-The audit list also accepts `entity_id` as a filter.
+The audit list also accepts `entity_id` as a filter. The IVR builder's bind / unbind / flow delete write the same entries (see the IVR flows section).
 
 ---
 

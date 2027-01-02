@@ -7,6 +7,7 @@ import { publicNodeTypes } from '../nodeTypes/registry.js';
 import { listSchedules } from '../services/fsccClient.js';
 import { syncScheduleUsage } from '../services/scheduleUsageSync.js';
 import { logger } from '../infrastructure/index.js';
+import { auditIvrLink } from './serviceController.js';
 import {
   CreateFlowSchema,
   UpdateFlowSchema,
@@ -316,10 +317,19 @@ export const deleteFlow = asyncHandler(async (req, res) => {
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
   await withTransaction(async tq => {
-    await tq(
-      `UPDATE emergency_numbers SET ivr_flow_id = NULL WHERE ivr_flow_id = $1`,
+    // Lock the flow first (same order as bindNumber: flow, then numbers), so a parallel bind waits and then sees the
+    // flow deleted, and the two can never deadlock.
+    await tq(`SELECT id FROM ivr_flows WHERE id = $1 FOR UPDATE`, [flow.id]);
+    // Each number that loses this IVR gets a history entry, in the same transaction.
+    const { rows: unbound } = await tq(
+      `UPDATE emergency_numbers SET ivr_flow_id = NULL WHERE ivr_flow_id = $1
+       RETURNING id, number, type, tenant_id, deleted_at`,
       [flow.id]
     );
+    // History only for numbers that still exist (a removed number keeps its last entry, "Removed").
+    for (const num of unbound.filter((n) => !n.deleted_at)) {
+      await auditIvrLink(tq, req, num, flow.id, null, { reason: 'ivr_flow_deleted' });
+    }
     await tq(
       `UPDATE ivr_flows SET deleted_at = now(), updated_by = $1 WHERE id = $2`,
       [req.user.id, flow.id]
@@ -469,19 +479,30 @@ export const bindNumber = asyncHandler(async (req, res) => {
   // The number must belong to the FLOW's tenant, not the caller's scope: a SUPER_ADMIN
   // under "All Tenants" has no caller tenant, and must never bind one tenant's IVR to
   // another tenant's number. For every other role the two are equal (fetchFlow above).
-  const { rows: [num] } = await query(
-    `SELECT id, number, type FROM emergency_numbers
-     WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL`,
-    [parsed.data.emergency_number_id, flow.tenant_id]
-  );
+  const num = await withTransaction(async tq => {
+    // The flow may have been deleted since fetchFlow: re-check it inside the transaction (FOR SHARE blocks a parallel delete).
+    const { rows: [live] } = await tq(
+      `SELECT id FROM ivr_flows WHERE id = $1 AND deleted_at IS NULL FOR SHARE`, [flow.id]);
+    if (!live) return 'flow_gone';
+    const { rows: [row] } = await tq(
+      `SELECT id, number, type, tenant_id, ivr_flow_id FROM emergency_numbers
+       WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL
+       FOR UPDATE`,
+      [parsed.data.emergency_number_id, flow.tenant_id]
+    );
+    if (!row) return null;
+    await tq(
+      `UPDATE emergency_numbers SET ivr_flow_id = $1 WHERE id = $2`,
+      [flow.id, row.id]
+    );
+    await auditIvrLink(tq, req, row, row.ivr_flow_id, flow.id);
+    return row;
+  });
+  if (num === 'flow_gone') return res.status(404).json({ error: 'Flow not found' });
   if (!num) return res.status(404).json({ error: 'Emergency number not found' });
 
-  await query(
-    `UPDATE emergency_numbers SET ivr_flow_id = $1 WHERE id = $2`,
-    [flow.id, num.id]
-  );
-
-  res.json({ message: `Number ${num.number} bound to flow "${flow.name}"`, number: num });
+  res.json({ message: `Number ${num.number} bound to flow "${flow.name}"`,
+    number: { id: num.id, number: num.number, type: num.type } });
 });
 
 // ── PATCH /ivr/flows/:uuid/unbind ────────────────────────────────────────────
@@ -496,13 +517,17 @@ export const unbindNumber = asyncHandler(async (req, res) => {
   if (!flow) return res.status(404).json({ error: 'Flow not found' });
 
   // Scoped to the FLOW's tenant (see bindNumber).
-  const { rows: [num] } = await query(
-    `UPDATE emergency_numbers SET ivr_flow_id = NULL
-     WHERE id = $1 AND ivr_flow_id = $2 AND tenant_id IS NOT DISTINCT FROM $3
-     RETURNING id, number`,
-    [parsed.data.emergency_number_id, flow.id, flow.tenant_id]
-  );
+  const num = await withTransaction(async tq => {
+    const { rows: [row] } = await tq(
+      `UPDATE emergency_numbers SET ivr_flow_id = NULL
+       WHERE id = $1 AND ivr_flow_id = $2 AND tenant_id IS NOT DISTINCT FROM $3
+       RETURNING id, number, type, tenant_id`,
+      [parsed.data.emergency_number_id, flow.id, flow.tenant_id]
+    );
+    if (row) await auditIvrLink(tq, req, row, flow.id, null);
+    return row;
+  });
 
   if (!num) return res.status(404).json({ error: 'Number not bound to this flow' });
-  res.json({ message: `Number ${num.number} unbound`, number: num });
+  res.json({ message: `Number ${num.number} unbound`, number: { id: num.id, number: num.number } });
 });

@@ -178,6 +178,17 @@ async function changesOf(tq, before, after) {
 const auditNumber = (tq, req, action, row, details = {}) =>
   writeAudit(tq, req.user?.id, action, 'emergency_number', row.id, { number: row.number, type: row.type, ...details }, row.tenant_id);
 
+/**
+ * History entry for an IVR link changed outside the Numbers page (IVR builder bind / unbind, IVR flow deleted), in the
+ * caller's transaction. `num` needs id, number, type, tenant_id. No entry when the link did not change.
+ */
+export async function auditIvrLink(tq, req, num, beforeFlowId, afterFlowId, extra = {}) {
+  if (same(beforeFlowId, afterFlowId)) return;
+  const changes = await changesOf(tq, { ivr_flow_id: beforeFlowId, tenant_id: num.tenant_id },
+    { ivr_flow_id: afterFlowId, tenant_id: num.tenant_id });
+  await auditNumber(tq, req, 'number.changed', num, { changes, ...extra });
+}
+
 export const createService = asyncHandler(async (req, res) => {
   const d = ServiceSchema.parse(req.body);
 
