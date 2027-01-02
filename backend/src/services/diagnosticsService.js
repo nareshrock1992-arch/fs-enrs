@@ -24,6 +24,9 @@ import { auditLogger } from '../../platform/configuration/audit/AuditLogger.js';
 import { gatewayKeyHealth, gatewayKeyStatus, decryptSecret } from './secretBox.js';
 import { countConfigVersionsUnderOtherKey } from '../../platform/configuration/secrets/configSecretsReconcile.js';
 import { GATEWAY_PASSWORD_LABEL } from './gatewayPassword.js';
+import { withFsWriterLock, fenceMutation, getWriterLockState } from './fsWriterLock.js';
+import { replaceFileContent } from './managedFileWriter.js';
+import { RELOADXML_OK } from './gatewayRuntime.js';
 
 // R1 A3 (KF-18): the Diagnostics "disable legacy extension" change is recorded in the same config_audit_log as
 // Config Center deploys. The table allows only read|preview|deploy|rollback (no migration in R1), so the attempt is
@@ -311,7 +314,30 @@ export async function disableLegacyExtension(targetDir, file, extensionName, act
   const started = Date.now();
   const safeFile = path.basename(file); // never allow path traversal out of targetDir
   const filePath = path.posix.join(targetDir, safeFile);
+  const audit = (status, error = null, ownership = {}) => auditLogger.log({
+    tenantId:   actor.tenantId ?? null,
+    userId:     actor.userId ?? null,
+    providerId: DIAGNOSTICS_AUDIT_PROVIDER,
+    action:     'deploy',
+    filePath,
+    status,
+    error,
+    durationMs: Date.now() - started,
+    newValue:   { extension_name: extensionName },
+    deployMeta: { operation: 'diagnostics.disable_legacy_extension', owner: ownership.owner, reason: ownership.reason },
+  });
 
+  // PR-E (review fix): read, decide and write in ONE writer-lock section — the text that is changed is the text that was
+  // read under the lock (FS-CC cannot change or reload in between). A lock refusal is audited like the other paths.
+  try {
+    return await withFsWriterLock('diagnostics: disable legacy extension', () => disableLocked(filePath, safeFile, extensionName, audit));
+  } catch (err) {
+    if (err?.name === 'FsWriterLockError') await audit('failed', err.message).catch(() => {});
+    throw err;
+  }
+}
+
+async function disableLocked(filePath, safeFile, extensionName, audit) {
   const content = await fs.readFile(filePath, 'utf8');
   const escName = extensionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const blockRe = new RegExp(`<extension\\s+name="${escName}"[^>]*>[\\s\\S]*?<\\/extension>`, 'i');
@@ -328,21 +354,9 @@ export async function disableLegacyExtension(targetDir, file, extensionName, act
   // customer files without backup or version; customer, sample and legacy files are now view-only. Controlled,
   // reversible remediation is planned for R3.
   const ownership = classifyFile(filePath, content);
-  const audit = (status, error = null) => auditLogger.log({
-    tenantId:   actor.tenantId ?? null,
-    userId:     actor.userId ?? null,
-    providerId: DIAGNOSTICS_AUDIT_PROVIDER,
-    action:     'deploy',
-    filePath,
-    status,
-    error,
-    durationMs: Date.now() - started,
-    newValue:   { extension_name: extensionName },
-    deployMeta: { operation: 'diagnostics.disable_legacy_extension', owner: ownership.owner, reason: ownership.reason },
-  });
   if (!ownership.writable) {
     const err = readOnlyError(filePath, ownership);
-    await audit('failed', err.message);
+    await audit('failed', err.message, ownership);
     throw err;
   }
 
@@ -353,8 +367,9 @@ export async function disableLegacyExtension(targetDir, file, extensionName, act
     `\n-->`;
 
   const updated = content.slice(0, match.index) + disabled + content.slice(match.index + match[0].length);
-  await fs.writeFile(filePath, updated, 'utf8');
-  await audit('success');
+  // Temp in the same folder → FreeSWITCH group → the file's mode → fsync → fenced rename (readers never see half a file).
+  await replaceFileContent(filePath, updated, { module: 'diagnosticsService' });   // mode and group kept
+  await audit('success', null, ownership);
 
   return { file: safeFile, extension_name: extensionName, disabled: true };
 }
@@ -550,6 +565,10 @@ export async function runDiagnostics() {
   const gatewayKeyCheck = await checkGatewayKey();
   checks.push(gatewayKeyCheck);
 
+  // 9. PR-E: the shared FreeSWITCH writer lock
+  const writerLockCheck = await checkWriterLock();
+  checks.push(writerLockCheck);
+
   const pass_count = checks.filter(c => c.status === 'pass').length;
   const warn_count = checks.filter(c => c.status === 'warn').length;
   const fail_count = checks.filter(c => c.status === 'fail').length;
@@ -569,6 +588,7 @@ export async function runDiagnostics() {
     conflicts: conflictCheck.conflicts,
     paths: fsPathService.getSummary(),
     gateway_key: gatewayKeyCheck.gateway_key,
+    writer_lock: writerLockCheck.writer_lock,
   };
 }
 
@@ -589,7 +609,32 @@ export async function pingEsl() {
 
 export async function reloadXml() {
   if (!eslStatus().connected) throw new Error('ESL not connected');
-  const res = await eslCommand('reloadxml');
-  if (res && res.toLowerCase().includes('fail')) throw new Error('reloadxml failed: ' + res);
-  return res || 'OK';
+  // PR-E: the reload button takes the shared writer lock too, so it never reloads while FS-CC is half-way through
+  // its queue file (busy → 409 with the holder's name).
+  return withFsWriterLock('diagnostics reload', async () => {
+    fenceMutation();
+    const res = await eslCommand('reloadxml');
+    // Review fix: the same strict check as the deploys — only "+OK [Success]" is a success; "+OK [error near line …]"
+    // means FreeSWITCH refused its configuration (and keeps running the previous one).
+    if (!RELOADXML_OK.test(String(res ?? ''))) {
+      throw Object.assign(new Error('reloadxml failed: ' + String(res ?? 'no answer').trim().split('\n')[0].slice(0, 300)), { status: 502 });
+    }
+    return res;
+  });
+}
+
+// ── PR-E: the shared FreeSWITCH writer lock ───────────────────────────────────────────────────────────
+
+export async function checkWriterLock() {
+  const label = 'FreeSWITCH Writer Lock (shared with FS-CC)';
+  const st = await getWriterLockState();
+  const lock = { ...st };
+  if (st.problem) return { ...fail(label, st.message, 'Ask the server operator to fix it: FS-ENRS and FS-CC change no FreeSWITCH file until then.'), writer_lock: lock };
+  if (st.shared_folder_mismatch) {
+    return { ...warn(label, 'The products do not share the same FreeSWITCH folder (FS-CC recorded a different folder). Each still locks safely on its own side, but they do not see each other\'s lock.',
+      'Give FS-ENRS and FS-CC the same FreeSWITCH folder (FS_CONF_DIR / FS_WRITER_LOCK_DIR, the same mount).'), writer_lock: lock };
+  }
+  if (st.held_too_long) return { ...warn(label, st.message, 'Restart the backend of the product that holds it.'), writer_lock: lock };
+  const held = st.held ? `held by ${st.held_by || 'another program'}${st.held_purpose ? ` (${st.held_purpose})` : ''} now` : st.held === false ? 'free' : 'state unknown';
+  return { ...pass(label, `Ready (${st.fs_type || 'unknown'} filesystem); ${held}.`), writer_lock: lock };
 }

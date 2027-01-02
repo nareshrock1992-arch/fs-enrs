@@ -1,5 +1,7 @@
 import path from 'path';
 import { PlatformDriver } from './PlatformDriver.js';
+import { fenceMutation } from '../../src/services/fsWriterLock.js';
+import { logger } from '../../src/infrastructure/logger.js';
 
 /**
  * FreeSwitchDriver — Concrete PlatformDriver for FreeSWITCH.
@@ -116,34 +118,50 @@ export class FreeSwitchDriver extends PlatformDriver {
 
   // ── Reload operations ─────────────────────────────────────────────────────────
 
+  // PR-E: reloads and module (re)loads run only while holding the shared FreeSWITCH writer lock (fenceMutation throws
+  // LockRequiredError / LockLostError before the command is sent).
   async reloadXml() {
     // reloadxml on a large config tree can take 10–20 s. The default eslCommand
     // timeout (10 s) is too low; use 20 s to avoid false timeout failures.
+    fenceMutation();
     const output = await this.#eslService.eslCommand('reloadxml', 20_000);
+    // pre-existing: not strict ("+OK [error near line …]" counts as success here) — Config Center behaviour, follow-up.
     const success = typeof output === 'string'
       && (output.includes('+OK') || output.includes('Reloading XML'));
     return { success, output: String(output) };
   }
 
   async reloadModule(moduleName) {
+    fenceMutation();
     const output = await this.#eslService.eslCommand(`reload ${moduleName}`);
     const success = typeof output === 'string' && output.includes('+OK');
     return { success, output: String(output) };
   }
 
   async unloadModule(moduleName) {
+    fenceMutation();
     const output = await this.#eslService.eslCommand(`unload ${moduleName}`);
     const success = typeof output === 'string' && output.includes('+OK');
     return { success, output: String(output) };
   }
 
   async loadModule(moduleName) {
+    // RESTART_MODULE is unload → load. If the writer lock is lost in between (FS-CC took over, or the maximum hold
+    // ended), nothing more may be sent — and the module stays unloaded. Never silently: say which module and what to do.
+    try {
+      fenceMutation();
+    } catch (err) {
+      logger.error({ module: 'FreeSwitchDriver', freeswitch_module: moduleName, code: err.code, reason: err.reason },
+        `FreeSWITCH module ${moduleName} may be left unloaded: FS-ENRS lost the FreeSWITCH writer lock before loading it again. Load it by hand on the FreeSWITCH server (fs_cli -x "load ${moduleName}").`);
+      throw err;
+    }
     const output = await this.#eslService.eslCommand(`load ${moduleName}`);
     const success = typeof output === 'string' && output.includes('+OK');
     return { success, output: String(output) };
   }
 
   async reloadSofiaProfile(profileName) {
+    fenceMutation();
     const output = await this.#eslService.eslCommand(
       `sofia profile ${profileName} rescan`
     );
@@ -153,6 +171,7 @@ export class FreeSwitchDriver extends PlatformDriver {
   }
 
   async rescanSofiaGateway(profileName) {
+    fenceMutation();
     const output = await this.#eslService.eslCommand(
       `sofia profile ${profileName} rescan`
     );

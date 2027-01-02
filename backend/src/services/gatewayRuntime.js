@@ -11,6 +11,7 @@ import path from 'path';
 import { fsPathService } from './freeSwitchPathService.js';
 import { eslCommand } from './eslService.js';
 import { withTransaction } from '../db/pool.js';
+import { fenceMutation } from './fsWriterLock.js';
 
 // The deploy writes into the external profile folder today (gatewayFilePath); per-profile files are WP6.
 export const DEPLOY_PROFILE = 'external';
@@ -146,6 +147,7 @@ export const settleAfterRemoval = (before) => (before?.state !== 'NOREG' ? sleep
  * Never a profile restart. opts (removal only): { waitMs, timeoutMs } — gone wait and ESL timeout.
  */
 export async function removeLoadedGateway(name, before, { waitMs, timeoutMs } = {}) {
+  fenceMutation();        // PR-E: killgw changes what FreeSWITCH runs — only while this section still holds the lock
   try {
     await esl(`sofia profile ${DEPLOY_PROFILE} killgw ${name}`, timeoutMs);
   } catch (err) {
@@ -158,7 +160,10 @@ export async function removeLoadedGateway(name, before, { waitMs, timeoutMs } = 
   return gone;
 }
 
-export const rescanProfile = (timeoutMs) => esl(`sofia profile ${DEPLOY_PROFILE} rescan`, timeoutMs);
+export const rescanProfile = (timeoutMs) => {
+  fenceMutation();        // PR-E: the rescan loads gateways from the files — only while this section still holds the lock
+  return esl(`sofia profile ${DEPLOY_PROFILE} rescan`, timeoutMs);
+};
 
 /**
  * Waits up to GATEWAY_LOAD_WAIT_MS until FreeSWITCH runs `gw`'s settings (matches(live) when given,

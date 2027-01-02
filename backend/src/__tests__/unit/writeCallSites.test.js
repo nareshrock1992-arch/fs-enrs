@@ -18,6 +18,10 @@ const ESL_WRITE = /['"`](system|bg_system|luarun|lua|jsrun|perlrun|pyrun|expand 
 const REVIEWED_EXEC = {
   'src/config/fsConfig.js': 1,              // fs_cli -x <status command>
   'src/services/diagnosticsService.js': 3,  // curl --version; id -u / id -g freeswitch
+  // PR-E1 (2027-01-02): the shared FreeSWITCH writer lock. Fixed argument lists, no shell for the outer command, no
+  // input: flock -x -n <lock file> sh -c 'echo LOCKED; exec cat >/dev/null' (the holder) and flock -s -n <lock file> true
+  // (the health probe). The lock file path comes from FS_WRITER_LOCK_DIR / FS_CONF_DIR only.
+  'src/services/fsWriterLock.js': 2,
 };
 
 // Reviewed 2026-11-28 (R1). Count = lines with a write call. What each writes:
@@ -30,7 +34,12 @@ const REVIEWED = {
   'src/controllers/deploymentController.js': 2,            // IVR audio copy into the sounds dir
   'src/controllers/mediaLibraryController.js': 3,          // media library audio
   'src/services/campaignEngine.js': 2,                     // TTS audio cache
-  'src/services/diagnosticsService.js': 1,                 // disable-legacy-extension: guarded (W4)
+  // src/services/diagnosticsService.js: 0 since PR-E review — disable-legacy-extension (guarded, W4) now writes through
+  // managedFileWriter.replaceFileContent (temp + fsync + fenced rename) under the writer lock.
+  // PR-E1 (2027-01-02): only its own small files in the lock folder: the fence / owner temp → rename over
+  // .fs-writer.fence / .fs-writer.owner.json, unlink of its own failed temp, sweep of its own stale temps (own uid, > 10 min).
+  // (Also openSync O_CREAT|O_EXCL of the lock file 0660 when missing; the lock file is never deleted.)
+  'src/services/fsWriterLock.js': 3,
   // 0c (C-D1, 2026-12-25): the 0-G1 gateway writer generalised; gatewayFileWriter.js (0 now) and the IVR pipeline
   // (deploymentEngine.js, was 7; ivrFiles.js) write only through it. Files: sip_profiles/external/<gateway>.xml,
   // <dialplan target>/enrs_ivr.xml, <scripts>/ivr_executor.lua and their own temp / backup names.

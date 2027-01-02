@@ -29,7 +29,7 @@ const STARTUP_TIME = Date.now();
 /**
  * @returns {{ status: 'healthy'|'degraded'|'unhealthy', checks: object, uptime_sec: number }}
  */
-export async function getHealthStatus() {
+export async function getHealthStatus({ probeWriterLock = false } = {}) {
   const [db, redis] = await Promise.allSettled([
     dbHealthCheck(),
     redisHealthCheck(),
@@ -53,6 +53,21 @@ export async function getHealthStatus() {
     checks.esl = { healthy: esl.connected, host: esl.host, port: esl.port };
   } catch {
     checks.esl = { healthy: false, error: 'Engine service not loaded' };
+  }
+
+  // PR-E: the shared FreeSWITCH writer lock (optional: it never changes the status). No folder paths here —
+  // /health/ready is open; the Diagnostics page shows the details. Review fix (security): the open /health/ready
+  // never starts a lock probe (own session state only); /health/full probes, at most once per 5 s (cached).
+  try {
+    const { getWriterLockState } = await import('../../services/fsWriterLock.js');
+    const w = await getWriterLockState({ probe: probeWriterLock });
+    checks.fs_writer_lock = {
+      healthy: !w.problem && !w.held_too_long && !w.shared_folder_mismatch,
+      held: w.held, held_by: w.held_by, held_for_min: w.held_for_ms == null ? null : Math.floor(w.held_for_ms / 60000),
+      problem: w.problem, message: w.message, shared_folder_mismatch: Boolean(w.shared_folder_mismatch),
+    };
+  } catch (err) {
+    checks.fs_writer_lock = { healthy: false, error: err.message };
   }
 
   const dbHealthy    = checks.database.healthy === true;

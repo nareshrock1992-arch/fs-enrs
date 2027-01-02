@@ -34,7 +34,10 @@ import { sameGatewayContent } from '../utils/gatewayXmlGenerator.js';
 import {
   refuse, checkFolder, readBounded, inspectFile, writeManagedFile, moveFileAside, putBackNoReplace,
   deleteBackupFile, pathOccupied as occupied, MAX_EXISTING_FILE_BYTES as MAX_BYTES, STALE_TEMP_MS as STALE_MS,
+  ownXmlProblem, isFsEnrsRestorablePath,
 } from './managedFileWriter.js';
+import { logger } from '../infrastructure/logger.js';
+import { fenceMutation } from './fsWriterLock.js';
 
 export const GATEWAY_FILE_MODE = 0o640;
 export const MAX_EXISTING_FILE_BYTES = MAX_BYTES;       // a gateway file is a few hundred bytes
@@ -68,6 +71,9 @@ const GATEWAY_SPEC = Object.freeze({
   setGroup: true,
   tempPattern: TEMP_NAME,
   judge: markerJudge,
+  // PR-E §5.6: a gateway file FreeSWITCH could not read is never renamed into place.
+  validate: (xml) => (ownXmlProblem(xml) ? refuse('GATEWAY_FILE_INVALID',
+    'FS-ENRS generated a gateway file that FreeSWITCH could not read, so nothing was written. Check the gateway settings and try again.') : null),
   sameContent: sameGatewayContent,
   groupLogMessage: 'Cannot give a gateway file to the FreeSWITCH group',
   notOurs: (base) => refuse('FILE_NOT_OURS',
@@ -278,7 +284,21 @@ export function moveGatewayFileAside(filePath, checked, atMs = Date.now()) {
  * anything is at the path, then the backup name is removed. Where hard links are not allowed, a
  * rename after an lstat that found nothing. Returns true when the file is back.
  */
-export function restoreGatewayFile(backup, filePath) {
+export async function restoreGatewayFile(backup, filePath, { movedEntry = null } = {}) {
+  // PR-E §6: only a gateway file path FS-ENRS manages; only from a backup that carries the FS-ENRS marker and belongs
+  // to this process's user — or (movedEntry) the very entry this section just moved aside, whatever it holds: a file
+  // that turned out not to be the checked one is put back as it was (review fix: the "swapped file" branch).
+  fenceMutation();                                          // only inside a writer-lock session (throws)
+  const info = await inspectGatewayFile(backup);
+  const uid = ownUid();
+  const theMovedEntry = Boolean(movedEntry && info.lstat?.isFile() && info.lstat.ino === movedEntry.ino && info.lstat.dev === movedEntry.dev);
+  const ownBackup = info.state === 'ours' && (uid == null || info.lstat?.uid === uid);
+  const allowed = isFsEnrsRestorablePath(filePath) && (theMovedEntry || ownBackup);
+  if (!allowed) {
+    logger.warn({ module: 'gatewayFileWriter', file: path.posix.basename(filePath), backup: info.state, moved: Boolean(movedEntry) },
+      'Gateway file not put back: not a managed path, not an FS-ENRS backup of this user, or not the entry moved aside');
+    return false;
+  }
   return putBackNoReplace(backup, filePath);
 }
 

@@ -14,6 +14,8 @@ describe('deploy result title', () => {
     expect(title({ status: 'failed', outcome: 'failed_restored' }))
       .toBe('<p>Deployment failed: the previous IVR files were put back</p>');
     expect(title({ status: 'failed', outcome: 'failed' })).toBe('<p>Deployment failed</p>');
+    expect(title({ status: 'failed', outcome: 'recovery_required' }))
+      .toBe('<p>Deployment failed and the rollback stopped: the IVR files need checking</p>');
   });
 });
 

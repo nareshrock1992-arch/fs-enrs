@@ -56,6 +56,9 @@ vi.mock('../../services/fsServerService.js', () => ({
   writeAudit: vi.fn(async (tq, userId, action, type, id, details) => { db.audit = { userId, action, type, id, details }; await tq('AUDIT'); await hooks.afterAudit?.(); }),
 }));
 vi.mock('../../services/eslService.js', () => ({ eslCommand: (cmd) => eslCommand(cmd) }));
+// PR-E: the shared FreeSWITCH writer lock waits on a real child process, which the fake timers here cannot drive;
+// a recording double with the same session rules stands in (the real lock: unit/fsWriterLock.test.js).
+vi.mock('../../services/fsWriterLock.js', () => import('../fixtures/fakeWriterLock.js'));
 vi.mock('../../services/gatewayFileWriter.js', async (importOriginal) => {
   const real = await importOriginal();
   return { ...real,
@@ -70,6 +73,7 @@ const { generateGatewayXml } = await import('../../utils/gatewayXmlGenerator.js'
 const { removeGatewayFromServer, CLEANUP_FILE_LEFT, dialStringPattern, removalLimits } = await import('../../services/gatewayRemoval.js');
 const { deployLimits } = await import('../../services/gatewayRuntime.js');
 const { logger } = await import('../../infrastructure/logger.js');
+const { fakeLock, resetFakeLock, currentFsWriterGeneration } = await import('../fixtures/fakeWriterLock.js');
 
 const checksumOf = (xml) => createHash('sha256').update(xml.replace(/^ {2}Generated: [^\n]*\n/m, '')).digest('hex');
 const base = { id: 7, tenant_id: 3, name: 'zz_gw', type: 'generic_sip', host: '10.0.0.1', port: 5060, username: 'u1',
@@ -114,6 +118,7 @@ beforeEach(async () => {
   removalLimits.startBudgetMs = 1e9;
   db = { holding: [], uses: [], dial: [], messages: [], messageSql: [], cleared: [], refusal: null, active: null, nameBusy: false, profileBusy: false };
   useRow({ ...base });
+  resetFakeLock();
   warn = vi.spyOn(logger, 'warn');
   error = vi.spyOn(logger, 'error');
   await placeAndLoad();
@@ -602,6 +607,20 @@ describe('review round 1: backup lives, step 0, guards (S-M1, A-M1, B-M1, S-L2, 
     expect(readFileSync(file(), 'utf8')).toContain('10.99.99.99');        // put back where it was, not deleted
   });
 
+  it('review fix: a file without the FS-ENRS marker, moved aside by this section, is put back as it was (same entry), nothing removed', async () => {
+    const foreign = '<include><gateway name="zz_gw"><param name="proxy" value="10.55.55.55"/></gateway></include>\n';
+    hooks.onInspect = (p) => {
+      if (!p.endsWith('.removed')) return;
+      writeFileSync(p, foreign);                                         // same inode, content changed in place
+    };
+    const r = await run();
+    expect(r.runtime).toBe('kept');
+    expect(actions()).toEqual([]);
+    expect(events).not.toContain('release');
+    expect(readFileSync(file(), 'utf8')).toBe(foreign);                  // put back (was refused: not 'ours')
+    expect(backups()).toEqual([]);
+  });
+
   it('m2: FreeSWITCH runs the gateway again at the final check → not released, file put back', async () => {
     let armed = false; let goneSeen = false;
     eslCommand.mockImplementation(async (cmd) => {
@@ -733,5 +752,37 @@ describe('0-G2: content proof with keyed fingerprints and encrypted passwords', 
     const r = await run();
     expect(r.runtime).toBe('kept');
     expect(existsSync(file())).toBe(true);
+  });
+});
+
+describe('PR-E: the removal moves the file aside and reloads inside the shared FreeSWITCH writer lock', () => {
+  it('lock before the move, reloadxml and killgw inside it, released before the database release', async () => {
+    const seen = [];
+    eslCommand.mockImplementation((cmd) => {
+      if (!cmd.startsWith('sofia status')) { seen.push([cmd, currentFsWriterGeneration()]); events.push(cmd); }
+      return sofia.command(cmd);
+    });
+    const origPush = events.push.bind(events);
+    events.push = (x) => { if (x === 'release') fakeLock.events.push('db-release'); return origPush(x); };
+    try {
+      const r = await run();
+      expect(r.runtime).toBe('removed');
+    } finally { delete events.push; }
+    expect(seen.map(([c]) => c)).toEqual(['reloadxml', 'sofia profile external killgw zz_gw']);
+    expect(seen.every(([, g]) => g === 1)).toBe(true);
+    const e = fakeLock.events;
+    expect(e[0]).toMatch(/^acquire:gateway removal:/);
+    expect(e.indexOf('release:gateway removal')).toBeGreaterThan(-1);
+    expect(e.indexOf('release:gateway removal')).toBeLessThan(e.indexOf('db-release'));
+  });
+
+  it('FS-CC holds the lock: the removal waits (nothing moved, no reload) and says why', async () => {
+    fakeLock.busy = 'FreeSWITCH is being updated by FS-CC (queue export) since 10:00 UTC, so FS-ENRS changed nothing. Try again in a minute.';
+    const r = await run();
+    expect(r.runtime).not.toBe('removed');
+    expect(JSON.stringify(r)).toContain('FS-CC (queue export)');
+    expect(existsSync(file())).toBe(true);
+    expect(backups()).toEqual([]);
+    expect(actions()).toEqual([]);
   });
 });

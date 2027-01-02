@@ -47,6 +47,8 @@ export function deployResultTitle(report) {
   if (report.status === 'written_not_loaded') return 'Files written, not loaded (FreeSWITCH did not answer)';
   if (report.outcome === 'refused') return 'Deployment refused: nothing was changed';
   if (report.outcome === 'failed_restored') return 'Deployment failed: the previous IVR files were put back';
+  // PR-E: the rollback stopped because another program took over FreeSWITCH; the message names the files to check.
+  if (report.outcome === 'recovery_required') return 'Deployment failed and the rollback stopped: the IVR files need checking';
   return 'Deployment failed';
 }
 

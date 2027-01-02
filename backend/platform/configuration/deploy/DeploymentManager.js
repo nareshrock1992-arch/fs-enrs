@@ -11,6 +11,8 @@ import {
 } from '../secrets/secretFields.js';
 import { configChecksum, checksumMatches, checksumKind, exactContentOf } from '../secrets/versionSecrets.js';
 import { loadTenantGatewayNames, hasGatewayMarker } from '../secrets/tenantGatewayNames.js';
+import { withFsWriterLock } from '../../../src/services/fsWriterLock.js';
+import { isFsEnrsRestorablePath } from '../../../src/services/managedFileWriter.js';
 
 /**
  * DeploymentManager — executes the full 11-step deploy and rollback pipelines.
@@ -29,6 +31,10 @@ import { loadTenantGatewayNames, hasGatewayMarker } from '../secrets/tenantGatew
  *  - fingerprints are keyed when the key is loaded; the drift check also accepts the plain ones;
  *  - rollback deploys the exact stored copy and refuses, before writing, a version without one;
  *  - tenant gateway files (sip_profiles/, Gateways module) are view-only here (D4-d).
+ *
+ * PR-E: deploy and rollback run inside the shared FreeSWITCH writer lock (fsWriterLock.js): the write, the reload
+ * strategy and the auto-restore; every rename and reload is fenced (AtomicWriter, FreeSwitchDriver). The auto-restore
+ * writes back only a path FS-ENRS manages (isFsEnrsRestorablePath), from the backup made in this same deploy.
  */
 export class DeploymentManager {
 
@@ -113,6 +119,10 @@ export class DeploymentManager {
    * @returns {Promise<DeploymentResult>}
    */
   async deploy(provider, changes, context = {}) {
+    return this.#locked('deploy', provider, context, () => this.#deploy(provider, changes, context));
+  }
+
+  async #deploy(provider, changes, context) {
     const started   = Date.now();
     const filePath  = provider.getFilePath();
     const strategy  = provider.deploymentStrategy;
@@ -321,6 +331,7 @@ export class DeploymentManager {
       // FreeSWITCH from diverging. Only attempted when backupPath is known.
       if (backupPath) {
         try {
+          if (!isFsEnrsRestorablePath(filePath)) throw new Error('not a file FS-ENRS manages; not restored');   // PR-E §6
           await backupManager.restore(backupPath, filePath);
           steps.push({
             name:        'Auto-restore from backup',
@@ -372,6 +383,10 @@ export class DeploymentManager {
    * @returns {Promise<DeploymentResult>}
    */
   async rollback(provider, versionId, context = {}) {
+    return this.#locked('rollback', provider, context, () => this.#rollback(provider, versionId, context));
+  }
+
+  async #rollback(provider, versionId, context) {
     const started  = Date.now();
     const filePath = provider.getFilePath();
     const strategy = provider.deploymentStrategy;
@@ -517,6 +532,25 @@ export class DeploymentManager {
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────────
+
+  /**
+   * PR-E: runs a deploy / rollback under the shared FreeSWITCH writer lock. A lock refusal (FS-CC is writing, no
+   * flock, unsafe folder) happens before anything is read or written; it is audited here like any failed deploy.
+   */
+  async #locked(action, provider, context, fn) {
+    const started = Date.now();
+    try {
+      return await withFsWriterLock(`Config Center ${action} (${provider.id})`, fn);
+    } catch (err) {
+      if (err?.name === 'FsWriterLockError') {
+        await auditLogger.log({
+          tenantId: context.tenantId, userId: context.userId, providerId: provider.id, action,
+          filePath: provider.getFilePath(), status: 'failed', error: err.message, durationMs: Date.now() - started,
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  }
 
   /**
    * R1 T5: refuse writes to dialplan files FS-ENRS does not manage.

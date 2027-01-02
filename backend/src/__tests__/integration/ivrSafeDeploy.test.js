@@ -22,13 +22,15 @@ process.env.FS_SCRIPT_DIR    = `${scratch}/scripts`;
 process.env.FS_SOUND_DIR     = `${scratch}/sounds`;
 process.env.FS_RECORDING_DIR = `${scratch}/recordings`;
 
-const esl = { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null };
+const esl = { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null, reloadGens: [] };
 vi.mock('../../services/eslService.js', async (importOriginal) => ({
   ...(await importOriginal()),
   connect: vi.fn(),
   eslCommand: vi.fn(async (cmd) => {
     esl.log.push(cmd.startsWith('lua ~') ? 'key-check' : cmd);
     if (esl.down) throw new Error('ESL not connected');
+    // PR-E: the writer-lock generation each reload ran under (null = outside a lock session)
+    if (cmd === 'reloadxml') esl.reloadGens.push((await import('../../services/fsWriterLock.js')).currentFsWriterGeneration());
     if (cmd === 'reloadxml') { if (esl.onReload) { const f = esl.onReload; esl.onReload = null; f(); } return esl.reload; }
     if (cmd.startsWith('lua ~')) return esl.key;
     return '';
@@ -38,6 +40,7 @@ vi.mock('../../services/eslService.js', async (importOriginal) => ({
 }));
 
 const { deployFlow, redeployAll } = await import('../../services/deploymentEngine.js');
+const fsp = (await import('fs')).promises;
 const { ivrLockLimits, isLegacyIvrDialplan, ENV_KEY_LINE } = await import('../../services/ivrFiles.js');
 const { generateIvrExecutorLua } = await import('../../utils/luaGenerator.js');
 const { generateDialplanXml } = await import('../../utils/xmlGenerator.js');
@@ -51,6 +54,7 @@ let tenantId, orgId, ersId, flowId, flowUuid, numberId;
 const NUMBER = `63${String(Date.now()).slice(-4)}`;
 
 const read = (p) => readFileSync(p, 'utf8');
+const LOST = new Set(['lock_lost', 'FS_WRITER_LOCK_LOST']);
 const deploy = () => deployFlow(flowUuid, { deployedBy: null, tenantId });
 async function rows() {
   const { rows: r } = await query(`SELECT kind, state, checksum, backup_path, message, deployed_at FROM fs_managed_files WHERE file_path LIKE $1 ORDER BY kind`, [`${scratch}/%`]);
@@ -108,10 +112,44 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(esl, { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null });
+  Object.assign(esl, { down: false, reload: '+OK [Success]', key: 'yes', log: [], loaded: true, onReload: null, reloadGens: [] });
   vi.restoreAllMocks();
   ivrLockLimits.waitMs = 45000;
 });
+
+// PR-E rollback boundary: FS-CC's files in the same FreeSWITCH folders (its queue file, hours and overflow files). Every
+// rollback test checks they are byte-identical afterwards.
+const FSCC_FILES = {
+  [`${scratch}/conf/autoload_configs/callcenter.conf.xml`]: '<configuration name="callcenter.conf"><queues/></configuration>\n',
+  [`${scratch}/scripts/schedules/q1.hrs`]: 'mon 08:00-17:00\n',
+  [`${scratch}/scripts/overflow/q1.ovf`]: 'overflow=1000\n',
+  [`${scratch}/dialplan/schedules/q1.hrs`]: 'tue 08:00-17:00\n',
+};
+function placeFsccFiles() {
+  for (const [p, text] of Object.entries(FSCC_FILES)) { mkdirSync(path.dirname(p), { recursive: true }); writeFileSync(p, text); }
+  return Object.fromEntries(Object.keys(FSCC_FILES).map((p) => [p, statSync(p).ino]));
+}
+function expectFsccUntouched(inodes) {
+  for (const [p, text] of Object.entries(FSCC_FILES)) {
+    expect([p, read(p)]).toEqual([p, text]);
+    expect([p, statSync(p).ino]).toEqual([p, inodes[p]]);                 // not replaced either
+  }
+}
+/** Runs hook(target) right after each fs.promises.rename whose target ends with suffix (armed only). */
+function afterRename(suffix, hook) {
+  const orig = fsp.rename;
+  const state = { armed: false, fired: 0 };
+  vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+    const r = await orig.call(fsp, from, to);
+    if (state.armed && String(to).endsWith(suffix)) { state.fired++; await hook(String(to)); }
+    return r;
+  });
+  return state;
+}
+const bumpFence = () => {
+  const dir = process.env.FS_WRITER_LOCK_DIR;
+  writeFileSync(`${dir}/.fs-writer.fence`, `${Number(readFileSync(`${dir}/.fs-writer.fence`, 'utf8')) + 1}\n`);
+};
 
 describe('legacy takeover on the first deploy after the upgrade (C-D3)', () => {
   it('unmarked FS-ENRS files are backed up (.legacy.bak) and rewritten with a marker; the key is no longer in the file', async () => {
@@ -180,11 +218,19 @@ describe('strict reloadxml (C4): broken XML is a failure and the previous files 
     esl.reload = '+OK [error near line 5]';
     // someone replaces enrs_ivr.xml (new inode) while FreeSWITCH reloads: FS-ENRS must not overwrite it
     esl.onReload = () => { rmSync(xmlPath); writeFileSync(xmlPath, '<!-- replaced on the server -->\n'); };
+    esl.log = [];
     const report = await deploy();
-    expect(report.outcome).toBe('failed');
-    expect(report.errors.join(' ')).toMatch(/could not put the previous enrs_ivr\.xml back\. Ask the server operator to check enrs_ivr\.xml/);
-    expect(report.warnings.join(' ')).toMatch(/keeps running its previous configuration until its next reload/);
-    expect(report.warnings.join(' ')).not.toMatch(/calls are not affected/);
+    // PR-E review R2: a partial restore is "recovery required" (audited); no restore reload of an inconsistent set
+    expect(report.outcome).toBe('recovery_required');
+    expect(report.code).toBe('IVR_RECOVERY_REQUIRED');
+    expect(report.rollback).toMatchObject({ recovery_required: true, complete: false, reload: null });
+    const said = report.errors.join(' ');
+    expect(said).toMatch(/could not put the previous enrs_ivr\.xml back\. Put back: ivr_executor\.lua\. Not put back: enrs_ivr\.xml \(changed\)/);
+    expect(said).toMatch(/Recovery required: FS-ENRS did not reload FreeSWITCH, which keeps running its previous configuration/);
+    expect(said).toMatch(/Ask the server operator to check enrs_ivr\.xml on the FreeSWITCH server now/);
+    expect(said).not.toMatch(/calls are not affected/);
+    expect(esl.log.filter(c => c === 'reloadxml')).toHaveLength(1);
+    expect((await lastAudit()).action).toBe('ivr.deploy.recovery_required');
     expect(read(xmlPath)).toBe('<!-- replaced on the server -->\n');
     expect(read(luaPath)).toBe(beforeLua);                                   // the executor was put back
     rmSync(xmlPath);                                                         // next tests start from a clean dialplan
@@ -195,6 +241,123 @@ describe('strict reloadxml (C4): broken XML is a failure and the previous files 
   it('"-ERR" from reloadxml is a failure too', async () => {
     esl.reload = '-ERR no reply';
     expect((await deploy()).outcome).toBe('failed_restored');
+  });
+});
+
+describe('PR-E owner decision: a broken reload always puts FS-ENRS\'s own previous files back (F15)', () => {
+  it('own files valid, another file broken → both FS-ENRS files back, the message says the fault is probably elsewhere, the original answer kept; FS-CC files untouched', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeLua = read(luaPath); const beforeXml = read(xmlPath);
+    const fscc = placeFsccFiles();
+    mkdirSync(`${scratch}/conf`, { recursive: true });
+    writeFileSync(`${scratch}/conf/broken_other.xml`, '<include><oops></include>');
+    esl.reload = '+OK [[error near line 1]: unexpected closing tag </include>]\n';
+    esl.log = [];
+    const report = await deploy();
+    expect(report.status).toBe('failed');
+    expect(report.outcome).toBe('failed_restored');
+    expect(report.code).toBe('RELOAD_FAILED');
+    expect(report.reload_error).toBe('+OK [[error near line 1]: unexpected closing tag </include>]');   // FreeSWITCH's own answer
+    expect(report.rollback).toMatchObject({ complete: true, recovery_required: false, reload: 'broken',
+      restored: [{ file: 'enrs_ivr.xml', restored: true }, { file: 'ivr_executor.lua', restored: true }] });
+    const said = report.errors.join(' ');
+    expect(said).toMatch(/FreeSWITCH refused the new IVR dialplan \(\+OK \[\[error near line 1\]/);          // the deploy failure …
+    expect(said).toMatch(/own new IVR files were valid, so the fault is probably in a file FS-ENRS does not manage/);
+    expect(report.reload_fault).toBe('other_file');                          // review R3: the converse case
+    expect(said).toMatch(/put the previous IVR files back/);                                           // … and the rollback, both said
+    expect(read(luaPath)).toBe(beforeLua);
+    expect(read(xmlPath)).toBe(beforeXml);
+    expect(esl.log.filter(c => c === 'reloadxml')).toHaveLength(2);       // the reload, then the restore reload
+    expect(read(`${scratch}/conf/broken_other.xml`)).toBe('<include><oops></include>');   // never touched
+    expectFsccUntouched(fscc);
+    expect((await rows())['ivr-dialplan'].state).toBe('restored');
+    const audit = await lastAudit();
+    expect(audit.action).toBe('ivr.deploy.failed_restored');
+    expect(audit.details).toMatchObject({ reload_error: expect.stringContaining('error near line 1'), reload_fault: 'other_file',
+      rollback: expect.objectContaining({ complete: true }) });
+    rmSync(`${scratch}/conf/broken_other.xml`);
+  });
+
+  it('"-ERR" (no own-file problem either) → restored too; FS-CC files untouched', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeXml = read(xmlPath);
+    const fscc = placeFsccFiles();
+    esl.reload = '-ERR broken';
+    const report = await deploy();
+    expect(report.outcome).toBe('failed_restored');
+    expect(report.reload_error).toBe('-ERR broken');
+    expect(read(xmlPath)).toBe(beforeXml);
+    expectFsccUntouched(fscc);
+  });
+});
+
+describe('PR-E owner decision: the writer lock lost DURING the rollback (failure injection)', () => {
+  it('fence bumped after the first restore rename → the second file is not put back, no restore reload, recovery required (audited); FS-CC untouched', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeXml = read(xmlPath);
+    const fscc = placeFsccFiles();
+    esl.reload = '+OK [error near line 7]';
+    const spy = afterRename('/enrs_ivr.xml', async () => { bumpFence(); });
+    let newLua;
+    esl.onReload = () => { newLua = read(luaPath); spy.armed = true; };     // only the restore renames after the reload
+    esl.log = [];
+    const report = await deploy();
+    expect(spy.fired).toBe(1);
+    expect(report.outcome).toBe('recovery_required');
+    expect(report.code).toBe('IVR_RECOVERY_REQUIRED');
+    expect(report.rollback).toMatchObject({ recovery_required: true, complete: false, reload: null,
+      restored: [{ file: 'enrs_ivr.xml', restored: true }, { file: 'ivr_executor.lua', restored: false }] });
+    expect(LOST.has(report.rollback.restored[1].reason)).toBe(true);
+    expect(read(xmlPath)).toBe(beforeXml);                                  // the first one was put back (while still held)
+    expect(read(luaPath)).toBe(newLua);                                     // the second one was not touched after the loss
+    expect(esl.log.filter(c => c === 'reloadxml')).toHaveLength(1);         // no restore reload by a displaced owner
+    expect(report.errors.join(' ')).toMatch(/Recovery required: ask the server operator to check these files/);
+    expect(report.errors.join(' ')).toMatch(/Not put back: ivr_executor\.lua/);
+    expect(report.reload_error).toBe('+OK [error near line 7]');
+    expect((await lastAudit()).action).toBe('ivr.deploy.recovery_required');
+    expect((await rows())['ivr-dialplan'].state).toBe('failed');
+    expectFsccUntouched(fscc);
+  });
+
+  it('fence bumped after the last restore rename (before the restore reload) → both files back, no restore reload, recovery required', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeLua = read(luaPath); const beforeXml = read(xmlPath);
+    const fscc = placeFsccFiles();
+    esl.reload = '+OK [error near line 8]';
+    const spy = afterRename('/ivr_executor.lua', async () => { bumpFence(); });
+    esl.onReload = () => { spy.armed = true; };
+    esl.log = [];
+    const report = await deploy();
+    expect(report.outcome).toBe('recovery_required');
+    expect(report.rollback).toMatchObject({ recovery_required: true, reload: null,
+      restored: [{ file: 'enrs_ivr.xml', restored: true }, { file: 'ivr_executor.lua', restored: true }] });
+    expect(read(xmlPath)).toBe(beforeXml);
+    expect(read(luaPath)).toBe(beforeLua);
+    expect(esl.log.filter(c => c === 'reloadxml')).toHaveLength(1);
+    expectFsccUntouched(fscc);
+  });
+
+  it('the lock holder child is killed after the first restore rename → nothing more is put back or reloaded, recovery required', async () => {
+    expect((await deploy()).status).toBe('success');
+    const fscc = placeFsccFiles();
+    esl.reload = '+OK [error near line 9]';
+    const lock = await import('../../services/fsWriterLock.js');
+    const spy = afterRename('/enrs_ivr.xml', async () => {
+      const kids = (p) => { try { return readFileSync(`/proc/${p}/task/${p}/children`, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number); } catch { return []; } };
+      const flock = kids(process.pid).find((p) => { try { return readFileSync(`/proc/${p}/comm`, 'utf8').trim() === 'flock'; } catch { return false; } });
+      for (const p of [...kids(flock), flock]) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
+      for (const until = Date.now() + 5000; lock.currentFsWriterGeneration() !== null && Date.now() < until;) await new Promise((r) => setTimeout(r, 10));
+    });
+    esl.onReload = () => { spy.armed = true; };
+    esl.log = [];
+    const report = await deploy();
+    expect(spy.fired).toBe(1);
+    expect(report.outcome).toBe('recovery_required');
+    expect(report.rollback.restored[0]).toMatchObject({ file: 'enrs_ivr.xml', restored: true });
+    expect(report.rollback.restored[1]).toMatchObject({ file: 'ivr_executor.lua', restored: false });
+    expect(esl.log.filter(c => c === 'reloadxml')).toHaveLength(1);
+    expectFsccUntouched(fscc);
+    expect((await lock.getWriterLockState()).held).toBe(false);             // nothing left held
   });
 });
 
@@ -453,5 +616,129 @@ describe('redeployAll (C6)', () => {
     expect(down).toMatchObject({ status: 'written_not_loaded', esl_reloaded: false, esl_warning: 'ESL not connected' });
     expect(esl.log).not.toContain('key-check');                 // the XML only: no executor, no key check
     expect(existsSync(xmlPath)).toBe(true);
+  });
+});
+
+describe('PR-E: IVR deploy and redeployAll write and reload inside the shared FreeSWITCH writer lock', () => {
+  it('every reloadxml (deploy, restore, redeployAll) runs inside a lock session; none is left held', async () => {
+    const lock = await import('../../services/fsWriterLock.js');
+    expect((await deploy()).status).toBe('success');
+    esl.reload = '-ERR no reply';
+    expect((await deploy()).outcome).toBe('failed_restored');      // reload + restore reload
+    esl.reload = '+OK [Success]';
+    expect((await redeployAll()).status).toBe('success');
+    expect(esl.reloadGens.length).toBeGreaterThanOrEqual(4);
+    expect(esl.reloadGens.every((g) => Number.isInteger(g) && g > 0)).toBe(true);
+    expect(lock.currentFsWriterGeneration()).toBeNull();
+    expect((await lock.getWriterLockState()).held).toBe(false);
+  });
+
+  it('FS-CC holds the lock: the deploy is refused in plain words, no file is changed, FreeSWITCH is not reloaded', async () => {
+    const lock = await import('../../services/fsWriterLock.js');
+    expect((await deploy()).status).toBe('success');
+    const beforeXml = read(xmlPath);
+    const beforeLua = read(luaPath);
+    const lockDir = process.env.FS_WRITER_LOCK_DIR;
+    const { spawn } = await import('child_process');
+    const holder = spawn('sh', ['-c', 'exec 9>>"$1"; flock -x 9; exec sleep 30', 'holder', `${lockDir}/.fs-writer.lock`], { stdio: 'ignore' });   // one process: the kill frees the lock
+    const saved = { ...lock.lockLimits };
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      writeFileSync(`${lockDir}/.fs-writer.owner.json`, JSON.stringify({ v: 1, product: 'fs-cc', purpose: 'queue export', acquired_at: new Date().toISOString() }));
+      Object.assign(lock.lockLimits, { waitMs: 400, retryMinMs: 20, retryMaxMs: 40 });
+      esl.log = [];
+      const out = await deploy().then((v) => ({ v }), (e) => ({ e }));
+      const said = JSON.stringify(out.v ?? { message: out.e.message, body: out.e.httpBody, code: out.e.code });
+      expect(said).toContain('FS_WRITER_LOCK_BUSY');
+      expect(said).toContain('FS-CC (queue export)');
+      expect(read(xmlPath)).toBe(beforeXml);
+      expect(read(luaPath)).toBe(beforeLua);
+      expect(esl.log).not.toContain('reloadxml');
+    } finally {
+      Object.assign(lock.lockLimits, saved);
+      holder.kill('SIGKILL');
+      await new Promise((r) => holder.on('exit', r));
+      rmSync(`${lockDir}/.fs-writer.owner.json`, { force: true });
+    }
+  });
+});
+
+describe('PR-E review (QA): lock loss and a really broken own file in the middle of a deploy', () => {
+  it('takeover during reloadxml (a higher fence): no restore rename, exactly one reloadxml, the files stay as written, recovery required', async () => {
+    expect((await deploy()).status).toBe('success');
+    const fscc = placeFsccFiles();
+    esl.reload = '+OK [error near line 5]';                                  // broken → the rollback would run
+    esl.log = [];
+    let written;
+    esl.onReload = () => { written = { xml: read(xmlPath), lua: read(luaPath) }; bumpFence(); };   // FS-CC took over meanwhile
+    const res = await deploy();
+    expect(esl.log.filter((c) => c === 'reloadxml')).toHaveLength(1);       // no restore reload
+    expect(read(xmlPath)).toBe(written.xml);                                 // nothing renamed back
+    expect(read(luaPath)).toBe(written.lua);
+    expect(res.status).toBe('failed');
+    expect(res.outcome).toBe('recovery_required');
+    expect(res.rollback.restored).toEqual([
+      { file: 'enrs_ivr.xml', restored: false, reason: 'lock_lost' },
+      { file: 'ivr_executor.lua', restored: false, reason: 'not_attempted_lock_lost' },
+    ]);
+    expect(res.errors.join(' ')).toMatch(/FreeSWITCH refused the new IVR dialplan .*lost the FreeSWITCH writer lock while putting its previous IVR files back/);
+    expect(res.errors.join(' ')).toMatch(/Not put back: enrs_ivr\.xml, ivr_executor\.lua\. Recovery required/);
+    expectFsccUntouched(fscc);
+  });
+
+  it('the real own-file check (no stub) finds FS-ENRS\'s own enrs_ivr.xml broken → the restore path runs (not the "other file" branch)', async () => {
+    expect((await deploy()).status).toBe('success');
+    const beforeLua = read(luaPath);
+    esl.reload = '+OK [error near line 2]';
+    esl.log = [];
+    let broken;
+    esl.onReload = () => {                                                  // the just-written file turns out broken
+      broken = read(xmlPath).replace('</include>', '</includ>>');
+      writeFileSync(xmlPath, broken);
+    };
+    const res = await deploy();
+    expect(res.code).toBe('IVR_RECOVERY_REQUIRED');                         // partial restore (review R2)
+    expect(res.outcome).toBe('recovery_required');
+    expect(res.reload_fault).toBe('own_file');                              // review R3: the own file was the bad one …
+    expect(res.errors.join(' ')).not.toMatch(/fault is probably in a file FS-ENRS does not manage/);   // … so not said
+    expect((await lastAudit()).details).toMatchObject({ reload_fault: 'own_file' });
+    expect(res.steps.some((s) => s.name === 'restore_previous_files')).toBe(true);
+    // The restore ran for both files. enrs_ivr.xml was changed after FS-ENRS wrote it (by the corruption above), so the
+    // restore leaves it alone and says so — it never overwrites a file it did not just write; the executor is put back.
+    expect(res.restored).toEqual([{ file: 'enrs_ivr.xml', restored: false, reason: 'changed' }, { file: 'ivr_executor.lua', restored: true, how: 'backup' }]);
+    expect(res.errors.join(' ')).toContain('could not put the previous enrs_ivr.xml back');
+    expect(read(xmlPath)).toBe(broken);
+    expect(read(luaPath)).toBe(beforeLua);
+    rmSync(xmlPath);                                                         // next tests start from a clean dialplan
+  });
+});
+
+describe('PR-E review R1: an unexpected error during the rollback is never reported as a complete restore', () => {
+  it('the first restore throws → it is recorded, the rest is "not_attempted", no restore reload, recovery required', async () => {
+    expect((await deploy()).status).toBe('success');
+    const fscc = placeFsccFiles();
+    esl.reload = '+OK [error near line 4]';
+    const orig = fsp.lstat;
+    let armed = false; let thrown = 0;
+    vi.spyOn(fsp, 'lstat').mockImplementation(async (p, ...rest) => {
+      if (armed && String(p).endsWith('/enrs_ivr.xml') && thrown === 0) {
+        thrown++;
+        return { isFile: () => { throw new Error('injected failure'); } };   // escapes restoreManagedFile
+      }
+      return orig.call(fsp, p, ...rest);
+    });
+    esl.onReload = () => { armed = true; };
+    esl.log = [];
+    const res = await deploy();
+    expect(thrown).toBe(1);
+    expect(res.outcome).toBe('recovery_required');
+    expect(res.rollback).toMatchObject({ complete: false, recovery_required: true, reload: null });
+    expect(res.rollback.restored).toEqual([
+      { file: 'enrs_ivr.xml', restored: false, reason: 'error', error: 'injected failure' },
+      { file: 'ivr_executor.lua', restored: false, reason: 'not_attempted' },
+    ]);
+    expect(esl.log.filter((c) => c === 'reloadxml')).toHaveLength(1);
+    expect((await lastAudit()).action).toBe('ivr.deploy.recovery_required');
+    expectFsccUntouched(fscc);
   });
 });

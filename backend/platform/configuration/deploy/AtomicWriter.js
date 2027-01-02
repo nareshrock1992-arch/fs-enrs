@@ -1,6 +1,7 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { classifyFile, isDialplanPath, readOnlyError } from '../ownership/ownership.js';
+import { fenceMutation } from '../../../src/services/fsWriterLock.js';
 
 /**
  * AtomicWriter — writes files using a tmp-then-rename strategy.
@@ -25,6 +26,9 @@ import { classifyFile, isDialplanPath, readOnlyError } from '../ownership/owners
  *  - A new file is created 0640, with the FreeSWITCH group (FS_GID, set through setFileGroup) when configured —
  *    the 0-G1 gateway-file rule; failing to set that group refuses the write.
  *  - The temp file is private (0600, created exclusively) until its group and mode are set through its handle.
+ *
+ * PR-E: a write runs only inside the shared FreeSWITCH writer lock (DeploymentManager takes it); the rename is fenced
+ * (fenceMutation in the same tick). Outside a lock session a write that passed the ownership check is refused.
  */
 export const NEW_FILE_MODE = 0o640;
 
@@ -81,6 +85,7 @@ export class AtomicWriter {
    */
   async write(filePath, content, options = {}) {
     await this.#assertManagedWrite(filePath, content);
+    fenceMutation();                                 // PR-E: LockRequiredError outside a writer-lock session
     const tmp  = `${filePath}.tmp.${Date.now()}.${process.pid}`;
 
     // Ensure the target directory exists.
@@ -133,6 +138,7 @@ export class AtomicWriter {
     await handle.close();
 
     try {
+      fenceMutation();                               // PR-E: same tick as the rename, no await in between
       await fs.rename(tmp, filePath);
     } catch (renameErr) {
       // Attempt to clean up the orphaned tmp file; log but don't mask.

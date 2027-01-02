@@ -40,6 +40,7 @@ import {
 import { generateGatewayXml, gatewayContentChecksum } from '../utils/gatewayXmlGenerator.js';
 import { gatewayXmlInput, gatewayChecksumMatches } from './gatewayPassword.js';
 import { logger } from '../infrastructure/logger.js';
+import { withFsWriterScope, acquireInScope, releaseInScope, fenceMutation } from './fsWriterLock.js';
 
 // Shown (deploy_message) on a released gateway whose backup could not be deleted after the removal.
 export const CLEANUP_FILE_LEFT =
@@ -191,7 +192,8 @@ export async function removeGatewayFromServer(gatewayId, { userId = null } = {})
 
   let done;
   try {
-    done = await withGatewayLocks(first.name, (lockq) => removeLocked(first, lockq, { userId, started }), lockOpts);
+    // PR-E: the shared FreeSWITCH writer lock is taken in removeLocked under the server lock, before any file is touched.
+    done = await withGatewayLocks(first.name, (lockq) => withFsWriterScope(() => removeLocked(first, lockq, { userId, started })), lockOpts);
   } catch (err) {
     if (err?.[BUSY]) {
       const r = outcome('waiting', say.busy(first.name));
@@ -283,6 +285,7 @@ async function checksBeforeAsking(gw, tq) {
 // reloadxml that must answer +OK [Success]: 'ok' | 'error' | 'silent'.
 async function reloadXml(log) {
   let rx;
+  fenceMutation();                                          // PR-E: only while holding the writer lock
   try {
     rx = String((await eslCommand('reloadxml', REMOVAL_ESL_TIMEOUT_MS)) ?? '');
   } catch (err) {
@@ -303,6 +306,7 @@ async function removeLocked(first, lockq, { userId, started }) {
   const filePath = gatewayFilePath(name);
   const log = { module: 'gatewayRemoval', gatewayId: first.id, tenantId: gw.tenant_id, gateway: name, rows: ids };
   const stop = async (result, { onlyIfEmpty = false } = {}) => {
+    await releaseInScope();                                 // PR-E: FreeSWITCH is done; database updates need no lock
     await lockq(`UPDATE sip_gateways SET deploy_message = $2, updated_at = now() WHERE id = ANY($1::int[])${onlyIfEmpty ? ' AND deploy_message IS NULL' : ''}`,
       [ids, result.reason]);
     return { result };
@@ -332,6 +336,15 @@ async function removeLocked(first, lockq, { userId, started }) {
     await tq(`SELECT pg_advisory_xact_lock_shared(${SERVER_LOCK_SQL})`);
     const again = await checksBeforeAsking(gw, tq);
     if (again) return { stop: again };
+    // PR-E: last of the locks (name, profile, server), before any file is read for a change, moved or put back. The wait
+    // fits the removal's time budget; busy or an unsafe folder stops with nothing touched.
+    try {
+      await acquireInScope('gateway removal', { limits: { waitMs: REMOVAL_PROFILE_WAIT_MS } });
+    } catch (err) {
+      if (!err.httpBody) throw err;
+      logger.warn({ ...log, code: err.httpBody.code }, 'Gateway removal: the FreeSWITCH writer lock was not available; nothing touched');
+      return { stop: outcome('waiting', say.notReady(name, err.httpBody.error)), onlyIfEmpty: err.httpBody.code === 'FS_WRITER_LOCK_BUSY' };
+    }
 
     // Step 0: a backup left by an earlier removal of this life that did not finish (crash, restart).
     const left = await findGatewayBackups(filePath, name);
@@ -484,7 +497,8 @@ async function removeLocked(first, lockq, { userId, started }) {
     const check = await inspectGatewayFile(moved.backup);
     if (check.state !== 'ours' || !check.lstat?.isFile() || check.lstat.ino !== file.lstat.ino
         || gatewayContentChecksum(check.text) !== gatewayContentChecksum(file.text)) {
-      const back = await restoreGatewayFile(moved.backup, filePath);
+      // The entry moved aside a moment ago (identified by its lstat at the move), put back whatever it holds.
+      const back = await restoreGatewayFile(moved.backup, filePath, { movedEntry: moved.lstat });
       logger.warn({ ...log, restored: back }, 'Gateway removal: the moved file is not the one checked (swapped); put back');
       return { stop: outcome(back ? 'kept' : 'waiting', back ? say.notOurs(name) : say.notPutBack(name), warnings) };
     }
@@ -529,6 +543,7 @@ async function removeLocked(first, lockq, { userId, started }) {
     }
   }
 
+  await releaseInScope();                                   // PR-E: the FreeSWITCH part is over
   const deleteAfter = [...(backup ? [backup] : []), ...(plan.backups || []), ...(plan.extraBackups || [])];
   const marked = deleteAfter.length > 0;
   // One release time for all rows (review B-M1): clock_timestamp() now, after the file was moved — never the
@@ -605,6 +620,7 @@ async function putBack({ name, gw, before, backup, filePath, log, killed }) {
   steps.push('renamed back');
   if (!killed) return true;
   try {
+    fenceMutation();                                        // PR-E
     const rx = String((await eslCommand('reloadxml')) ?? '');    // deploy's normal timeouts (FS2-L1)
     if (!RELOADXML_OK.test(rx)) return fail('reloadxml', { reloadxml: rx.split('\n')[0].slice(0, 200) });
     steps.push('reloadxml');

@@ -2,7 +2,10 @@
 // VersionManager, AuditLogger, AtomicWriter and BackupManager (plan enrs-d4-config-center-secrets.md §3 criteria
 // 1–7). The database is an in-memory stand-in for config_versions / config_audit_log / sip_gateways; FreeSWITCH and
 // auth are mocked; files live in a temp folder; the key is generated for this run. Dummy secrets only.
-import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it as baseIt, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
+import { lockedIt } from '../fixtures/writerLockSession.js';
+// PR-E: each test runs inside a FreeSWITCH writer-lock session, as the production callers do.
+const it = lockedIt(baseIt);
 import express from 'express';
 import request from 'supertest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync, statSync } from 'fs';
@@ -152,6 +155,12 @@ writeFileSync(KEY, randomBytes(32).toString('hex'), { mode: 0o400 });
 writeFileSync(KEY_B, randomBytes(32).toString('hex'), { mode: 0o400 });
 
 const { config } = await import('../../config/index.js');
+// PR-E: a restore may only write below the configured FreeSWITCH folders; this test's conf folder is that one.
+{
+  const { fsConfig } = await import('../../config/fsConfig.js');
+  const conf = state.conf.replace(/\\/g, '/');
+  Object.assign(fsConfig, { confDir: conf, dialplanDir: `${conf}/dialplan`, sipProfileDir: `${conf}/sip_profiles` });
+}
 const { resetSecretBoxCache, keyedChecksum } = await import('../../services/secretBox.js');
 const { default: router } = await import('../../routes/v1/platformConfig.js');
 const { errorHandler } = await import('../../middleware/asyncHandler.js');
