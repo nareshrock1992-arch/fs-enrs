@@ -1917,8 +1917,29 @@ export async function confFloor(confName, memberId) {
 }
 
 // ─── Transfer a member to another extension ─────────────────
-export async function confTransfer(confName, memberId, extension, dialplan = 'XML', context = 'default') {
-  return eslCommand(`conference ${confName} transfer ${memberId} ${extension} ${dialplan} ${context}`);
+// PR-C (T-3): "conference <room> transfer" moves members to ANOTHER CONFERENCE, it does not
+// send a call to an extension. The member's call is found by its channel UUID in THIS room's
+// `xml_list` (the authoritative member source, see seedConferenceRegistry; the plain `list`
+// text puts the channel name before the UUID), so it is always a member of the room the caller
+// was checked for. It is then moved with uuid_transfer. The dialplan is always XML; the context
+// is passed in by the caller, resolved on the server (routingContext.js). Returns false when
+// the member is not (or no longer) in the room.
+const CHANNEL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function memberChannelUuid(confName, memberId) {
+  const conf = parseConferenceXmlList(await eslCommand(`conference ${confName} xml_list`));
+  if (!conf || conf.name !== confName) return null;
+  const member = conf.members.find((m) => String(m.id) === String(memberId));
+  return member && CHANNEL_UUID_RE.test(member._uuid) ? member._uuid : null;
+}
+
+export async function confTransfer(confName, memberId, extension, context) {
+  const uuid = await memberChannelUuid(confName, memberId);
+  if (!uuid) return false;
+  const reply = String(await eslCommand(`uuid_transfer ${uuid} ${extension} XML ${context}`) || '');
+  if (/^-ERR No such channel/i.test(reply)) return false;   // the member hung up in between
+  if (reply.startsWith('-ERR')) throw new Error(`Transfer failed: ${reply.split('\n')[0].slice(0, 120)}`);
+  return true;
 }
 
 // ─── Recording ───────────────────────────────────────────────

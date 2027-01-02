@@ -392,6 +392,8 @@ describe('IVR internal lookup', () => {
     expect(res.body.entry_node_id).toBe('node_1');
     expect(typeof res.body.nodes).toBe('object');
     expect(res.body.version_number).toBeGreaterThanOrEqual(1);
+    // PR-C: the backend names the context Transfer steps use (one word; today "default").
+    expect(res.body.transfer_context).toBe('default');
   });
 
   it('GET /internal/ivr/lookup → 404 for unbound number', async () => {

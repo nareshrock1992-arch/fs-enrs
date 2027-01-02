@@ -225,12 +225,30 @@ const SetVariableNodeSchema = z.object({
 // ── NEW: transfer node ────────────────────────────────────────────────────────
 // Transfers the call to another extension/context. Ends executor control (no next).
 
+const unset = (v) => (v === null || v === '' ? undefined : v);
+
+// PR-C (B-4): the routing context is decided by the server, never by the flow. Only the
+// values every existing flow already stores are accepted; anything else is refused on save.
 const TransferNodeSchema = z.object({
   type:        z.literal('transfer'),
-  destination: z.string().min(1).max(128),          // extension number or ${var}
-  dialplan:    z.string().max(64).optional().default('XML'),
-  context:     z.string().max(64).optional().default('default'),
+  destination: z.string().min(1).max(128),          // one plain number (checked at Validate / Publish / Deploy)
+  // An empty or null stored value means "not set" (the default), so such a draft still saves.
+  dialplan:    z.preprocess(unset, z.literal('XML', { errorMap: () => ({ message: 'Transfer always uses the XML dialplan now — delete this Transfer step and add it again' }) }).optional().default('XML')),
+  context:     z.preprocess(unset, z.literal('default', { errorMap: () => ({ message: 'Transfer routing is now chosen by the system — delete this Transfer step and add it again' }) }).optional().default('default')),
 });
+
+// One extension or phone number: digits and the keypad keys * and #, optionally a leading +.
+// No ${variables}, no spaces (a second word would pick a dialplan or context), no text.
+export const TRANSFER_DESTINATION_RE = /^\+?[0-9*#]{1,32}$/;
+
+function transferRules(node, issue) {
+  if (node.type !== 'transfer') return;
+  if (!TRANSFER_DESTINATION_RE.test(String(node.destination ?? ''))) {
+    issue('destination', 'Transfer to: enter one extension or phone number (digits only; no variables, spaces or text)');
+  }
+  if (unset(node.dialplan) !== undefined && node.dialplan !== 'XML') issue('dialplan', 'Transfer always uses the XML dialplan now — delete this Transfer step and add it again');
+  if (unset(node.context) !== undefined && node.context !== 'default') issue('context', 'Transfer routing is now chosen by the system — delete this Transfer step and add it again');
+}
 
 // ── Proof node type added via the Phase 3 registry — see
 // backend/src/nodeTypes/registry.js and docs/EXTENDING_NODE_TYPES.md.
@@ -439,11 +457,9 @@ export const AnyNodeSchemaDraft = z.discriminatedUnion('type', [
 // Publish-time rules for values that reach SIPCommunication commands. These are not in
 // the per-type schemas, so a draft that breaks them still saves and the designer shows
 // the error at Validate / Publish. Kept as narrow as the risk: anything that could work
-// before still publishes, except the inline dialplan (runs arbitrary applications, also
-// when named as the destination's dialplan word) and protected variable names.
+// before still publishes, except protected variable names (transfer steps: transferRules).
 // Already-published flows are listed by scripts/ivr-compat-report.js; Deploy of such a
 // version reports these rules as warnings instead (validateGraph alreadyPublished).
-const WHITESPACE_RE = /\s/;
 
 function checkSecurityRules(node, ctx) {
   const issue = (path, message) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
@@ -463,18 +479,7 @@ function checkSecurityRules(node, ctx) {
       issue(field, `"${name}" is a protected channel variable (SIPCommunication runs its value as a command, or it is the call UUID) — choose another name`);
     }
   }
-  if (node.type === 'transfer') {
-    if (String(node.dialplan ?? 'XML').trim().toLowerCase() === 'inline') {
-      issue('dialplan', '"inline" is not allowed — it runs arbitrary applications; use XML (the default)');
-    }
-    // The transfer argument is "<destination> <dialplan> <context>", split on whitespace, so a
-    // destination written as "1001 XML public" picks its own dialplan and context. That keeps
-    // working; only naming "inline" that way is refused, as it would bypass the rule above.
-    const words = String(node.destination ?? '').split(WHITESPACE_RE).filter(Boolean);
-    if (words.length > 1 && words[1].toLowerCase() === 'inline') {
-      issue('destination', '"inline" is not allowed as the dialplan word of the destination — it runs arbitrary applications');
-    }
-  }
+  // Transfer steps: see transferRules (PR-C), applied in nodeRules so Deploy refuses them too.
 }
 
 // The same rules as plain messages, for the compatibility report on stored flows.
@@ -487,6 +492,9 @@ export function nodeSecurityIssues(node) {
 // The per-node rules that applied before the security rules above. A version published
 // earlier passed these, so Deploy re-checks it with them (see validateGraph).
 function nodeRules(node, ctx) {
+  // PR-C: a transfer step that is not one plain number is refused at Validate, Publish AND
+  // Deploy (an already-published one too: the lab inventory of 2027-01-02 found none).
+  transferRules(node, (path, message) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message }));
   if (node.type === 'gather') {
     const minD = node.min_digits ?? 1;
     const maxD = node.max_digits ?? 1;
@@ -702,3 +710,10 @@ export const BindFlowSchema = z.object({
 export const UnbindFlowSchema = z.object({
   emergency_number_id: z.number().int().positive(),
 });
+
+// PR-C transfer rules as plain messages, for the compatibility report on stored flows.
+export function transferIssues(node) {
+  const out = [];
+  transferRules(node || {}, (path, message) => out.push(`${path}: ${message}`));
+  return out;
+}

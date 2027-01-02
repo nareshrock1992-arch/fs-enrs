@@ -229,7 +229,7 @@ export const ConferenceHeader = memo(function ConferenceHeader({ conf, now }) {
             setDialStr(''); setShowInvite(false);
           }}>
           <input autoFocus value={dialStr} onChange={e => setDialStr(e.target.value)}
-            placeholder="Extension or sip:user@domain"
+            placeholder="Extension or phone number"
             className="flex-1 input text-xs py-1.5 px-2.5" />
           <button type="submit" className="btn-primary text-xs px-3">Dial</button>
           <button type="button" onClick={() => setShowInvite(false)}

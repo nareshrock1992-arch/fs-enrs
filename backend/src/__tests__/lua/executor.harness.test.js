@@ -13,9 +13,9 @@ describe('Lua harness — real executor, mocked deps', () => {
     expect(appsExecuted(calls)).toContainEqual(['transfer', '100 XML default']);
   });
 
-  it('transfer interpolates ${var} in the destination', () => {
-    const graph = flow('n1', { n1: { type: 'transfer', destination: '${agent_ext}', context: 'default' } });
-    const { calls } = runExecutor({ graph, vars: { destination_number: '1222', agent_ext: '2050' } });
+  it('transfer sends a plain number to XML and the default context (PR-C)', () => {
+    const graph = flow('n1', { n1: { type: 'transfer', destination: '2050', context: 'default' } });
+    const { calls } = runExecutor({ graph, vars: { destination_number: '1222' } });
     expect(appsExecuted(calls)).toContainEqual(['transfer', '2050 XML default']);
   });
 

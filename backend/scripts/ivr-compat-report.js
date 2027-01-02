@@ -9,9 +9,8 @@
  * What it checks, for each flow's current draft and its latest published version:
  *   - ${api args} expansion in any string (refused at publish since Cycle 2)
  *   - writes to command-running channel variables (set_variable, gather, record, REST mappings)
- *   - transfer with the inline dialplan (refused at publish; still runs unless
- *     ENRS_IVR_BLOCK_INLINE_TRANSFER=true), also when "inline" is the destination's
- *     own dialplan word
+ *   - transfer steps that are not one plain number with the XML dialplan and the default
+ *     context (PR-C: refused at publish and deploy, and not run at call time)
  *   - rest_api URLs whose fixed host is refused by the proxy (loopback, link-local/metadata)
  *   - ENS nodes that take the configuration from a session variable (still allowed;
  *     listed because the backend now checks the tenant at call time)
@@ -30,7 +29,7 @@
 
 import { URL } from 'url';
 import { query, pool } from '../src/db/pool.js';
-import { nodeSecurityIssues } from '../src/validators/ivrValidator.js';
+import { nodeSecurityIssues, transferIssues } from '../src/validators/ivrValidator.js';
 import { API_EXPANSION_RE } from '../src/utils/ivrGraphValidator.js';
 import { isForbiddenAddress } from '../src/controllers/internal/ivrRestController.js';
 
@@ -65,6 +64,7 @@ export function graphFindings(graph) {
       if (API_EXPANSION_RE.test(s)) findings.push({ node: nid, kind: 'error', message: `${path}: \${api args} expansion is refused` });
     }
     for (const m of nodeSecurityIssues(node)) findings.push({ node: nid, kind: 'error', message: m });
+    for (const m of transferIssues(node)) findings.push({ node: nid, kind: 'error', message: m });
     if (node.type === 'ens' && node.ens_config_var) {
       findings.push({ node: nid, kind: 'info', message: `ENS configuration from variable "${node.ens_config_var}" — checked against the dialled number's tenant at call time` });
     }
@@ -127,9 +127,8 @@ async function main() {
     for (const n of patternNumbers) console.log(`  tenant ${n.tenant_id} · ${n.type} number "${n.number}" (id ${n.id}) — now matched literally after the next dialplan regeneration`);
     console.log('');
     console.log('ERROR = the next publish of that flow is refused until fixed. A published version keeps its');
-    console.log('stored graph; at call time only command-running variable writes and transfers where a variable');
-    console.log('value adds a word are refused, and inline transfers keep running unless');
-    console.log('ENRS_IVR_BLOCK_INLINE_TRANSFER=true.');
+    console.log('stored graph; at call time command-running variable writes are refused, and a transfer');
+    console.log('step runs only when its destination is one plain number (PR-C).');
   }
 }
 

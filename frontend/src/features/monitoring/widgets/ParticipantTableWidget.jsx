@@ -18,6 +18,7 @@ import {
 import { api } from '../../../api/client.js';
 import { elapsedSec, fmtDur } from '../utils/time.js';
 import { confirmAction } from '../../../components/ui/ConfirmDialog.jsx';
+import { notify } from '../../../components/ui/Toast.jsx';
 
 // ─── Avatar ───────────────────────────────────────────────────────────────────
 
@@ -116,11 +117,11 @@ const ParticipantRow = memo(function ParticipantRow({ m, room, now, talkTracker,
 
   async function act(fn, ...args) {
     try { await fn(room, ...args); }
-    catch (e) { console.error('[monitoring] action failed:', e.message); }
+    catch (e) { notify('Command failed: ' + (e.message || 'Unknown error')); }
   }
 
   function transfer() {
-    const dest = window.prompt(`Transfer ${display} to extension:`);
+    const dest = window.prompt(`Transfer ${display} to extension or phone number:`);
     if (dest?.trim()) act(api.monitoring.transfer, m.id, dest.trim());
   }
 
