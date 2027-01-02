@@ -233,8 +233,8 @@ const TransferNodeSchema = z.object({
   type:        z.literal('transfer'),
   destination: z.string().min(1).max(128),          // one plain number (checked at Validate / Publish / Deploy)
   // An empty or null stored value means "not set" (the default), so such a draft still saves.
-  dialplan:    z.preprocess(unset, z.literal('XML', { errorMap: () => ({ message: 'Transfer always uses the XML dialplan — remove this setting' }) }).optional().default('XML')),
-  context:     z.preprocess(unset, z.literal('default', { errorMap: () => ({ message: 'Transfer routing is chosen by the system — remove the context setting' }) }).optional().default('default')),
+  dialplan:    z.preprocess(unset, z.literal('XML', { errorMap: () => ({ message: 'Transfer always uses the XML dialplan now — delete this Transfer step and add it again' }) }).optional().default('XML')),
+  context:     z.preprocess(unset, z.literal('default', { errorMap: () => ({ message: 'Transfer routing is now chosen by the system — delete this Transfer step and add it again' }) }).optional().default('default')),
 });
 
 // One extension or phone number: digits and the keypad keys * and #, optionally a leading +.
@@ -246,8 +246,8 @@ function transferRules(node, issue) {
   if (!TRANSFER_DESTINATION_RE.test(String(node.destination ?? ''))) {
     issue('destination', 'Transfer to: enter one extension or phone number (digits only; no variables, spaces or text)');
   }
-  if (unset(node.dialplan) !== undefined && node.dialplan !== 'XML') issue('dialplan', 'Transfer always uses the XML dialplan — remove this setting');
-  if (unset(node.context) !== undefined && node.context !== 'default') issue('context', 'Transfer routing is chosen by the system — remove the context setting');
+  if (unset(node.dialplan) !== undefined && node.dialplan !== 'XML') issue('dialplan', 'Transfer always uses the XML dialplan now — delete this Transfer step and add it again');
+  if (unset(node.context) !== undefined && node.context !== 'default') issue('context', 'Transfer routing is now chosen by the system — delete this Transfer step and add it again');
 }
 
 // ── Proof node type added via the Phase 3 registry — see
